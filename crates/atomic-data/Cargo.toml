@@ -8,7 +8,7 @@ default = []
 python = []                                                    # enables TaskRuntime::Python
 js = []                                                         # enables TaskRuntime::JavaScript
 scripted = ["python", "js"]                                    # both shipped (non-native) task runtimes
-kafka = []                                                     # enables TaskAction::KafkaConsume
+kafka = []                                                     # enables EngineAction::KafkaConsume
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }

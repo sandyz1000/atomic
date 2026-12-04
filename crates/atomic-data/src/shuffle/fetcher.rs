@@ -37,6 +37,33 @@ impl ShuffleFetcher {
         Self { tracker }
     }
 
+    /// Group map ids by the server holding their output.
+    ///
+    /// Slots are indexed by `map_id`, so a cleared slot is a lost output of that
+    /// specific map task, never skipped.
+    async fn maps_by_server(&self, shuffle_id: usize) -> LibResult<Vec<(String, Vec<usize>)>> {
+        let slots = self
+            .tracker
+            .get_server_uris(shuffle_id)
+            .await
+            .map_err(|err| ShuffleError::FailFetchingShuffleUris {
+                source: Box::new(err),
+            })?;
+        log::debug!("server uris for shuffle id #{shuffle_id}: {slots:?}");
+        let mut by_uri: HashMap<String, Vec<usize>> = HashMap::new();
+        for (map_id, slot) in slots.into_iter().enumerate() {
+            let Some(server_uri) = slot else {
+                return Err(ShuffleError::FetchFailed {
+                    shuffle_id,
+                    map_id,
+                    server_uri: String::new(),
+                });
+            };
+            by_uri.entry(server_uri).or_default().push(map_id);
+        }
+        Ok(by_uri.into_iter().collect())
+    }
+
     /// Fetch each map task's output for `reduce_id` as a separate run (not flattened).
     /// Sort-shuffle reduce uses this to k-way merge sorted runs; `fetch` flattens it.
     pub async fn fetch_runs<K, V>(
@@ -49,31 +76,8 @@ impl ShuffleFetcher {
         V: Data + WireSerde,
     {
         log::debug!("inside fetch_runs function");
-        let mut inputs_by_uri = HashMap::new();
-        let server_uris: Vec<String> =
-            self.tracker
-                .get_server_uris(shuffle_id)
-                .await
-                .map_err(|err| ShuffleError::FailFetchingShuffleUris {
-                    source: Box::new(err),
-                })?;
-        log::debug!(
-            "server uris for shuffle id #{}: {:?}",
-            shuffle_id,
-            server_uris
-        );
-        for (index, server_uri) in server_uris.into_iter().enumerate() {
-            inputs_by_uri
-                .entry(server_uri)
-                .or_insert_with(Vec::new)
-                .push(index);
-        }
-        let mut server_queue = Vec::new();
-        let mut total_results = 0;
-        for (key, value) in inputs_by_uri {
-            total_results += value.len();
-            server_queue.push((key, value));
-        }
+        let server_queue = self.maps_by_server(shuffle_id).await?;
+        let total_results: usize = server_queue.iter().map(|(_, maps)| maps.len()).sum();
         log::debug!(
             "servers for shuffle id #{:?} & reduce id #{}: {:?}",
             shuffle_id,
@@ -174,24 +178,7 @@ impl ShuffleFetcher {
         K: Data + WireSerde,
         V: Data + WireSerde,
     {
-        let server_uris: Vec<String> =
-            self.tracker
-                .get_server_uris(shuffle_id)
-                .await
-                .map_err(|err| ShuffleError::FailFetchingShuffleUris {
-                    source: Box::new(err),
-                })?;
-        let mut inputs_by_uri = HashMap::new();
-        for (index, server_uri) in server_uris.into_iter().enumerate() {
-            inputs_by_uri
-                .entry(server_uri)
-                .or_insert_with(Vec::new)
-                .push(index);
-        }
-        let mut server_queue = Vec::new();
-        for (key, value) in inputs_by_uri {
-            server_queue.push((key, value));
-        }
+        let server_queue = self.maps_by_server(shuffle_id).await?;
         let num_tasks = server_queue.len();
         let server_queue = Arc::new(Mutex::new(server_queue));
         let failure = Arc::new(AtomicBool::new(false));
@@ -528,6 +515,142 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex as SyncMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// The `map` component of a `.../shuffle/{shuffle}/{map}/{reduce}` request target,
+    /// which hyper may send in origin or absolute form.
+    fn map_id_of(path: &str) -> Option<usize> {
+        let mut parts = path.split('/').skip_while(|p| *p != "shuffle");
+        parts.nth(2)?.parse().ok()
+    }
+
+    /// A shuffle HTTP server that answers `/shuffle/{shuffle}/{map}/{reduce}` with a
+    /// run of one pair `(map, tag)` and records every requested path.
+    struct StubShuffleServer {
+        uri: String,
+        paths: Arc<SyncMutex<Vec<String>>>,
+    }
+
+    impl StubShuffleServer {
+        async fn spawn(tag: i32) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let uri = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let paths = Arc::new(SyncMutex::new(Vec::new()));
+            let log = Arc::clone(&paths);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let log = Arc::clone(&log);
+                    tokio::spawn(async move {
+                        let mut pending = Vec::new();
+                        let mut buf = [0u8; 2048];
+                        loop {
+                            while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let head: Vec<u8> = pending.drain(..end + 4).collect();
+                                let head = String::from_utf8_lossy(&head).into_owned();
+                                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                                let map_id = map_id_of(&path).map_or(-1, |m| m as i32);
+                                log.lock().push(path);
+                                let body = vec![(map_id, tag)].encode_wire().unwrap();
+                                let reply = format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                                    body.len()
+                                );
+                                if stream.write_all(reply.as_bytes()).await.is_err()
+                                    || stream.write_all(&body).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            match stream.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                    });
+                }
+            });
+            Self { uri, paths }
+        }
+
+        fn requested_maps(&self) -> Vec<usize> {
+            let mut maps: Vec<usize> = self
+                .paths
+                .lock()
+                .iter()
+                .filter_map(|p| map_id_of(p))
+                .collect();
+            maps.sort_unstable();
+            maps
+        }
+    }
+
+    fn tracker_with(shuffle_id: usize, slots: Vec<Option<String>>) -> Arc<MapOutputTracker> {
+        let tracker = Arc::new(MapOutputTracker::default());
+        tracker.register_map_outputs(shuffle_id, slots);
+        tracker
+    }
+
+    #[tokio::test]
+    async fn test_cleared_slot_fails() {
+        let server = StubShuffleServer::spawn(7).await;
+        let tracker = tracker_with(
+            1,
+            vec![Some(server.uri.clone()), None, Some(server.uri.clone())],
+        );
+        let outcome = ShuffleFetcher::new(tracker)
+            .fetch_runs::<i32, i32>(1, 0)
+            .await;
+        match outcome {
+            Err(ShuffleError::FetchFailed { map_id, .. }) => assert_eq!(map_id, 1),
+            Err(other) => panic!("expected FetchFailed for map 1, got {other:?}"),
+            Ok(runs) => panic!("cleared slot read as live: {runs:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_leading_slot_fails() {
+        let server = StubShuffleServer::spawn(7).await;
+        let tracker = tracker_with(2, vec![None, Some(server.uri.clone())]);
+        let outcome = ShuffleFetcher::new(tracker)
+            .fetch_runs::<i32, i32>(2, 0)
+            .await;
+        match outcome {
+            Err(ShuffleError::FetchFailed { map_id, .. }) => assert_eq!(map_id, 0),
+            other => panic!(
+                "expected FetchFailed for map 0, got {:?}",
+                other.map(|r| r.len())
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_map_ids_preserved() {
+        let a = StubShuffleServer::spawn(1).await;
+        let b = StubShuffleServer::spawn(2).await;
+        let tracker = tracker_with(
+            3,
+            vec![
+                Some(a.uri.clone()),
+                Some(b.uri.clone()),
+                Some(a.uri.clone()),
+            ],
+        );
+        let mut pairs: Vec<(i32, i32)> = ShuffleFetcher::new(tracker)
+            .fetch::<i32, i32>(3, 0)
+            .await
+            .expect("all slots live")
+            .collect();
+        pairs.sort_unstable();
+        assert_eq!(pairs, vec![(0, 1), (1, 2), (2, 1)]);
+        assert_eq!(a.requested_maps(), vec![0, 2]);
+        assert_eq!(b.requested_maps(), vec![1]);
+    }
 
     #[test]
     fn spilled_run_roundtrips() {

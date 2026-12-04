@@ -1,0 +1,5 @@
+error: task_fn! takes a closure with one argument (`|x: T| -> U`) or two (`|a: T, b: T|`)
+ --> tests/ui/fail/task_fn_three_inputs.rs:4:23
+  |
+4 |     let _ = task_fn!(|a: i32, b: i32, c: i32| -> i32 { a + b + c });
+  |                       ^^^^^^^^^^^^^^^^^^^^^^

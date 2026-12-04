@@ -55,10 +55,13 @@ impl Context {
         if let Err(e) = env::Env::run_in_async_rt(|| env::init_shuffle(&config)) {
             log::warn!("shuffle service could not start (wide transforms will be local-only): {e}");
         }
-        let local = Arc::new(LocalScheduler::new_with_coalesce(
-            20,
-            config.coalesce_shuffle_threshold_bytes,
-        ));
+        let local = Arc::new(
+            LocalScheduler::new_with_coalesce(
+                config.max_task_failures,
+                config.coalesce_shuffle_threshold_bytes,
+            )
+            .with_job_timeout(config.job_timeout),
+        );
         let scheduler = atomic_scheduler::Schedulers::Local(local.clone());
 
         let accumulator_store: super::AccumulatorStore = Arc::new(dashmap::DashMap::new());
@@ -98,10 +101,14 @@ impl Context {
             log::warn!("shuffle service could not start: {e}");
         }
 
-        let dist_sched =
-            DistributedScheduler::new(20).with_driver_fingerprint(*registry::REGISTRY_FINGERPRINT);
+        let dist_sched = DistributedScheduler::new(config.max_task_failures)
+            .with_driver_fingerprint(*registry::REGISTRY_FINGERPRINT)
+            .with_max_task_failures(config.max_task_failures)
+            .with_job_timeout(config.job_timeout)
+            .with_allow_unversioned_workers(config.allow_unversioned_workers);
         let scheduler = Arc::new(dist_sched);
         let mut address_map = Vec::new();
+        let mut rejected = Vec::new();
 
         for &endpoint in &config.workers {
             log::info!("connecting to worker at {}", endpoint);
@@ -112,8 +119,13 @@ impl Context {
                         capabilities.worker_id,
                         capabilities.max_tasks,
                     );
-                    scheduler.register_worker(endpoint, capabilities);
-                    address_map.push(endpoint);
+                    match scheduler.register_worker(endpoint, capabilities) {
+                        Ok(()) => address_map.push(endpoint),
+                        Err(e) => {
+                            log::error!("{e}");
+                            rejected.push(e.to_string());
+                        }
+                    }
                 }
                 Err(e) => {
                     log::warn!(
@@ -128,9 +140,15 @@ impl Context {
         // The Kubernetes allocator starts with no standing workers and provisions
         // dedicated pods per job, so an empty pool is valid in that mode only.
         if address_map.is_empty() && config.allocator != crate::env::AllocatorKind::Kube {
-            return Err(ComputeError::WorkerHandshake(
-                "no reachable workers found".to_string(),
-            ));
+            let detail = if rejected.is_empty() {
+                "no reachable workers found".to_string()
+            } else {
+                format!(
+                    "every reachable worker was rejected: {}",
+                    rejected.join("; ")
+                )
+            };
+            return Err(ComputeError::WorkerHandshake(detail));
         }
 
         env::Env::run_in_async_rt(|| {
@@ -152,10 +170,13 @@ impl Context {
             log::info!("worker registration endpoint started on port {port}");
         }
 
-        let driver_scheduler = Arc::new(LocalScheduler::new_with_coalesce(
-            20,
-            config.coalesce_shuffle_threshold_bytes,
-        ));
+        let driver_scheduler = Arc::new(
+            LocalScheduler::new_with_coalesce(
+                config.max_task_failures,
+                config.coalesce_shuffle_threshold_bytes,
+            )
+            .with_job_timeout(config.job_timeout),
+        );
         let active_shuffle_stages: super::ActiveShuffleStages = Arc::new(dashmap::DashMap::new());
         Context::install_map_output_recovery(
             &driver_scheduler,
@@ -284,7 +305,10 @@ impl Context {
                     match caps {
                         Ok(Ok(capabilities)) => {
                             log::info!("discovery: new worker {endpoint} via DNS {host}:{port}");
-                            scheduler.dynamically_add_worker(endpoint, capabilities);
+                            if let Err(e) = scheduler.dynamically_add_worker(endpoint, capabilities)
+                            {
+                                log::error!("discovery: {e}");
+                            }
                         }
                         Ok(Err(e)) => {
                             log::debug!("discovery: {endpoint} not ready yet: {e}");
@@ -333,10 +357,19 @@ impl Context {
                         )));
                     }
 
-                    let mut payload = vec![0_u8; payload_len];
-                    stream
-                        .read_exact(&mut payload)
+                    // Read incrementally so a peer that claims a large length cannot make
+                    // us allocate it up front.
+                    let mut payload = Vec::new();
+                    (&mut stream)
+                        .take(payload_len as u64)
+                        .read_to_end(&mut payload)
                         .map_err(ComputeError::InputRead)?;
+                    if payload.len() != payload_len {
+                        return Err(ComputeError::WorkerHandshake(format!(
+                            "worker handshake truncated: expected {payload_len} bytes, got {}",
+                            payload.len()
+                        )));
+                    }
                     return WorkerCapabilities::decode_wire(&payload)
                         .map_err(|err| ComputeError::WorkerHandshake(err.to_string()));
                 }

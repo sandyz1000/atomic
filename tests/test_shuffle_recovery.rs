@@ -6,25 +6,21 @@
 //! empty placeholder) and never complete the job with the partition silently
 //! dropped.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use atomic_data::distributed::{
-    Step, StepKind, TRANSPORT_HEADER_LEN, TaskAction, TaskEnvelope, TaskResultEnvelope,
-    TaskRuntime, TransportFrameKind, WireDecode, WireEncode, WorkerCapabilities,
-    encode_transport_frame, parse_transport_header,
-};
+use atomic_data::distributed::{Step, StepKind, TaskAction, TaskRuntime, WorkerCapabilities};
 use atomic_data::shuffle::MapOutputTracker;
 use atomic_data::task_context::TaskContext;
 use atomic_scheduler::dag::FetchFailedVals;
 use atomic_scheduler::job::JobTracker;
 use atomic_scheduler::listener::NoOpListener;
 use atomic_scheduler::{DistributedScheduler, LocalScheduler, NativeScheduler, StagePlanner};
+use atomic_simtest::{Behavior, FakeWorker};
 
 /// Serializes tests: they share the process-global `MAP_OUTPUT_TRACKER`, and the
-/// schedulers snapshot it at construction.
-static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// schedulers snapshot it at construction. Async-aware so the guard may span awaits.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn noop_ops() -> Vec<Step> {
     vec![Step {
@@ -35,50 +31,11 @@ fn noop_ops() -> Vec<Step> {
     }]
 }
 
-/// Minimal fake worker: accepts one task connection, replies success with
-/// `shuffle_server_uri` set, so the scheduler treats it as a completed map task.
-async fn spawn_map_worker(shuffle_uri: &str) -> SocketAddrV4 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("bind");
-    let port = listener.local_addr().expect("local addr").port();
-    let uri = shuffle_uri.to_string();
-
-    tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let mut header = [0_u8; TRANSPORT_HEADER_LEN];
-        socket.read_exact(&mut header).await.expect("read header");
-        let (kind, payload_len) = parse_transport_header(&header).expect("parse header");
-        assert_eq!(kind, TransportFrameKind::TaskEnvelope);
-        let mut payload = vec![0_u8; payload_len];
-        socket.read_exact(&mut payload).await.expect("read payload");
-        let task = TaskEnvelope::decode_wire(&payload).expect("decode task");
-
-        let response = TaskResultEnvelope::ok(
-            task.run_id,
-            task.stage_id,
-            task.task_id,
-            task.attempt_id,
-            task.partition_id,
-            "recovery-worker".to_string(),
-            vec![],
-            Some(uri),
-        );
-        let resp_bytes = response.encode_wire().expect("encode response");
-        let frame = encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &resp_bytes);
-        socket.write_all(&frame).await.expect("write response");
-    });
-
-    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
-}
-
 /// `rerun_shuffle_map_partition` must re-dispatch the map task and re-register
 /// exactly the recovered slot in the `MapOutputTracker`.
 #[tokio::test]
 async fn test_rerun_reregisters_slot() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _env = ENV_LOCK.lock().await;
     let tracker = Arc::new(MapOutputTracker::default());
     atomic_data::env::set_map_output_tracker(Arc::clone(&tracker));
     tracker.register_map_outputs(
@@ -90,12 +47,17 @@ async fn test_rerun_reregisters_slot() {
     );
 
     let fresh_uri = "http://127.0.0.1:45123";
-    let endpoint = spawn_map_worker(fresh_uri).await;
+    let worker = FakeWorker::spawn(Behavior::succeed_with_uri(fresh_uri))
+        .await
+        .expect("fake worker");
+    let endpoint = worker.addr();
     let sched = DistributedScheduler::new(2);
-    sched.register_worker(
-        endpoint,
-        WorkerCapabilities::new("w1".to_string(), 4, vec![]),
-    );
+    sched
+        .register_worker(
+            endpoint,
+            WorkerCapabilities::new("w1".to_string(), 4, vec![]),
+        )
+        .expect("register");
 
     sched
         .rerun_shuffle_map_partition(5, 1, noop_ops(), vec![1, 2, 3])
@@ -155,7 +117,7 @@ fn lost_output(shuffle_id: usize) -> FetchFailedVals {
 /// failed (a driver-local recompute would write an empty placeholder bucket).
 #[tokio::test]
 async fn test_hook_retries_reduce() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _env = ENV_LOCK.lock().await;
     let tracker = Arc::new(MapOutputTracker::default());
     atomic_data::env::set_map_output_tracker(Arc::clone(&tracker));
     tracker.register_map_outputs(7, vec![Some("http://10.0.0.1:31000".to_string())]);
@@ -204,7 +166,7 @@ async fn test_hook_retries_reduce() {
 /// silently skipped by the reduce fetch — so the job must abort loudly.
 #[tokio::test]
 async fn test_hook_failure_aborts() {
-    let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _env = ENV_LOCK.lock().await;
     let tracker = Arc::new(MapOutputTracker::default());
     atomic_data::env::set_map_output_tracker(Arc::clone(&tracker));
     tracker.register_map_outputs(8, vec![Some("http://10.0.0.1:31000".to_string())]);

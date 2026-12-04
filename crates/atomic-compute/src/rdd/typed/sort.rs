@@ -25,15 +25,23 @@ where
         let ctx = self.context.clone();
 
         let sample_rdd = TypedRdd::<(K, V)>::new(self.rdd.clone(), ctx.clone());
-        let sample_keys: Vec<K> = sample_rdd
+        let sample_keys: Vec<K> = match sample_rdd
             .map_partitions_with_index(move |_idx, iter| {
                 Box::new(iter.take(20).map(|(k, _)| k)) as Box<dyn Iterator<Item = K>>
             })
             .collect()
-            .unwrap_or_default();
+        {
+            Ok(keys) => keys,
+            Err(e) => return failed_rdd(&ctx, "sort_by_key: sampling keys", &e, num_partitions),
+        };
 
         if sample_keys.is_empty() || num_partitions <= 1 {
-            let mut data = self.collect().unwrap_or_default();
+            let mut data = match self.collect() {
+                Ok(rows) => rows,
+                Err(e) => {
+                    return failed_rdd(&ctx, "sort_by_key: collecting rows", &e, num_partitions);
+                }
+            };
             if ascending {
                 data.sort_by(|(a, _), (b, _)| a.cmp(b));
             } else {
@@ -102,7 +110,17 @@ where
         use atomic_data::partitioner::Partitioner;
         let ctx = self.context.clone();
 
-        let mut data = self.collect().unwrap_or_default();
+        let mut data = match self.collect() {
+            Ok(rows) => rows,
+            Err(e) => {
+                return failed_rdd(
+                    &ctx,
+                    "sort_by_key_range: collecting rows",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         if ascending {
             data.sort_by(|(a, _), (b, _)| a.cmp(b));
         } else {

@@ -20,10 +20,36 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub type EventQueue = Arc<DashMap<usize, VecDeque<CompletionEvent>>>;
+
+/// The input partition a task works on. Unlike the task id, it is stable across resubmits.
+fn task_partition(task: &TaskOption) -> usize {
+    use atomic_data::task::TaskBase;
+    match task {
+        TaskOption::ResultTask(t) => t.partition(),
+        TaskOption::ShuffleMapTask(t) => t.partition(),
+        TaskOption::PipelineTask(t) => t.partition(),
+    }
+}
+
+/// Whether `task` is a final-stage task whose output partition already has a result.
+fn task_output_finished<T: Data, U: Data, F, L>(
+    jt: &JobTracker<F, U, T, L>,
+    task: &TaskOption,
+) -> bool
+where
+    F: PartitionTask<T, U>,
+    L: JobListener,
+{
+    let output_id = match task {
+        TaskOption::ResultTask(t) => t.output_id,
+        TaskOption::PipelineTask(t) => t.output_id,
+        TaskOption::ShuffleMapTask(_) => return false,
+    };
+    jt.finished.lock().get(output_id).copied().unwrap_or(false)
+}
 
 /// Functionality of the library built-in schedulers
 #[async_trait::async_trait]
@@ -96,6 +122,15 @@ pub trait NativeScheduler: StagePlanner {
     {
         match &completed_event.task {
             TaskOption::ResultTask(rt) => {
+                // A stage resubmit or a duplicated frame can deliver a second result for
+                // an output that is already committed; counting it would end the job early.
+                if jt.finished.lock()[rt.output_id] {
+                    log::debug!(
+                        "ignoring duplicate result for output partition {}",
+                        rt.output_id
+                    );
+                    return Ok(());
+                }
                 let result = completed_event.result.take().ok_or(SchedulerError::Other)?;
 
                 jt.listener.task_succeeded(rt.output_id, &*result).await?;
@@ -115,6 +150,13 @@ pub trait NativeScheduler: StagePlanner {
                 *num_finished += 1;
             }
             TaskOption::PipelineTask(pt) => {
+                if jt.finished.lock()[pt.output_id] {
+                    log::debug!(
+                        "ignoring duplicate result for output partition {}",
+                        pt.output_id
+                    );
+                    return Ok(());
+                }
                 // Same shape as the `ResultTask` arm above — a `PipelineTask`'s result is
                 // `Box<dyn Data>` wrapping the raw `Vec<u8>` a Step-pipeline produced, and
                 // pipeline jobs always instantiate `JobTracker<F, U, T, L>` with `U = Vec<u8>`,
@@ -296,6 +338,10 @@ pub trait NativeScheduler: StagePlanner {
                 // a PipelineTask dispatches through the same TaskEnvelope/ComputeEngine path
                 // regardless of which scheduler (thread vs. worker) runs it.
                 for (id, part) in jt.output_parts.iter().enumerate().take(jt.num_output_parts) {
+                    // A resubmitted stage reruns only what has not completed.
+                    if jt.finished.lock()[id] {
+                        continue;
+                    }
                     let locs = self.get_preferred_locs(jt.final_rdd.get_rdd_base(), *part);
                     let source = pipeline
                         .source_partitions
@@ -342,6 +388,9 @@ pub trait NativeScheduler: StagePlanner {
                     ));
                 }
                 for (id, part) in jt.output_parts.iter().enumerate().take(jt.num_output_parts) {
+                    if jt.finished.lock()[id] {
+                        continue;
+                    }
                     let locs = self.get_preferred_locs(jt.final_rdd.get_rdd_base(), *part);
                     let result_task = ResultTask::new(
                         m.get_next_task_id(),
@@ -396,25 +445,48 @@ pub trait NativeScheduler: StagePlanner {
         Ok(())
     }
 
-    fn wait_for_event(&self, run_id: usize, timeout: u64) -> Option<CompletionEvent> {
+    /// Next completion event for `run_id`, waiting up to `timeout` ms. `None` on timeout or
+    /// when the job's queue is gone.
+    ///
+    /// Sleeps through [`dispatch_rt`](crate::dispatch_rt) so the wait yields the calling
+    /// thread and never depends on the caller's runtime being driven.
+    async fn wait_for_event(&self, run_id: usize, timeout: u64) -> Option<CompletionEvent> {
         let end = Instant::now() + Duration::from_millis(timeout);
-        let state = self.state();
-        let event_queue = state.get_event_queue();
-        while event_queue.get(&run_id)?.is_empty() {
-            if Instant::now() > end {
+        let event_queue = Arc::clone(self.state().get_event_queue());
+        loop {
+            if let Some(event) = event_queue.get_mut(&run_id)?.pop_front() {
+                return Some(event);
+            }
+            if Instant::now() >= end {
                 return None;
             }
-            thread::sleep(Duration::from_millis(10));
+            crate::dispatch_rt::sleep(Duration::from_millis(10)).await;
         }
-        event_queue.get_mut(&run_id)?.pop_front()
     }
 
-    /// Failed-task retry cap before a job gives up (`SchedulerError::MaxTaskFailures`).
-    /// `LocalScheduler` returns its configured value; this default (matching
-    /// `LocalScheduler::new_with_coalesce`'s typical `20`) covers any scheduler that hasn't
-    /// overridden it.
-    fn max_failures(&self) -> usize {
+    /// Failures one `(stage, partition)` may accumulate, across stage resubmits, before the
+    /// job gives up (`SchedulerError::MaxTaskFailures`).
+    fn max_task_failures(&self) -> usize {
         20
+    }
+
+    /// Wall-clock budget for one job. `None` means no deadline.
+    fn job_timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether `cancel_job` was called for `run_id`.
+    fn job_cancelled(&self, _run_id: usize) -> bool {
+        false
+    }
+
+    /// Called once when a job's event loop starts.
+    fn job_started(&self, _run_id: usize) {}
+
+    /// Called once when a job's event loop ends, however it ends. Frees the job's event
+    /// queue; schedulers that dispatch asynchronously also stop work still in flight.
+    fn job_finished(&self, run_id: usize) {
+        self.state().event_queues.remove(&run_id);
     }
 
     /// Debounce window (ms) before a batch of failed stages is resubmitted — not a
@@ -435,6 +507,10 @@ pub trait NativeScheduler: StagePlanner {
     /// after `resubmit_timeout()`. Shared by every scheduler — local (`submit_task` runs a
     /// task on a blocking thread) and distributed (`submit_task` ships it to a worker) alike;
     /// this loop itself has no notion of which.
+    ///
+    /// The job ends with its results, or with a typed error: `MaxTaskFailures` once one
+    /// partition has failed `max_task_failures()` times, `JobTimeout` past `job_timeout()`,
+    /// `Cancelled` after `cancel_job`, `JobAborted` when lost output cannot be recovered.
     async fn event_process_loop<T: Data, U: Data + Clone, F, L>(
         self: Arc<Self>,
         allow_local: bool,
@@ -450,10 +526,29 @@ pub trait NativeScheduler: StagePlanner {
         }
 
         self.state().event_queues.insert(jt.run_id, VecDeque::new());
+        self.job_started(jt.run_id);
+        let outcome = self.drive_job(jt.clone()).await;
+        self.job_finished(jt.run_id);
+        outcome
+    }
 
+    /// Body of [`event_process_loop`](Self::event_process_loop); the caller releases the
+    /// job's resources whichever way this returns.
+    async fn drive_job<T: Data, U: Data + Clone, F, L>(
+        &self,
+        jt: Arc<JobTracker<F, U, T, L>>,
+    ) -> LibResult<Vec<U>>
+    where
+        Self: Sized,
+        F: PartitionTask<T, U>,
+        L: JobListener,
+    {
+        let run_id = jt.run_id;
+        let deadline = self.job_timeout().map(|t| (Instant::now() + t, t));
         let mut results: Vec<Option<U>> = (0..jt.num_output_parts).map(|_| None).collect();
         // Timestamp of the oldest unresubmitted failure; None when jt.failed is empty.
         let mut fetch_failure_start: Option<Instant> = None;
+        // Keyed by partition, not task id: every resubmit allocates a fresh task id.
         let mut task_failure_counts: HashMap<(usize, usize), usize> = HashMap::new();
 
         self.submit_stage(jt.final_stage.clone(), jt.clone())
@@ -461,11 +556,18 @@ pub trait NativeScheduler: StagePlanner {
 
         let mut num_finished = 0;
         while num_finished != jt.num_output_parts {
-            if let Some(reason) = self.state().take_job_abort(jt.run_id) {
-                self.state().event_queues.remove(&jt.run_id);
+            if self.job_cancelled(run_id) {
+                return Err(SchedulerError::Cancelled(run_id));
+            }
+            if let Some((end, timeout)) = deadline
+                && Instant::now() >= end
+            {
+                return Err(SchedulerError::JobTimeout { run_id, timeout });
+            }
+            if let Some(reason) = self.state().take_job_abort(run_id) {
                 return Err(SchedulerError::JobAborted(reason));
             }
-            let event_option = self.wait_for_event(jt.run_id, self.poll_timeout());
+            let event_option = self.wait_for_event(run_id, self.poll_timeout()).await;
 
             if let Some(evt) = event_option {
                 let stage = self
@@ -491,45 +593,22 @@ pub trait NativeScheduler: StagePlanner {
                         fetch_failure_start.get_or_insert_with(Instant::now);
                     }
                     Error(error) => {
-                        let key = (evt.task.get_stage_id(), evt.task.get_task_id());
-                        let count = task_failure_counts.entry(key).or_insert(0);
-                        *count += 1;
-                        if *count >= self.max_failures() {
-                            return Err(SchedulerError::MaxTaskFailures(error.to_string()));
-                        }
-                        log::warn!(
-                            "task {}/{} error (attempt {}/{}): retrying stage",
-                            evt.task.get_stage_id(),
-                            evt.task.get_task_id(),
-                            count,
-                            self.max_failures(),
-                        );
-                        let m = self.state();
-                        let failed_stage = m.fetch_from_stage_cache(evt.task.get_stage_id());
-                        // submit_stage() no-ops for a stage still marked running.
-                        jt.running.lock().remove(&failed_stage);
-                        jt.failed.lock().insert(failed_stage);
-                        fetch_failure_start.get_or_insert_with(Instant::now);
+                        self.retry_failed_task(
+                            &jt,
+                            &evt.task,
+                            error.to_string(),
+                            &mut task_failure_counts,
+                            &mut fetch_failure_start,
+                        )?;
                     }
                     OtherFailure(msg) => {
-                        let key = (evt.task.get_stage_id(), evt.task.get_task_id());
-                        let count = task_failure_counts.entry(key).or_insert(0);
-                        *count += 1;
-                        if *count >= self.max_failures() {
-                            return Err(SchedulerError::MaxTaskFailures(msg));
-                        }
-                        log::warn!(
-                            "task {}/{} failure (attempt {}/{}): retrying stage",
-                            evt.task.get_stage_id(),
-                            evt.task.get_task_id(),
-                            count,
-                            self.max_failures(),
-                        );
-                        let m = self.state();
-                        let failed_stage = m.fetch_from_stage_cache(evt.task.get_stage_id());
-                        jt.running.lock().remove(&failed_stage);
-                        jt.failed.lock().insert(failed_stage);
-                        fetch_failure_start.get_or_insert_with(Instant::now);
+                        self.retry_failed_task(
+                            &jt,
+                            &evt.task,
+                            msg,
+                            &mut task_failure_counts,
+                            &mut fetch_failure_start,
+                        )?;
                     }
                 }
             }
@@ -550,14 +629,54 @@ pub trait NativeScheduler: StagePlanner {
             }
         }
 
-        self.state().event_queues.remove(&jt.run_id);
-        Ok(results
+        results
             .into_iter()
-            .map(|s| match s {
-                Some(v) => v,
-                None => panic!("some results still missing"),
+            .enumerate()
+            .map(|(output_id, result)| {
+                result.ok_or_else(|| {
+                    SchedulerError::JobAborted(format!(
+                        "job finished without a result for output partition {output_id}"
+                    ))
+                })
             })
-            .collect())
+            .collect()
+    }
+
+    /// Count one failure against the task's `(stage, partition)` and mark its stage for
+    /// resubmission, or fail the job once the partition has used up `max_task_failures()`.
+    fn retry_failed_task<T: Data, U: Data, F, L>(
+        &self,
+        jt: &Arc<JobTracker<F, U, T, L>>,
+        task: &TaskOption,
+        reason: String,
+        counts: &mut HashMap<(usize, usize), usize>,
+        failure_start: &mut Option<Instant>,
+    ) -> LibResult<()>
+    where
+        F: PartitionTask<T, U>,
+        L: JobListener,
+    {
+        // A late failure from an attempt whose partition already completed changes nothing.
+        if task_output_finished(jt, task) {
+            return Ok(());
+        }
+        let stage_id = task.get_stage_id();
+        let count = counts.entry((stage_id, task_partition(task))).or_insert(0);
+        *count += 1;
+        if *count >= self.max_task_failures() {
+            return Err(SchedulerError::MaxTaskFailures(reason));
+        }
+        log::warn!(
+            "task {stage_id}/{} failed ({count}/{} for this partition): {reason}; retrying stage",
+            task.get_task_id(),
+            self.max_task_failures(),
+        );
+        let failed_stage = self.state().fetch_from_stage_cache(stage_id);
+        // submit_stage() no-ops for a stage still marked running.
+        jt.running.lock().remove(&failed_stage);
+        jt.failed.lock().insert(failed_stage);
+        failure_start.get_or_insert_with(Instant::now);
+        Ok(())
     }
 
     fn submit_task<T: Data, U: Data, F>(&self, task: TaskOption, target_executor: SocketAddrV4)

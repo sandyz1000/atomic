@@ -4,7 +4,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::data::Data;
-use crate::distributed::{WireDecode, WireEncode, WireSerde};
+use crate::distributed::{WireDecode, WireEncode, WireSerde, WireUsize};
+use crate::error::{DataError, DataResult};
 
 pub fn hash<T: Hash>(t: &T) -> u64 {
     let mut s: FxHasher = Default::default();
@@ -28,6 +29,14 @@ pub fn hash<T: Hash>(t: &T) -> u64 {
 pub trait CustomPartitioner: Send + Sync {
     fn num_partitions(&self) -> usize;
     fn get_partition_for_key(&self, key: &dyn Any) -> usize;
+
+    /// Fallible form of [`get_partition_for_key`](Self::get_partition_for_key). The engine
+    /// calls this one, so a partitioner that can detect a wrong key type reports it as an
+    /// error and fails the job instead of panicking a worker thread. The default delegates
+    /// to the infallible method.
+    fn try_partition_for_key(&self, key: &dyn Any) -> DataResult<usize> {
+        Ok(self.get_partition_for_key(key))
+    }
 }
 
 /// A `CustomPartitioner` that can be **shipped to workers** by name instead of by
@@ -99,18 +108,32 @@ impl<P: TypedPartitioner> CustomPartitioner for P {
         TypedPartitioner::num_partitions(self)
     }
     fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-        let k = key.downcast_ref::<P::Key>().unwrap_or_else(|| {
-            panic!(
+        // The engine goes through `try_partition_for_key`; this infallible form exists for
+        // callers that hold a typed partitioner and cannot supply a wrong key.
+        self.try_partition_for_key(key)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+    fn try_partition_for_key(&self, key: &dyn Any) -> DataResult<usize> {
+        let k = key.downcast_ref::<P::Key>().ok_or_else(|| {
+            DataError::DowncastFailure(format!(
                 "TypedPartitioner: key is not {}",
                 std::any::type_name::<P::Key>()
-            )
-        });
-        self.partition(k)
+            ))
+        })?;
+        Ok(self.partition(k))
     }
 }
 
-/// Type-erased function mapping a key (`&dyn Any`) to a partition index.
-pub type PartitionFn = Arc<dyn Fn(&dyn Any) -> usize + Send + Sync>;
+/// Type-erased function mapping a key (`&dyn Any`) to a partition index, or an error when
+/// the key is not of the type the partitioner was built for.
+pub type PartitionFn = Arc<dyn Fn(&dyn Any) -> DataResult<usize> + Send + Sync>;
+
+fn key_mismatch<K>() -> DataError {
+    DataError::DowncastFailure(format!(
+        "partitioner key type mismatch: expected {}",
+        std::any::type_name::<K>()
+    ))
+}
 
 /// Partitioner enum for creating Rdd partitions
 #[derive(Clone)]
@@ -151,11 +174,11 @@ pub enum Partitioner {
 impl Partitioner {
     /// Create a hash partitioner for keys of type K
     pub fn hash<K: Data + Hash + Eq>(num_partitions: usize) -> Self {
-        let get_partition_fn = Arc::new(move |key: &dyn Any| -> usize {
-            let key = key.downcast_ref::<K>().unwrap();
+        let get_partition_fn = Arc::new(move |key: &dyn Any| -> DataResult<usize> {
+            let key = key.downcast_ref::<K>().ok_or_else(key_mismatch::<K>)?;
             let mut s: FxHasher = Default::default();
             key.hash(&mut s);
-            (s.finish() as usize) % num_partitions
+            Ok((s.finish() as usize) % num_partitions)
         });
 
         Partitioner::Hash {
@@ -172,17 +195,33 @@ impl Partitioner {
     /// - last partition: key >= bounds[last]
     ///
     /// Pass `ascending = false` to reverse the ordering (largest keys to partition 0).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the bounds cannot be encoded. Use [`try_range`](Self::try_range) to get
+    /// the error instead.
     pub fn range<K>(bounds: Vec<K>, ascending: bool) -> Self
+    where
+        K: Data + Ord + Clone + WireSerde,
+    {
+        Self::try_range(bounds, ascending).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Fallible form of [`range`](Self::range).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bounds cannot be encoded: a partitioner whose bounds are lost would
+    /// route keys differently on a worker than on the driver.
+    pub fn try_range<K>(bounds: Vec<K>, ascending: bool) -> DataResult<Self>
     where
         K: Data + Ord + Clone + WireSerde,
     {
         let num_partitions = bounds.len() + 1;
         // Capture the bounds in serializable form so this partitioner can be shipped to workers.
-        let bounds_bytes = bounds.encode_wire().unwrap_or_default();
-        let get_partition_fn = Arc::new(move |key: &dyn Any| -> usize {
-            let k = key
-                .downcast_ref::<K>()
-                .expect("RangePartitioner: key type mismatch");
+        let bounds_bytes = bounds.encode_wire()?;
+        let get_partition_fn = Arc::new(move |key: &dyn Any| -> DataResult<usize> {
+            let k = key.downcast_ref::<K>().ok_or_else(key_mismatch::<K>)?;
             // For ascending bounds [b0, b1, ...]: key < b0 → 0, b0 <= key < b1 → 1, ...
             // For descending bounds [b0, b1, ...] (b0 > b1): key >= b0 → 0, b1 <= key < b0 → 1, ...
             let part = if ascending {
@@ -190,14 +229,14 @@ impl Partitioner {
             } else {
                 bounds.partition_point(|b| b >= k)
             };
-            part.min(num_partitions.saturating_sub(1))
+            Ok(part.min(num_partitions.saturating_sub(1)))
         });
-        Partitioner::Range {
+        Ok(Partitioner::Range {
             num_partitions,
             ascending,
             bounds_bytes,
             get_partition_fn,
-        }
+        })
     }
 
     /// Build a `Partitioner` from any type that implements `CustomPartitioner`.
@@ -211,7 +250,7 @@ impl Partitioner {
         Partitioner::Custom {
             num_partitions: n,
             name: None,
-            get_partition_fn: Arc::new(move |key| p.get_partition_for_key(key)),
+            get_partition_fn: Arc::new(move |key| p.try_partition_for_key(key)),
         }
     }
 
@@ -223,7 +262,7 @@ impl Partitioner {
         Partitioner::Custom {
             num_partitions,
             name: Some(P::NAME.to_string()),
-            get_partition_fn: Arc::new(move |key| p.get_partition_for_key(key)),
+            get_partition_fn: Arc::new(move |key| p.try_partition_for_key(key)),
         }
     }
 
@@ -266,7 +305,25 @@ impl Partitioner {
         }
     }
 
+    /// The partition index for `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is not of the type this partitioner was built for. The engine's
+    /// shuffle paths use [`try_get_partition`](Self::try_get_partition) and fail the task
+    /// instead.
     pub fn get_partition(&self, key: &dyn Any) -> usize {
+        self.try_get_partition(key)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Fallible form of [`get_partition`](Self::get_partition).
+    ///
+    /// # Errors
+    ///
+    /// [`DataError::DowncastFailure`] if `key` is not of the type this partitioner was
+    /// built for.
+    pub fn try_get_partition(&self, key: &dyn Any) -> DataResult<usize> {
         match self {
             Partitioner::Hash {
                 get_partition_fn, ..
@@ -317,14 +374,17 @@ impl Partitioner {
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum PartitionerSchema {
     Hash {
+        #[rkyv(with = WireUsize)]
         num_parts: usize,
     },
     Range {
+        #[rkyv(with = WireUsize)]
         num_parts: usize,
         ascending: bool,
         bounds_bytes: Vec<u8>,
     },
     Custom {
+        #[rkyv(with = WireUsize)]
         num_parts: usize,
         /// Registry name of a [`NamedPartitioner`], if this came from
         /// `partition_by_named`. `None` → degrades to hash on the worker.
@@ -370,20 +430,32 @@ impl PartitionerSchema {
 
     /// Reconstruct the real partitioner for an ordered key: `Range` decodes its bounds back into a
     /// `RangePartitioner`; `Hash`/`Custom` produce a hash partitioner.
-    pub fn into_partitioner<K>(&self) -> Partitioner
+    ///
+    /// # Errors
+    ///
+    /// For `Range`, fails if the bounds do not decode or do not match `num_parts`. Falling
+    /// back to empty bounds would send every key to one partition and drop the shuffle's
+    /// ordering without any signal, so the job fails instead.
+    pub fn into_partitioner<K>(&self) -> DataResult<Partitioner>
     where
         K: Data + Ord + Clone + Hash + Eq + WireSerde,
     {
         match self {
             PartitionerSchema::Range {
+                num_parts,
                 ascending,
                 bounds_bytes,
-                ..
             } => {
-                let bounds: Vec<K> = Vec::<K>::decode_wire(bounds_bytes).unwrap_or_default();
-                Partitioner::range(bounds, *ascending)
+                let bounds: Vec<K> = Vec::<K>::decode_wire(bounds_bytes)?;
+                if bounds.len() + 1 != *num_parts {
+                    return Err(DataError::Other(format!(
+                        "range partitioner expects {num_parts} partitions but carries {} bounds",
+                        bounds.len()
+                    )));
+                }
+                Partitioner::try_range(bounds, *ascending)
             }
-            _ => Partitioner::hash::<K>(self.num_partitions()),
+            _ => Ok(Partitioner::hash::<K>(self.num_partitions())),
         }
     }
 }

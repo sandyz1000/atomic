@@ -19,6 +19,7 @@
 
 pub mod base;
 pub mod dag;
+mod dispatch_rt;
 pub mod distributed;
 pub mod error;
 pub mod job;

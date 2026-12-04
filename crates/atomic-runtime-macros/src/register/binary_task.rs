@@ -18,7 +18,7 @@ impl Parse for BinaryTaskInput {
     }
 }
 
-/// Register a [`BinaryTask`](atomic_compute::task_traits::BinaryTask) as a dispatchable
+/// Register a `BinaryTask` as a dispatchable
 /// builtin, keyed by its `NAME`. Handles the `Fold` / `Aggregate` / `Reduce` actions by
 /// folding the partition through `BinaryTask::call`, seeded by the first element — so an
 /// empty partition returns empty bytes (the driver skips it) rather than needing an

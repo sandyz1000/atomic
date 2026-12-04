@@ -34,15 +34,7 @@ where
             runtime: TaskRuntime::Native,
             payload: task.encode_params(),
         };
-        let staged = Self::stage_op(self.staged, &self.rdd, op)
-            .expect("map_task: failed to encode source partitions");
-        let id = context.new_rdd_id();
-        TypedRdd {
-            rdd: Arc::new(ParallelCollection::new(id, Vec::<U>::new(), 1)),
-            context,
-            staged: Some(staged),
-            _marker: PhantomData,
-        }
+        self.stage(op)
     }
 
     /// Filter using a `#[task]`-registered predicate (return type `bool`).
@@ -74,17 +66,9 @@ where
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::Filter),
             runtime: TaskRuntime::Native,
-            payload: vec![],
+            payload: task.encode_params(),
         };
-        let staged = Self::stage_op(self.staged, &self.rdd, op)
-            .expect("filter_task: failed to encode source partitions");
-        let id = context.new_rdd_id();
-        TypedRdd {
-            rdd: Arc::new(ParallelCollection::new(id, Vec::<T>::new(), 1)),
-            context,
-            staged: Some(staged),
-            _marker: PhantomData,
-        }
+        self.stage(op)
     }
 
     /// FlatMap using a `#[task]`-registered function returning `Vec<U>`.
@@ -115,17 +99,9 @@ where
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::FlatMap),
             runtime: TaskRuntime::Native,
-            payload: vec![],
+            payload: task.encode_params(),
         };
-        let staged = Self::stage_op(self.staged, &self.rdd, op)
-            .expect("flat_map_task: failed to encode source partitions");
-        let id = context.new_rdd_id();
-        TypedRdd {
-            rdd: Arc::new(ParallelCollection::new(id, Vec::<U>::new(), 1)),
-            context,
-            staged: Some(staged),
-            _marker: PhantomData,
-        }
+        self.stage(op)
     }
 
     /// Apply a `#[task]`-registered `Vec<T> -> Vec<U>` function to each whole partition.
@@ -160,15 +136,7 @@ where
             runtime: TaskRuntime::Native,
             payload: task.encode_params(),
         };
-        let staged = Self::stage_op(self.staged, &self.rdd, op)
-            .expect("map_partitions_task: failed to encode source partitions");
-        let id = context.new_rdd_id();
-        TypedRdd {
-            rdd: Arc::new(ParallelCollection::new(id, Vec::<U>::new(), 1)),
-            context,
-            staged: Some(staged),
-            _marker: PhantomData,
-        }
+        self.stage(op)
     }
 
     /// Fold all elements using a `#[task]`-registered binary function.
@@ -414,27 +382,26 @@ where
         Ok(crate::builtin_tasks::hll::hll_estimate(&regs))
     }
 
-    /// Build (or extend) a `StagedPipeline` for distributed lazy dispatch.
+    /// Appends `op` to this RDD's pipeline, starting one over the current RDD if none is
+    /// staged, and returns the RDD that carries the extended pipeline.
     ///
-    /// If a pipeline was already staged, appends `op` and returns it.
-    /// Otherwise encodes the source `rdd` partitions once and starts a new pipeline.
-    pub(super) fn stage_op(
-        staged: Option<StagedPipeline>,
-        rdd: &RddRef<T>,
-        op: Step,
-    ) -> Result<StagedPipeline, crate::error::ComputeError> {
-        match staged {
-            Some(mut s) => {
-                s.steps.push(op);
-                Ok(s)
-            }
-            None => {
-                let source_partitions = Context::encode_rdd_partitions(rdd.clone())?;
-                Ok(StagedPipeline {
-                    source_partitions,
-                    steps: vec![op],
-                })
-            }
+    /// Nothing is encoded here: the source is encoded when an action dispatches the plan,
+    /// or when another transform first reads the result through the [`StagedRdd`] node.
+    fn stage<U>(self, op: Step) -> TypedRdd<U>
+    where
+        U: Data + Clone + WireSerde,
+    {
+        let plan = match &self.staged {
+            Some(plan) => plan.then(op),
+            None => StagedPlan::start(self.rdd.clone(), op),
+        };
+        let id = self.context.new_rdd_id();
+        let node = StagedRdd::<U>::new(id, self.context.clone(), plan.clone());
+        TypedRdd {
+            rdd: Arc::new(node),
+            context: self.context,
+            staged: Some(plan),
+            _marker: PhantomData,
         }
     }
 }

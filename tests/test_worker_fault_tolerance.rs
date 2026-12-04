@@ -41,7 +41,9 @@ fn capabilities(steps: &[&str]) -> WorkerCapabilities {
 fn test_worker_selectable() {
     let sched = DistributedScheduler::new(3);
     let addr = worker_addr(29100);
-    sched.register_worker(addr, capabilities(&[]));
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register");
 
     let selected = sched.next_executor().unwrap();
     assert_eq!(
@@ -55,8 +57,12 @@ fn test_worker_selectable() {
 fn test_register_worker_idempotent() {
     let sched = DistributedScheduler::new(3);
     let addr = worker_addr(29101);
-    sched.register_worker(addr, capabilities(&[]));
-    sched.register_worker(addr, capabilities(&[]));
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register");
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register");
 
     // First call returns the worker.
     let first = sched.next_executor().unwrap();
@@ -84,7 +90,9 @@ fn test_next_executor_empty() {
 fn test_empty_ops_accepts() {
     let sched = DistributedScheduler::new(3);
     let addr = worker_addr(29102);
-    sched.register_worker(addr, capabilities(&[])); // empty = accept all
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register"); // empty = accept all
     // No assertion needed — if next_executor_with_capacity() returns Ok the
     // capability check is not blocking.
     assert!(sched.next_executor_with_capacity().is_ok());
@@ -125,7 +133,9 @@ async fn test_worker_tcp_removal() {
     });
 
     let sched = DistributedScheduler::new(3);
-    sched.register_worker(addr, capabilities(&[]));
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register");
 
     // Confirm the worker is initially registered.
     assert_eq!(sched.next_executor().unwrap(), addr);
@@ -165,7 +175,9 @@ async fn test_worker_tcp_removal() {
 
     // Bug B8 (cont): there is no way to re-add the worker without restarting
     // the driver. Document this with a re-registration attempt.
-    sched.register_worker(addr, capabilities(&[]));
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register");
     assert!(
         sched.next_executor().is_ok(),
         "After re-registration the worker must be selectable again. \
@@ -206,7 +218,9 @@ async fn test_exponential_backoff() {
 
     // max_failures = 2 → 3 total attempts, backoff after attempts 0 and 1.
     let sched = DistributedScheduler::new(2);
-    sched.register_worker(addr, capabilities(&[]));
+    sched
+        .register_worker(addr, capabilities(&[]))
+        .expect("register");
 
     let task = TaskEnvelope::new(
         1,
@@ -246,10 +260,12 @@ async fn test_exponential_backoff() {
 fn test_zero_capacity() {
     let sched = DistributedScheduler::new(3);
     let addr = worker_addr(29103);
-    sched.register_worker(
-        addr,
-        WorkerCapabilities::new("test-worker".to_string(), 0, vec![]),
-    );
+    sched
+        .register_worker(
+            addr,
+            WorkerCapabilities::new("test-worker".to_string(), 0, vec![]),
+        )
+        .expect("register");
 
     let result = sched.next_executor_with_capacity();
     assert!(
@@ -281,7 +297,9 @@ fn removed_clears_outputs() {
 
     let sched = DistributedScheduler::new(3);
     let dead = worker_addr(31500); // 127.0.0.1 — matches map 0's host
-    sched.register_worker(dead, capabilities(&[]));
+    sched
+        .register_worker(dead, capabilities(&[]))
+        .expect("register");
     sched.remove_worker(dead);
 
     let locs = tracker.map_output_uris.get(&0).unwrap().clone();

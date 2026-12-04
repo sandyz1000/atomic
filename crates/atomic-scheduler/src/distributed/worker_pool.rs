@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 
-use atomic_data::distributed::{EngineAction, Step, StepKind, WorkerCapabilities, decode_payload};
+use atomic_data::distributed::{
+    EngineAction, ShuffleMapPayload, Step, StepKind, WorkerCapabilities, decode_payload,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{LibResult, SchedulerError};
@@ -51,13 +53,27 @@ impl WorkerProbe {
     }
 }
 
-/// RAII guard that decrements a worker's inflight counter when dropped.
-pub struct InflightGuard(pub(crate) Arc<AtomicI16>);
+/// RAII guard that decrements a worker's inflight counter when dropped and wakes tasks
+/// queued for a slot.
+pub struct InflightGuard {
+    counter: Arc<AtomicI16>,
+    freed: Arc<tokio::sync::Notify>,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+        self.freed.notify_waiters();
     }
+}
+
+/// Outcome of one attempt to claim an in-flight slot.
+enum Placement {
+    Placed(SocketAddrV4, InflightGuard),
+    /// Workers exist but every eligible one is at capacity.
+    Busy,
+    /// No registered worker can take a task.
+    NoWorker,
 }
 
 impl DistributedScheduler {
@@ -114,31 +130,69 @@ impl DistributedScheduler {
         self.worker_capabilities.contains_key(endpoint)
     }
 
-    pub fn register_worker(&self, endpoint: SocketAddrV4, capabilities: WorkerCapabilities) {
-        let driver_fp = self.driver_fingerprint;
-        let worker_fp = capabilities.registry_fingerprint;
-        if driver_fp != 0 {
-            if worker_fp == 0 {
-                log::warn!(
-                    "worker {endpoint} (id={}) did not advertise a registry fingerprint — \
-                     running an old binary? Proceeding, but task correctness is not guaranteed.",
-                    capabilities.worker_id
-                );
-            } else if worker_fp != driver_fp {
-                log::error!(
-                    "worker {endpoint} (id={}) registry fingerprint mismatch: \
-                     driver={driver_fp:#018x}, worker={worker_fp:#018x}. \
-                     Task implementations diverged — redeploy workers with the same binary.",
-                    capabilities.worker_id
-                );
-            }
-        }
+    /// Admit a worker to the pool.
+    ///
+    /// A worker whose registry fingerprint differs from the driver's, or that reports
+    /// no fingerprint (0) while `allow_unversioned_workers` is off, runs different task
+    /// code than the driver expects. It is refused and never receives a task. A driver
+    /// without a fingerprint of its own has nothing to compare against and accepts any
+    /// worker.
+    ///
+    /// # Errors
+    ///
+    /// [`SchedulerError::WorkerRejected`] when the fingerprint check fails.
+    pub fn register_worker(
+        &self,
+        endpoint: SocketAddrV4,
+        capabilities: WorkerCapabilities,
+    ) -> LibResult<()> {
+        self.check_fingerprint(endpoint, &capabilities)?;
         self.worker_capabilities.insert(endpoint, capabilities);
         self.broadcast_sent.remove(&endpoint);
         let mut servers = self.server_uris.lock();
         if !servers.contains(&endpoint) {
             servers.push_back(endpoint);
         }
+        Ok(())
+    }
+
+    fn check_fingerprint(
+        &self,
+        endpoint: SocketAddrV4,
+        capabilities: &WorkerCapabilities,
+    ) -> LibResult<()> {
+        let driver_fp = self.driver_fingerprint;
+        let worker_fp = capabilities.registry_fingerprint;
+        if driver_fp == 0 {
+            return Ok(());
+        }
+        let reason = if worker_fp == 0 {
+            if self.allow_unversioned_workers {
+                log::warn!(
+                    "worker {endpoint} (id={}) reports no registry fingerprint; accepted because \
+                     unversioned workers are allowed",
+                    capabilities.worker_id
+                );
+                return Ok(());
+            }
+            "no registry fingerprint advertised (old binary?); allow_unversioned_workers is off"
+                .to_string()
+        } else if worker_fp != driver_fp {
+            format!(
+                "registry fingerprint mismatch: driver={driver_fp:#018x}, worker={worker_fp:#018x}; \
+                 redeploy the worker with the driver's binary"
+            )
+        } else {
+            return Ok(());
+        };
+        log::error!(
+            "refusing worker {endpoint} (id={}): {reason}",
+            capabilities.worker_id
+        );
+        Err(SchedulerError::WorkerRejected {
+            endpoint: endpoint.to_string(),
+            reason,
+        })
     }
 
     /// Remove a worker from the active pool and clean up its state.
@@ -171,12 +225,20 @@ impl DistributedScheduler {
     ///
     /// Called by the HTTP `/register` route (or directly in tests) when a new
     /// worker announces itself. Safe to call concurrently with in-flight jobs.
-    pub fn dynamically_add_worker(&self, endpoint: SocketAddrV4, capabilities: WorkerCapabilities) {
+    ///
+    /// # Errors
+    ///
+    /// [`SchedulerError::WorkerRejected`], as for [`register_worker`](Self::register_worker).
+    pub fn dynamically_add_worker(
+        &self,
+        endpoint: SocketAddrV4,
+        capabilities: WorkerCapabilities,
+    ) -> LibResult<()> {
         log::info!(
             "dynamic worker registration: {endpoint} (max_tasks={})",
             capabilities.max_tasks
         );
-        self.register_worker(endpoint, capabilities);
+        self.register_worker(endpoint, capabilities)
     }
 
     /// Round-robin pick of the next available worker endpoint.
@@ -223,6 +285,84 @@ impl DistributedScheduler {
         ))
     }
 
+    /// Claim an in-flight slot, queueing until one frees up.
+    ///
+    /// `preferred` is a placement hint (a cache or state holder); it is honored while that
+    /// worker is registered, queueing for its slot, and ignored once it is gone. Capacity
+    /// is checked and claimed under the placement lock, so concurrent callers can never
+    /// push a worker past its `max_tasks`.
+    ///
+    /// # Errors
+    ///
+    /// `NoCompatibleWorker` when no registered worker can ever take a task.
+    pub(crate) async fn acquire_slot(
+        &self,
+        preferred: Option<SocketAddrV4>,
+    ) -> LibResult<(SocketAddrV4, InflightGuard)> {
+        loop {
+            let freed = self.capacity_freed.notified();
+            tokio::pin!(freed);
+            // Register interest before checking, so a slot released in between is not missed.
+            freed.as_mut().enable();
+            match self.try_place(preferred) {
+                Placement::Placed(endpoint, guard) => return Ok((endpoint, guard)),
+                Placement::NoWorker => {
+                    return Err(SchedulerError::NoCompatibleWorker(
+                        "no registered workers".to_string(),
+                    ));
+                }
+                Placement::Busy => {}
+            }
+            tokio::select! {
+                () = freed => {}
+                () = crate::dispatch_rt::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }
+
+    fn try_place(&self, preferred: Option<SocketAddrV4>) -> Placement {
+        let mut servers = self.server_uris.lock();
+        let only = preferred.filter(|endpoint| servers.contains(endpoint));
+        let mut any_capable = false;
+        for _ in 0..servers.len() {
+            let Some(endpoint) = servers.pop_front() else {
+                break;
+            };
+            servers.push_back(endpoint);
+            if only.is_some_and(|wanted| wanted != endpoint) {
+                continue;
+            }
+            let max_tasks = self
+                .worker_capabilities
+                .get(&endpoint)
+                .map(|c| c.max_tasks)
+                .unwrap_or(1);
+            if max_tasks == 0 {
+                continue;
+            }
+            any_capable = true;
+            let counter = Arc::clone(
+                &*self
+                    .inflight
+                    .entry(endpoint)
+                    .or_insert_with(|| Arc::new(AtomicI16::new(0))),
+            );
+            if (counter.load(Ordering::Relaxed).max(0) as u16) < max_tasks {
+                counter.fetch_add(1, Ordering::Relaxed);
+                let guard = InflightGuard {
+                    counter,
+                    freed: Arc::clone(&self.capacity_freed),
+                };
+                return Placement::Placed(endpoint, guard);
+            }
+        }
+        if any_capable {
+            Placement::Busy
+        } else {
+            Placement::NoWorker
+        }
+    }
+
     /// Unified capability check. For regular steps, `cap` is the `task_name`.
     /// For shuffle steps, `cap` is `"shuffle:<shuffle_key>"`.
     ///
@@ -249,8 +389,8 @@ impl DistributedScheduler {
     pub(crate) fn required_capability(op: &Step) -> String {
         match &op.kind {
             StepKind::Engine(EngineAction::ShuffleMap { .. }) => {
-                let key: String =
-                    decode_payload(&op.payload).unwrap_or_else(|_| "<invalid-payload>".to_string());
+                let key = decode_payload::<ShuffleMapPayload>(&op.payload)
+                    .map_or_else(|_| "<invalid-payload>".to_string(), |p| p.type_id);
                 format!("shuffle:{key}")
             }
             _ => op.task_name.clone(),

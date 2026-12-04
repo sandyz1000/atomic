@@ -1,0 +1,5 @@
+error: task_fn! closure arguments must be typed: `|x: T| -> U`
+ --> tests/ui/fail/task_fn_untyped.rs:4:23
+  |
+4 |     let _ = task_fn!(|x| -> i32 { 1 });
+  |                       ^

@@ -1,0 +1,5 @@
+error: a binary task_fn! must be `|a: T, b: T|`: both arguments need the same type
+ --> tests/ui/fail/task_fn_binary_mismatch.rs:4:34
+  |
+4 |     let _ = task_fn!(|a: i32, b: i64| a + b as i32);
+  |                                  ^^^

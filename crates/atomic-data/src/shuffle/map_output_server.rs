@@ -5,18 +5,34 @@ use std::time::Duration;
 
 use crate::distributed::{WireDecode, WireEncode};
 use dashmap::DashMap;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
 pub(crate) type ServerUris = Arc<DashMap<usize, Vec<Option<String>>>>;
 
 const MAX_CONNECTIONS: usize = 500;
+
+/// A request carries one encoded `usize` shuffle id (4 bytes); anything near this size is
+/// not a legitimate request.
+const MAX_REQUEST_BODY: usize = 1024;
+
+/// How long a client may take to send the request head before the connection is dropped.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default for how long a lookup waits for a registered shuffle to receive locations.
+const DEFAULT_LOCATION_WAIT: Duration = Duration::from_secs(30);
+
+/// Environment variable overriding [`DEFAULT_LOCATION_WAIT`], in whole seconds.
+const LOCATION_WAIT_ENV: &str = "ATOMIC_MAP_OUTPUT_WAIT_SECS";
+
+/// Interval between checks while waiting for map outputs to register.
+const LOCATION_POLL: Duration = Duration::from_millis(10);
 const INITIAL_BACKOFF_MS: u64 = 100;
 const MAX_BACKOFF_SECS: u64 = 64;
 
@@ -191,8 +207,13 @@ impl Handler {
             async move { Ok::<_, Infallible>(handle_request(req, uris).await) }
         });
 
+        let mut builder = http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT);
+
         tokio::select! {
-            res = http1::Builder::new().serve_connection(io, service) => {
+            res = builder.serve_connection(io, service) => {
                 res.map_err(|e| Box::new(e) as _)
             }
             _ = self.shutdown.recv() => {
@@ -240,8 +261,27 @@ async fn handle_request(
         );
     }
 
-    let body_bytes = match req.collect().await {
+    let authorized = crate::env::bearer_authorized(
+        req.headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    );
+    if !authorized {
+        log::warn!("map output server: rejected unauthenticated request");
+        return response(StatusCode::UNAUTHORIZED, Bytes::from("unauthorized"));
+    }
+
+    let body_bytes = match Limited::new(req.into_body(), MAX_REQUEST_BODY)
+        .collect()
+        .await
+    {
         Ok(collected) => collected.to_bytes(),
+        Err(e) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            return response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Bytes::from("request body too large"),
+            );
+        }
         Err(e) => {
             log::error!("failed to read request body: {e}");
             return response(
@@ -259,8 +299,15 @@ async fn handle_request(
         }
     };
 
-    let locs = match wait_and_collect_locations(&map_output_uris, shuffle_id).await {
+    let locs = match wait_and_collect_locations(&map_output_uris, shuffle_id, location_wait()).await
+    {
         Ok(locs) => locs,
+        Err(StatusCode::GATEWAY_TIMEOUT) => {
+            return response(
+                StatusCode::GATEWAY_TIMEOUT,
+                Bytes::from("no map output registered before the wait timeout"),
+            );
+        }
         Err(status) => return response(status, Bytes::from("shuffle id not found")),
     };
 
@@ -283,14 +330,33 @@ async fn handle_request(
     }
 }
 
+fn location_wait() -> Duration {
+    std::env::var(LOCATION_WAIT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_LOCATION_WAIT)
+}
+
+/// Waits until `shuffle_id` has at least one registered location.
+///
+/// # Errors
+///
+/// `NOT_FOUND` for an unregistered shuffle; `GATEWAY_TIMEOUT` if it is registered but no
+/// map output arrives within `wait`, so a stalled map stage cannot pin a connection forever.
 async fn wait_and_collect_locations(
     map_output_uris: &ServerUris,
     shuffle_id: usize,
+    wait: Duration,
 ) -> Result<Vec<String>, StatusCode> {
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         match collect_locations(map_output_uris, shuffle_id) {
-            Ok(locs) if !locs.is_empty() => return Ok(locs),
-            Ok(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+            Ok(locs) if locs.iter().any(|uri| !uri.is_empty()) => return Ok(locs),
+            Ok(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(StatusCode::GATEWAY_TIMEOUT);
+            }
+            Ok(_) => tokio::time::sleep(LOCATION_POLL).await,
             Err(status) => return Err(status),
         }
     }
@@ -302,7 +368,12 @@ fn collect_locations(
 ) -> Result<Vec<String>, StatusCode> {
     map_output_uris
         .get(&shuffle_id)
-        .map(|kv| kv.value().iter().flatten().cloned().collect::<Vec<_>>())
+        .map(|kv| {
+            kv.value()
+                .iter()
+                .map(|slot| slot.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        })
         .ok_or(StatusCode::NOT_FOUND)
 }
 
@@ -340,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_flattened_locations() {
+    fn collect_keeps_slot_positions() {
         let uris: ServerUris = Arc::new(DashMap::new());
         uris.insert(
             3,
@@ -352,13 +423,23 @@ mod tests {
         );
 
         let got = collect_locations(&uris, 3).unwrap();
+        // A cleared slot stays in place as an empty string, so map ids keep their positions.
         assert_eq!(
             got,
             vec![
                 "http://10.0.0.1:9000".to_string(),
+                String::new(),
                 "http://10.0.0.2:9000".to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn wait_collect_timeout() {
+        let uris: ServerUris = Arc::new(DashMap::new());
+        uris.insert(6, vec![None]);
+        let got = wait_and_collect_locations(&uris, 6, Duration::from_millis(50)).await;
+        assert_eq!(got, Err(StatusCode::GATEWAY_TIMEOUT));
     }
 
     #[tokio::test]
@@ -374,7 +455,9 @@ mod tests {
             }
         });
 
-        let got = wait_and_collect_locations(&uris, 5).await.unwrap();
-        assert_eq!(got, vec!["http://10.0.0.3:9000".to_string()]);
+        let got = wait_and_collect_locations(&uris, 5, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(got, vec![String::new(), "http://10.0.0.3:9000".to_string()]);
     }
 }

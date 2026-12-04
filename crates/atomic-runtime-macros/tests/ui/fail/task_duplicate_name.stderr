@@ -1,0 +1,35 @@
+error[E0428]: the name `double` is defined multiple times
+ --> tests/ui/fail/task_duplicate_name.rs:8:1
+  |
+3 | #[task]
+  | ------- previous definition of the value `double` here
+...
+8 | #[task]
+  | ^^^^^^^ `double` redefined here
+  |
+  = note: `double` must be defined only once in the value namespace of this module
+  = note: this error originates in the attribute macro `task` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0428]: the name `__atomic_dispatch_double` is defined multiple times
+ --> tests/ui/fail/task_duplicate_name.rs:8:1
+  |
+3 | #[task]
+  | ------- previous definition of the value `__atomic_dispatch_double` here
+...
+8 | #[task]
+  | ^^^^^^^ `__atomic_dispatch_double` redefined here
+  |
+  = note: `__atomic_dispatch_double` must be defined only once in the value namespace of this module
+  = note: this error originates in the attribute macro `task` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0428]: the name `Double` is defined multiple times
+ --> tests/ui/fail/task_duplicate_name.rs:8:1
+  |
+3 | #[task]
+  | ------- previous definition of the type `Double` here
+...
+8 | #[task]
+  | ^^^^^^^ `Double` redefined here
+  |
+  = note: `Double` must be defined only once in the type namespace of this module
+  = note: this error originates in the attribute macro `task` (in Nightly builds, run with -Z macro-backtrace for more info)

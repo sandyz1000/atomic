@@ -5,7 +5,11 @@ use atomic_data::{
     rdd::RddBase,
 };
 use futures::future::try_join_all;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 use crate::{
     error::{LibResult, SchedulerError},
@@ -59,7 +63,27 @@ impl DistributedScheduler {
     ///
     /// Returns one descriptor per dispatched shuffle stage so callers can persist recovery
     /// metadata (`dep + steps`) alongside scheduler state.
+    ///
+    /// All stages share one `job_timeout` budget: past it the dispatch futures are dropped
+    /// (closing their worker connections) and the call returns `JobTimeout`.
     pub async fn run_pending_shuffle_stages(
+        &self,
+        rdd: &Arc<dyn RddBase>,
+        preceding_steps: Vec<Step>,
+    ) -> LibResult<Vec<ActiveShuffleStage>> {
+        let work = self.dispatch_pending_shuffle_stages(rdd, preceding_steps);
+        let Some(timeout) = self.job_timeout else {
+            return work.await;
+        };
+        tokio::select! {
+            outcome = work => outcome,
+            () = crate::dispatch_rt::sleep(timeout) => {
+                Err(SchedulerError::JobTimeout { run_id: 0, timeout })
+            }
+        }
+    }
+
+    async fn dispatch_pending_shuffle_stages(
         &self,
         rdd: &Arc<dyn RddBase>,
         preceding_steps: Vec<Step>,
@@ -97,20 +121,28 @@ impl DistributedScheduler {
     /// phase can locate and fetch the right buckets from each worker.
     ///
     /// **Fault recovery**: on stage-level failure, stale URIs are cleared from
-    /// `MapOutputTracker` and the entire map stage is re-submitted (up to `max_failures` times).
+    /// `MapOutputTracker` and the entire map stage is re-submitted.
+    ///
+    /// Each map partition has one failure budget of `max_task_failures`, drawn on by both
+    /// task retries and stage resubmits, so the layers add up instead of multiplying. A
+    /// partition that spends its budget fails the stage with `MaxTaskFailures`.
     pub async fn run_shuffle_map_stage(
         &self,
         shuffle_id: usize,
         steps: Vec<Step>,
         partitions: Vec<Vec<u8>>,
     ) -> LibResult<()> {
-        let max_retries = self.max_failures;
-        super::retry::retry_with_backoff(max_retries, 200, || {
+        let max_retries = self.max_task_failures.saturating_sub(1);
+        let budgets: Arc<Vec<AtomicUsize>> =
+            Arc::new(partitions.iter().map(|_| AtomicUsize::new(0)).collect());
+        let not_exhausted = |e: &SchedulerError| !matches!(e, SchedulerError::MaxTaskFailures(_));
+        super::retry::retry_with_backoff(max_retries, 200, not_exhausted, || {
             let steps = steps.clone();
             let partitions = partitions.clone();
+            let budgets = Arc::clone(&budgets);
             async move {
                 let result = self
-                    .run_map_stage_inner(shuffle_id, steps, partitions)
+                    .run_map_stage_inner(shuffle_id, steps, partitions, &budgets)
                     .await;
                 if let Err(ref e) = result {
                     // Clear stale map output URIs so the reduce phase doesn't try
@@ -131,10 +163,28 @@ impl DistributedScheduler {
 
     /// Dispatch one shuffle-map `TaskEnvelope`, retrying `RetryableFailure` results
     /// with backoff, and return the worker's shuffle-server URI on success.
-    async fn submit_shuffle_map_task(&self, task: &TaskEnvelope) -> LibResult<Option<String>> {
-        let mut retry_count = 0usize;
+    ///
+    /// `budget` counts this partition's failures across every retry layer; the failure
+    /// that reaches `max_task_failures` ends the task with `MaxTaskFailures`.
+    async fn submit_shuffle_map_task(
+        &self,
+        task: &TaskEnvelope,
+        budget: &AtomicUsize,
+    ) -> LibResult<Option<String>> {
+        let spend = |reason: String| {
+            let used = budget.fetch_add(1, Ordering::SeqCst) + 1;
+            (used < self.max_task_failures)
+                .then_some(used)
+                .ok_or(SchedulerError::MaxTaskFailures(reason))
+        };
         loop {
-            let (result, _worker) = self.submit_native_task(task, None).await?;
+            let (result, _worker) = match self.submit_native_task(task, None).await {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    spend(e.to_string())?;
+                    return Err(e);
+                }
+            };
             match result.status {
                 atomic_data::distributed::ResultStatus::FatalFailure
                 | atomic_data::distributed::ResultStatus::CacheMiss => {
@@ -145,16 +195,13 @@ impl DistributedScheduler {
                     ));
                 }
                 atomic_data::distributed::ResultStatus::RetryableFailure => {
-                    if retry_count < self.max_failures {
-                        retry_count += 1;
-                        let delay =
-                            std::time::Duration::from_millis(200 * (1u64 << retry_count).min(16));
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(SchedulerError::TaskFailed(result.error.unwrap_or_else(
-                        || "shuffle map retryable failure exhausted".to_string(),
-                    )));
+                    let reason = result
+                        .error
+                        .unwrap_or_else(|| "shuffle map retryable failure".to_string());
+                    let used = spend(reason)?;
+                    let delay = Duration::from_millis(200 * (1u64 << used).min(16));
+                    crate::dispatch_rt::sleep(delay).await;
+                    continue;
                 }
                 atomic_data::distributed::ResultStatus::Success => {
                     self.merge_accumulator(&result.accumulator_deltas);
@@ -177,8 +224,6 @@ impl DistributedScheduler {
         steps: Vec<Step>,
         partition: Vec<u8>,
     ) -> LibResult<()> {
-        use std::sync::atomic::Ordering;
-
         let m = self.state();
         let stage_id = m.get_next_stage_id();
         let task_id = m.get_next_task_id();
@@ -188,12 +233,16 @@ impl DistributedScheduler {
             0, stage_id, task_id, attempt_id, map_id, trace_id, steps, partition,
         );
 
-        let uri = self.submit_shuffle_map_task(&task).await?.ok_or_else(|| {
-            SchedulerError::TaskFailed(format!(
-                "shuffle-map recovery for shuffle {shuffle_id} map {map_id} \
+        let budget = AtomicUsize::new(0);
+        let uri = self
+            .submit_shuffle_map_task(&task, &budget)
+            .await?
+            .ok_or_else(|| {
+                SchedulerError::TaskFailed(format!(
+                    "shuffle-map recovery for shuffle {shuffle_id} map {map_id} \
                  returned no shuffle URI"
-            ))
-        })?;
+                ))
+            })?;
         if !m.register_map_output(shuffle_id, map_id, uri.clone()) {
             return Err(SchedulerError::TaskFailed(format!(
                 "shuffle-map recovery for shuffle {shuffle_id} map {map_id}: \
@@ -212,9 +261,8 @@ impl DistributedScheduler {
         shuffle_id: usize,
         steps: Vec<Step>,
         partitions: Vec<Vec<u8>>,
+        budgets: &[AtomicUsize],
     ) -> LibResult<()> {
-        use std::sync::atomic::Ordering;
-
         let num_partitions = partitions.len();
         let m = self.state();
         let stage_id = {
@@ -238,7 +286,9 @@ impl DistributedScheduler {
                 data,
             );
             async move {
-                let uri = self.submit_shuffle_map_task(&task).await?;
+                let uri = self
+                    .submit_shuffle_map_task(&task, &budgets[part_id])
+                    .await?;
                 Ok::<_, SchedulerError>((part_id, uri))
             }
         });

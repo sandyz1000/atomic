@@ -39,6 +39,8 @@ pub type MapOutputRecovery = Arc<dyn Fn(usize, usize) -> bool + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct LocalScheduler {
     max_failures: usize,
+    /// Wall-clock budget for one job; `None` for no deadline.
+    job_timeout: Option<Duration>,
     attempt_id: Arc<AtomicUsize>,
     resubmit_timeout: u128,
     poll_timeout: u64,
@@ -63,6 +65,7 @@ impl LocalScheduler {
         LocalScheduler {
             state: SchedulerState::new().with_coalesce_threshold(coalesce_threshold_bytes),
             max_failures,
+            job_timeout: None,
             attempt_id: Arc::new(AtomicUsize::new(0)),
             resubmit_timeout: 2000,
             poll_timeout: 50,
@@ -70,6 +73,12 @@ impl LocalScheduler {
             map_output_recovery: Arc::new(std::sync::OnceLock::new()),
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Wall-clock budget for one job. `None` removes the deadline.
+    pub fn with_job_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.job_timeout = timeout;
+        self
     }
 
     /// Install the distributed map-output recovery hook. First call wins;
@@ -342,8 +351,12 @@ impl NativeScheduler for LocalScheduler {
         jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id));
     }
 
-    fn max_failures(&self) -> usize {
+    fn max_task_failures(&self) -> usize {
         self.max_failures
+    }
+
+    fn job_timeout(&self) -> Option<Duration> {
+        self.job_timeout
     }
 
     fn resubmit_timeout(&self) -> u128 {

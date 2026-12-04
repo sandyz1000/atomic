@@ -176,6 +176,8 @@ fn task_capture_wire() {
         (F::NAME.to_string(), t.encode_params())
     }
     let factor = 3i32;
+    // A closure with an explicit return type needs a block body; the macro re-emits it as an expression.
+    #[expect(unused_braces)]
     let t = atomic_compute::task_fn!([factor: i32] |x: i32| -> i32 { x * factor });
     let (task_name, payload) = op_meta(&t);
 

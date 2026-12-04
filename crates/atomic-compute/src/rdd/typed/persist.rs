@@ -24,16 +24,15 @@ impl<T: Data + Clone + 'static> TypedRdd<T> {
         let cached = Arc::new(CachedRdd::new_with_level(self.into_rdd(), level));
         let cache_id = cached.rdd_id();
         let mut out = TypedRdd::new(cached as RddRef<T>, ctx);
-        if distributed && let Some(mut sp) = staged {
+        if distributed && let Some(plan) = staged {
             // The first action over this RDD runs the pipeline and caches each
             // partition's bytes on its worker under `cache_id` (see runtimes/native.rs).
-            sp.steps.push(Step {
+            out.staged = Some(plan.then(Step {
                 task_name: String::new(),
                 kind: StepKind::Engine(EngineAction::Cache { rdd_id: cache_id }),
                 runtime: TaskRuntime::Native,
                 payload: vec![],
-            });
-            out.staged = Some(sp);
+            }));
         }
         out
     }

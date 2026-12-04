@@ -82,13 +82,7 @@ where
             .unwrap_or_else(|| Arc::new(atomic_data::shuffle::MapOutputTracker::default()));
         let fetcher = Arc::new(ShuffleFetcher::new(tracker));
 
-        let staged_info = if self.context.is_distributed() {
-            self.staged
-                .as_ref()
-                .map(|s| (s.source_partitions.clone(), s.steps.clone()))
-        } else {
-            None
-        };
+        let staged_info = self.staged_shuffle_input();
 
         let shuffled = ShuffledRdd::<K, V, C>::new_with_staged(
             rdd_id,
@@ -169,13 +163,7 @@ where
             .unwrap_or_else(|| Arc::new(atomic_data::shuffle::MapOutputTracker::default()));
         let fetcher = Arc::new(ShuffleFetcher::new(tracker));
 
-        let staged_info = if self.context.is_distributed() {
-            self.staged
-                .as_ref()
-                .map(|s| (s.source_partitions.clone(), s.steps.clone()))
-        } else {
-            None
-        };
+        let staged_info = self.staged_shuffle_input();
 
         let shuffled = ShuffledRdd::<K, V, C>::new_with_staged(
             rdd_id,
@@ -207,6 +195,20 @@ where
         self.combine_by_key(move |v| f1(z1.clone(), v), f2, f3, num_partitions)
     }
 
+    /// The staged pipeline resolved to `(source partitions, steps)`, for a shuffle whose
+    /// map stage ships them to workers so the steps run before the shuffle write.
+    ///
+    /// `None` outside distributed mode, without a staged pipeline, or when the source cannot
+    /// be encoded yet (it reads another shuffle, or encoding failed): the shuffle then takes
+    /// its parent [`StagedRdd`] as input and the action that runs it reports any failure.
+    fn staged_shuffle_input(&self) -> Option<(Vec<Vec<u8>>, Vec<Step>)> {
+        if !self.context.is_distributed() {
+            return None;
+        }
+        let resolved = self.staged.as_ref()?.resolve_ahead(&self.context)?;
+        Some((resolved.source_partitions, resolved.steps))
+    }
+
     /// Wiring for an opt-in map-side `CombineByKey` step: the step appended to the staged
     /// pipeline, plus whether it pre-combines into `(K, C)` (`map_side_combined`, `C != V`).
     fn combine_wiring_cv(&self, merge_task_name: &str) -> Option<CombineWiring>
@@ -214,9 +216,7 @@ where
         K: 'static,
         V: 'static,
     {
-        if !self.context.is_distributed() || self.staged.is_none() {
-            return None;
-        }
+        self.staged_shuffle_input()?;
         let key = crate::registry::combine_handler_registered(TypeId::of::<(K, V)>())?;
         Some(CombineWiring {
             step: combine_step(key, None, merge_task_name),
@@ -236,9 +236,7 @@ where
         V: 'static,
         C: 'static,
     {
-        if !self.context.is_distributed() || self.staged.is_none() {
-            return None;
-        }
+        self.staged_shuffle_input()?;
         let key = crate::registry::combine_handler_registered(TypeId::of::<(K, V, C)>())?;
         Some(CombineWiring {
             step: combine_step(key, Some(lift_task_name), merge_task_name),
@@ -286,11 +284,10 @@ where
         let fetcher = Arc::new(ShuffleFetcher::new(tracker));
 
         let map_side_combined = combine.map_side_combined;
-        // The gate guarantees a staged pipeline exists; append the combine step to it.
-        let staged_info = self.staged.as_ref().map(|s| {
-            let mut steps = s.steps.clone();
+        // The gate guarantees the staged input resolves; append the combine step to it.
+        let staged_info = self.staged_shuffle_input().map(|(parts, mut steps)| {
             steps.push(combine.step.clone());
-            (s.source_partitions.clone(), steps)
+            (parts, steps)
         });
 
         let shuffled = if map_side_combined {
@@ -538,14 +535,13 @@ where
         let id = ctx.new_rdd_id();
 
         // Materialise the other side's keys via the pipeline dispatch path.
-        let excluded: Arc<HashSet<K>> = Arc::new(
-            other
-                .collect()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect(),
-        );
+        let excluded: Arc<HashSet<K>> = match other.collect() {
+            Ok(rows) => Arc::new(rows.into_iter().map(|(k, _)| k).collect()),
+            Err(e) => {
+                let parts = self.rdd.number_of_splits();
+                return failed_rdd(&ctx, "subtract_by_key: reading the other side", &e, parts);
+            }
+        };
 
         let rdd = Arc::new(MapPartitionsRdd::new(id, self.rdd, move |_idx, iter| {
             let excl = excluded.clone();
@@ -591,15 +587,9 @@ where
         let fetcher = Arc::new(ShuffleFetcher::new(tracker));
 
         // In distributed mode, if a staged pipeline precedes the shuffle, carry its
-        // source partitions + steps into the ShuffleDependency so the workers receive
-        // real data and the correct preceding steps (instead of the placeholder RDD).
-        let staged_info = if self.context.is_distributed() {
-            self.staged
-                .as_ref()
-                .map(|s| (s.source_partitions.clone(), s.steps.clone()))
-        } else {
-            None
-        };
+        // source partitions + steps into the ShuffleDependency so the workers run the
+        // steps before writing shuffle buckets.
+        let staged_info = self.staged_shuffle_input();
 
         let shuffled = ShuffledRdd::<K, V, V>::new_with_staged(
             rdd_id,
@@ -651,13 +641,7 @@ where
         let tracker = atomic_data::env::get_map_output_tracker()
             .unwrap_or_else(|| Arc::new(atomic_data::shuffle::MapOutputTracker::default()));
         let fetcher = Arc::new(ShuffleFetcher::new(tracker));
-        let staged_info = if self.context.is_distributed() {
-            self.staged
-                .as_ref()
-                .map(|s| (s.source_partitions.clone(), s.steps.clone()))
-        } else {
-            None
-        };
+        let staged_info = self.staged_shuffle_input();
         let shuffled = ShuffledRdd::<K, V, Vec<V>>::new_with_staged(
             rdd_id,
             shuffle_id,

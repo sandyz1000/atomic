@@ -22,7 +22,7 @@ impl Parse for AggregateTaskInput {
 }
 
 /// Register a worker dispatch handler for a type implementing
-/// [`AggregateTask<Acc, Elem>`](atomic_compute::task_traits::AggregateTask).
+/// `AggregateTask<Acc, Elem>`.
 ///
 /// The `#[task]` macro only covers unary (`fn(T) -> U`) and binary (`fn(T, T) -> T`) shapes;
 /// an aggregate has two functions with a distinct accumulator type, so it registers through

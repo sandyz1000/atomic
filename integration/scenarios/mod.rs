@@ -19,8 +19,10 @@ mod fault_tolerance;
 mod map_fold;
 mod multi_stage;
 mod named_partitioner;
+mod pipeline_diff;
 mod shuffle_wordcount;
 mod sort_by_task;
+mod staged_compose;
 mod staged_shuffle_terminal_action;
 mod unstaged_shuffle;
 
@@ -39,6 +41,8 @@ pub enum Scenario {
     CombineReduceByKey,
     CombineAggregateByKey,
     DistributedState,
+    StagedCompose,
+    PipelineDiff,
 }
 
 pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
@@ -55,5 +59,7 @@ pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>>
         Scenario::CombineReduceByKey => combine_reduce_by_key::run_driver(ctx),
         Scenario::CombineAggregateByKey => combine_aggregate_by_key::run_driver(ctx),
         Scenario::DistributedState => distributed_state::run_driver(ctx),
+        Scenario::StagedCompose => staged_compose::run_driver(ctx),
+        Scenario::PipelineDiff => pipeline_diff::run_driver(ctx),
     }
 }

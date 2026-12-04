@@ -6,6 +6,7 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 
 use crate::distributed::WireDecode;
+use crate::error::{DataError, DataResult};
 
 static NEXT_BROADCAST_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -81,12 +82,28 @@ where
         }
     }
 
-    /// Read the value from this worker's cache. Panics if the id was never cached —
-    /// [`ensure_broadcasts_cached`] guards every task first, so reaching this panic
-    /// means the id was missing from the envelope's `broadcast_ids`.
+    /// Read the value from this worker's cache.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the id was never cached or the cached bytes do not decode as `T`. Use
+    /// [`try_value`](Self::try_value) to get the error instead.
     pub fn value(&self) -> T {
+        self.try_value()
+            .unwrap_or_else(|err| panic!("BroadcastVar {}: {err}", self.id))
+    }
+
+    /// Fallible form of [`value`](Self::value).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the [`BROADCAST_CACHE_MISS`] message if the id was never cached
+    /// ([`ensure_broadcasts_cached`] guards every task first, so this means the id was
+    /// missing from the envelope's `broadcast_ids`), or with a wire error if the cached
+    /// bytes do not decode as `T`.
+    pub fn try_value(&self) -> DataResult<T> {
         let bytes = cached_broadcast(self.id)
-            .unwrap_or_else(|| panic!("BroadcastVar {}: not cached on this worker", self.id));
-        T::decode_wire(&bytes).expect("BroadcastVar: decode failed")
+            .ok_or_else(|| DataError::Other(BroadcastError(self.id).to_string()))?;
+        T::decode_wire(&bytes)
     }
 }

@@ -83,7 +83,7 @@ impl MapOutputTracker {
         self.coalesced_parts.get(&shuffle_id).map(|v| *v)
     }
 
-    async fn client(&self, shuffle_id: usize) -> Result<Vec<String>> {
+    async fn client(&self, shuffle_id: usize) -> Result<Vec<Option<String>>> {
         log::debug!(
             "connecting to master to fetch shuffle task #{} data hosts",
             shuffle_id
@@ -136,10 +136,14 @@ impl MapOutputTracker {
             .parse()
             .map_err(NetworkError::from)?;
 
-        let req = hyper::Request::builder()
+        let mut builder = hyper::Request::builder()
             .method(hyper::Method::POST)
             .uri(uri)
-            .header("content-type", "application/octet-stream")
+            .header("content-type", "application/octet-stream");
+        if let Some(token) = crate::env::get_auth_token() {
+            builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = builder
             .body(Full::new(Bytes::from(shuffle_id_bytes)))
             .map_err(NetworkError::from)?;
 
@@ -170,7 +174,12 @@ impl MapOutputTracker {
             locs.len(),
             shuffle_id
         );
-        Ok(locs)
+        // The master reports a cleared map slot as an empty string so positions stay
+        // aligned with `map_id`.
+        Ok(locs
+            .into_iter()
+            .map(|uri| (!uri.is_empty()).then_some(uri))
+            .collect())
     }
 
     fn server(&self) {
@@ -270,14 +279,28 @@ impl MapOutputTracker {
 
     /// Invalidate every map output served by `host` (an IP string) across all
     /// shuffles — used when a worker dies so its lost outputs are recomputed.
-    /// Matches by host substring because the registered shuffle URI uses the
-    /// worker's shuffle-server port, not its task port. Returns the number of
-    /// outputs cleared.
+    /// The host is compared exactly against the registered shuffle URI's host:
+    /// that URI carries the worker's shuffle-server port, not its task port, so
+    /// the port is ignored here. Returns the number of outputs cleared.
     pub fn unregister_outputs_on_host(&self, host: &str) -> usize {
+        self.clear_outputs_where(|uri_host, _| uri_host == host)
+    }
+
+    /// Like [`unregister_outputs_on_host`](Self::unregister_outputs_on_host), but
+    /// the shuffle server's `port` must match too.
+    pub fn unregister_outputs_on_endpoint(&self, host: &str, port: u16) -> usize {
+        self.clear_outputs_where(|uri_host, uri_port| uri_host == host && uri_port == Some(port))
+    }
+
+    fn clear_outputs_where(&self, matches: impl Fn(&str, Option<u16>) -> bool) -> usize {
         let mut cleared = 0;
         for mut entry in self.map_output_uris.iter_mut() {
             for slot in entry.value_mut().iter_mut() {
-                if slot.as_deref().is_some_and(|uri| uri.contains(host)) {
+                let hit = slot
+                    .as_deref()
+                    .and_then(split_host_port)
+                    .is_some_and(|(host, port)| matches(host, port));
+                if hit {
                     *slot = None;
                     cleared += 1;
                 }
@@ -289,55 +312,45 @@ impl MapOutputTracker {
         cleared
     }
 
-    pub async fn get_server_uris(&self, shuffle_id: usize) -> Result<Vec<String>> {
+    /// Shuffle-server URI of every map output for `shuffle_id`, indexed by `map_id`.
+    ///
+    /// A cleared slot stays `None` so each position keeps naming the same map task;
+    /// the reduce side turns it into a `FetchFailed` for that `map_id`. The master
+    /// answers from its own table; any other process asks the master when it knows
+    /// no live output for the shuffle.
+    pub async fn get_server_uris(&self, shuffle_id: usize) -> Result<Vec<Option<String>>> {
         log::debug!(
             "trying to get uri for shuffle task #{}, current server uris: {:?}",
             shuffle_id,
             self.map_output_uris
         );
 
-        if self
-            .map_output_uris
-            .get(&shuffle_id)
-            .and_then(|some| some.iter().find_map(|x| x.clone()))
-            .is_none()
+        if let Some(slots) = self.local_slots(shuffle_id)
+            && (self.is_master || slots.iter().any(Option::is_some))
         {
-            if self.fetching.contains(&shuffle_id) {
-                while self.fetching.contains(&shuffle_id) {
-                    // TODO: check whether this will hurt the performance or not
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                let servers = self
-                    .map_output_uris
-                    .get(&shuffle_id)
-                    .ok_or_else(|| MapOutputError::ShuffleIdNotFound(shuffle_id))?
-                    .iter()
-                    .filter_map(|x| x.clone())
-                    .collect::<Vec<_>>();
-                log::debug!("returning after fetching done, return: {:?}", servers);
-                return Ok(servers);
-            } else {
-                log::debug!("adding to fetching queue");
-                self.fetching.insert(shuffle_id);
-            }
-            let fetched = self.client(shuffle_id).await?;
-            log::debug!("fetched locs from client: {:?}", fetched);
-            self.map_output_uris.insert(
-                shuffle_id,
-                fetched.iter().map(|x| Some(x.clone())).collect(),
-            );
-            log::debug!("added locs to server uris after fetching");
-            self.fetching.remove(&shuffle_id);
-            Ok(fetched)
-        } else {
-            Ok(self
-                .map_output_uris
-                .get(&shuffle_id)
-                .ok_or_else(|| MapOutputError::ShuffleIdNotFound(shuffle_id))?
-                .iter()
-                .filter_map(|x| x.clone())
-                .collect())
+            return Ok(slots);
         }
+
+        if !self.fetching.insert(shuffle_id) {
+            while self.fetching.contains(&shuffle_id) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            return self
+                .local_slots(shuffle_id)
+                .ok_or(MapOutputError::ShuffleIdNotFound(shuffle_id));
+        }
+        let _fetching = FetchingGuard {
+            fetching: &self.fetching,
+            shuffle_id,
+        };
+        let fetched = self.client(shuffle_id).await?;
+        log::debug!("fetched locs from client: {:?}", fetched);
+        self.map_output_uris.insert(shuffle_id, fetched.clone());
+        Ok(fetched)
+    }
+
+    fn local_slots(&self, shuffle_id: usize) -> Option<Vec<Option<String>>> {
+        self.map_output_uris.get(&shuffle_id).map(|s| s.clone())
     }
 
     pub fn increment_generation(&self) {
@@ -356,6 +369,37 @@ impl MapOutputTracker {
     }
 }
 
+/// Clears a shuffle's `fetching` mark when the fetch ends, including on error, so
+/// waiters never spin on a flag nobody will clear.
+struct FetchingGuard<'a> {
+    fetching: &'a DashSet<usize>,
+    shuffle_id: usize,
+}
+
+impl Drop for FetchingGuard<'_> {
+    fn drop(&mut self) {
+        self.fetching.remove(&self.shuffle_id);
+    }
+}
+
+/// Split a shuffle-server URI such as `http://10.0.0.1:9000` into host and port.
+/// Returns `None` when no host can be read.
+fn split_host_port(uri: &str) -> Option<(&str, Option<u16>)> {
+    let authority = uri.split_once("://").map_or(uri, |(_, rest)| rest);
+    let authority = authority.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return Some((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => Some((host, port.parse().ok())),
+        _ if authority.is_empty() => None,
+        _ => Some((authority, None)),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum MapOutputError {
     #[error("Shuffle id output #{0} not found in the map")]
@@ -370,6 +414,121 @@ pub enum MapOutputError {
 
     #[error(transparent)]
     NetworkError(#[from] NetworkError),
+}
+
+#[cfg(test)]
+mod host_match_tests {
+    use super::*;
+
+    #[test]
+    fn test_prefix_host_kept() {
+        let t = MapOutputTracker::default();
+        t.register_map_outputs(
+            0,
+            vec![
+                Some("http://10.0.0.1:9000".to_string()),
+                Some("http://10.0.0.11:9000".to_string()),
+            ],
+        );
+        assert_eq!(t.unregister_outputs_on_host("10.0.0.1"), 1);
+        assert_eq!(
+            t.map_output_uris.get(&0).unwrap().clone(),
+            vec![None, Some("http://10.0.0.11:9000".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_suffix_host_kept() {
+        let t = MapOutputTracker::default();
+        t.register_map_outputs(0, vec![Some("http://110.0.0.1:9000".to_string())]);
+        assert_eq!(t.unregister_outputs_on_host("10.0.0.1"), 0);
+    }
+
+    #[test]
+    fn test_port_exact() {
+        let t = MapOutputTracker::default();
+        t.register_map_outputs(
+            0,
+            vec![
+                Some("http://10.0.0.1:9000".to_string()),
+                Some("http://10.0.0.1:9001".to_string()),
+            ],
+        );
+        assert_eq!(t.unregister_outputs_on_endpoint("10.0.0.1", 9001), 1);
+        assert_eq!(
+            t.map_output_uris.get(&0).unwrap().clone(),
+            vec![Some("http://10.0.0.1:9000".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn test_split_forms() {
+        assert_eq!(
+            split_host_port("http://10.0.0.1:9000"),
+            Some(("10.0.0.1", Some(9000)))
+        );
+        assert_eq!(split_host_port("https://h/x/y"), Some(("h", None)));
+        assert_eq!(split_host_port("10.0.0.1:80"), Some(("10.0.0.1", Some(80))));
+        assert_eq!(split_host_port("http://[::1]:7"), Some(("::1", Some(7))));
+        assert_eq!(split_host_port(""), None);
+    }
+}
+
+#[cfg(test)]
+mod fetching_flag_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// A master that accepts the connection and hangs up, so `client` fails fast.
+    async fn broken_master() -> SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn test_flag_cleared() {
+        let tracker = MapOutputTracker {
+            master_addr: broken_master().await,
+            ..MapOutputTracker::default()
+        };
+        assert!(tracker.get_server_uris(9).await.is_err());
+        assert!(
+            !tracker.fetching.contains(&9),
+            "a failed fetch must clear the fetching flag"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_waiter_released() {
+        let tracker = MapOutputTracker {
+            master_addr: broken_master().await,
+            ..MapOutputTracker::default()
+        };
+        let _ = tracker.get_server_uris(9).await;
+        let second = tokio::time::timeout(Duration::from_secs(5), tracker.get_server_uris(9)).await;
+        assert!(second.is_ok(), "second call hung on a stale fetching flag");
+    }
+
+    #[tokio::test]
+    async fn test_slots_aligned() {
+        let tracker = MapOutputTracker::default();
+        tracker.register_map_outputs(
+            4,
+            vec![
+                Some("http://10.0.0.1:1".to_string()),
+                None,
+                Some("http://10.0.0.2:1".to_string()),
+            ],
+        );
+        let slots = tracker.get_server_uris(4).await.unwrap();
+        assert_eq!(slots.len(), 3, "cleared slots must keep their position");
+    }
 }
 
 #[cfg(test)]

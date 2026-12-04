@@ -1,9 +1,10 @@
+use rkyv::with::{Identity, Map};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::partitioner::PartitionerSchema;
 
-use super::WIRE_SCHEMA_V1;
+use super::{Pair, WIRE_SCHEMA_VERSION, WireUsize, WireVersion};
 
 /// Which execution runtime handles a [`Step`] on the worker.
 ///
@@ -15,11 +16,11 @@ use super::WIRE_SCHEMA_V1;
 /// Runtime variants are feature-gated so pure-Rust deployments compile without
 /// pulling in Python or V8 symbols:
 /// - feature `python`     → enables [`TaskRuntime::Python`]
-/// - feature `javascript` → enables [`TaskRuntime::JavaScript`]
+/// - feature `js`         → enables [`TaskRuntime::JavaScript`]
 ///
 /// Discriminants are pinned explicitly. Driver and worker binaries routinely compile
 /// this crate with *different* feature sets (e.g. `atomic-py` enables only `python`,
-/// `atomic-js` enables only `javascript`, while `atomic-worker` enables both) — without
+/// `atomic-js` enables only `js`, while `atomic-worker` enables both) — without
 /// pinned values, the implicit "position among compiled-in variants" discriminant for
 /// `JavaScript` would shift between those builds (1 vs 2), corrupting the wire protocol
 /// silently. Pinning makes the discriminant a property of the variant, not the build.
@@ -91,7 +92,10 @@ pub enum TaskAction {
     Reduce,
     /// Aggregate partition. `payload` carries the rkyv-encoded zero/identity value.
     Aggregate,
-    /// Collect all elements from partition (identity pass-through).
+    /// Collect a partition's output. For a `#[task]`/`task_fn!` function this runs the same
+    /// element-wise mapping as [`TaskAction::Map`] (the function is applied, not skipped);
+    /// the engine's whole-partition builtins (top-k, take-ordered) use it to return their
+    /// per-partition result.
     Collect,
     /// Apply the task function to the whole partition at once: `Vec<T> -> Vec<U>`.
     /// The task is a `UnaryTask<Vec<T>, Vec<U>>`; `data` is the rkyv-encoded partition.
@@ -117,13 +121,18 @@ pub enum TaskAction {
 pub enum EngineAction {
     /// Shuffle map phase: repartition elements by key into `num_output_partitions` buckets.
     ShuffleMap {
+        #[rkyv(with = WireUsize)]
         shuffle_id: usize,
+        #[rkyv(with = WireUsize)]
         num_output_partitions: usize,
     },
     /// Terminal identity op that caches this partition's bytes on the worker under
     /// `(rdd_id, partition_id)`, so a later job can be scheduled here and served from
     /// cache instead of recomputing. Emitted by a distributed `.cache()` / `persist()`.
-    Cache { rdd_id: usize },
+    Cache {
+        #[rkyv(with = WireUsize)]
+        rdd_id: usize,
+    },
     /// File-split source op. The worker opens `path`, optionally seeks to `start_byte`,
     /// reads lines up to `end_byte` (or EOF), and returns them as rkyv-encoded `Vec<String>`.
     /// All config is in the task `data` (rkyv-encoded `FileSplitPayload`); `op.payload`
@@ -241,6 +250,7 @@ crate::cfg_kafka! {
         /// Exclusive end offset — stop before consuming this offset.
         pub end_offset: i64,
         /// Upper bound on messages consumed regardless of offset gap.
+        #[rkyv(with = WireUsize)]
         pub max_records: usize,
     }
 }
@@ -317,11 +327,17 @@ pub enum ResultStatus {
 /// Workers execute `steps` in order, threading partition data through each step.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct TaskEnvelope {
+    #[rkyv(with = WireVersion)]
     pub version: u16,
+    #[rkyv(with = WireUsize)]
     pub run_id: usize,
+    #[rkyv(with = WireUsize)]
     pub stage_id: usize,
+    #[rkyv(with = WireUsize)]
     pub task_id: usize,
+    #[rkyv(with = WireUsize)]
     pub attempt_id: usize,
+    #[rkyv(with = WireUsize)]
     pub partition_id: usize,
     /// Correlates scheduler logs and worker logs.
     pub trace_id: String,
@@ -331,14 +347,17 @@ pub struct TaskEnvelope {
     pub data: Vec<u8>,
     /// Every broadcast id this task reads. Always the full set the task needs; the
     /// worker resolves each id from its process-global broadcast cache.
+    #[rkyv(with = Map<WireUsize>)]
     pub broadcast_ids: Vec<usize>,
     /// Broadcast payloads `(broadcast_id, rkyv-encoded value)` the **target worker does
     /// not yet hold**. A worker caches each broadcast by id for its process lifetime, so
     /// the driver sends the bytes only on the first task that reaches a given worker;
     /// later tasks carry just `broadcast_ids` and the worker reads from cache.
+    #[rkyv(with = Map<Pair<WireUsize, Identity>>)]
     pub broadcast_values: Vec<(usize, Vec<u8>)>,
     /// When `Some(rdd_id)`, the worker loads this partition's input from its local
     /// cache instead of `data` — a locality-scheduled read of a previously-cached partition.
+    #[rkyv(with = Map<WireUsize>)]
     pub cache_source: Option<usize>,
 }
 
@@ -355,7 +374,7 @@ impl TaskEnvelope {
         data: Vec<u8>,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -411,11 +430,17 @@ impl TaskEnvelope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct TaskResultEnvelope {
+    #[rkyv(with = WireVersion)]
     pub version: u16,
+    #[rkyv(with = WireUsize)]
     pub run_id: usize,
+    #[rkyv(with = WireUsize)]
     pub stage_id: usize,
+    #[rkyv(with = WireUsize)]
     pub task_id: usize,
+    #[rkyv(with = WireUsize)]
     pub attempt_id: usize,
+    #[rkyv(with = WireUsize)]
     pub partition_id: usize,
     pub status: ResultStatus,
     pub data: Vec<u8>,
@@ -424,8 +449,10 @@ pub struct TaskResultEnvelope {
     /// Set by the worker when the task contained a `ShuffleMap` action op.
     pub shuffle_server_uri: Option<String>,
     /// Accumulator deltas collected during task execution: `(accumulator_id, rkyv-encoded delta)`.
+    #[rkyv(with = Map<Pair<WireUsize, Identity>>)]
     pub accumulator_deltas: Vec<(usize, Vec<u8>)>,
     /// Partitions this task cached on its worker: `(rdd_id, partition_id)` pairs.
+    #[rkyv(with = Map<Pair<WireUsize, WireUsize>>)]
     pub cached_partitions: Vec<(usize, usize)>,
     /// State shards merged on this worker: the `state_id` values from any `MergeState` steps.
     /// The driver uses these to update `state_locs` for autoscaling-robust shard affinity.
@@ -445,7 +472,7 @@ impl TaskResultEnvelope {
         shuffle_server_uri: Option<String>,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -475,7 +502,7 @@ impl TaskResultEnvelope {
         shuffle_server_uri: Option<String>,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -502,7 +529,7 @@ impl TaskResultEnvelope {
         error: String,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -531,7 +558,7 @@ impl TaskResultEnvelope {
         rdd_id: usize,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,

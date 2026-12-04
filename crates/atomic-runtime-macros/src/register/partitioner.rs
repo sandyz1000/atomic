@@ -2,7 +2,7 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Type, parse_macro_input};
 
-/// Register a [`NamedPartitioner`](atomic_data::partitioner::NamedPartitioner) so
+/// Register a `NamedPartitioner` so
 /// distributed `partition_by_named` can ship it to workers by name (no closure
 /// serialization). Place this once in the binary, like `register_shuffle_map!`.
 ///

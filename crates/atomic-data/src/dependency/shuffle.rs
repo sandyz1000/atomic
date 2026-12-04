@@ -235,7 +235,13 @@ where
                         );
                     }
 
-                    let bucket_id = self.partitioner.get_partition(&k);
+                    let bucket_id = match self.partitioner.try_get_partition(&k) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            log::error!("shuffle map task failed to partition a key: {e}");
+                            return "".to_string();
+                        }
+                    };
                     buckets[bucket_id].push((k, v));
                 }
             }

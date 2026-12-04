@@ -1,5 +1,8 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
+use std::time::Duration;
+
+pub use atomic_scheduler::distributed::DEFAULT_MAX_TASK_FAILURES;
 
 mod log_config;
 mod runtime;
@@ -20,6 +23,14 @@ fn env_opt<T: std::str::FromStr>(suffix: &str) -> Option<T> {
     std::env::var(format!("{PREFIX}{suffix}"))
         .ok()
         .and_then(|s| s.parse().ok())
+}
+
+/// Read `ATOMIC_<suffix>` as a flag: `1` or `true` (any case) enable it, anything else
+/// (including unset) leaves it off.
+fn env_flag(suffix: &str) -> bool {
+    std::env::var(format!("{PREFIX}{suffix}"))
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false)
 }
 
 /// Configuration for a worker process.
@@ -169,6 +180,23 @@ pub struct Config {
     pub allocator: AllocatorKind,
     /// Kubernetes allocator settings; consulted only when `allocator == Kube`.
     pub kube: KubeAllocatorConfig,
+    /// Failures one `(stage, partition)` may accumulate, across stage resubmits, before
+    /// the job fails with a typed error. Default [`DEFAULT_MAX_TASK_FAILURES`].
+    /// Env var: `ATOMIC_MAX_TASK_FAILURES`.
+    pub max_task_failures: usize,
+    /// Wall-clock budget for one job, covering queueing, dispatch retries and stage
+    /// resubmits. `None` (default) leaves a job bounded only by the per-task limits.
+    /// Env var: `ATOMIC_JOB_TIMEOUT_SECS` (`0` or unset disables it).
+    pub job_timeout: Option<Duration>,
+    /// Accept workers that report registry fingerprint 0 (an old binary with no version
+    /// information). Default `false`: such workers are refused, like any worker whose
+    /// fingerprint differs from the driver's. Env var: `ATOMIC_ALLOW_UNVERSIONED_WORKERS`.
+    pub allow_unversioned_workers: bool,
+    /// Run Python and JavaScript steps on this worker. Default `false`: such steps fail with a
+    /// typed error. Even when `true`, a non-empty `auth_token` is required. Limits come from
+    /// `ATOMIC_CODE_TIMEOUT_SECS`, `ATOMIC_CODE_HEAP_MB`, `ATOMIC_CODE_MAX_OUTPUT_MB` and
+    /// `ATOMIC_CODE_MAX_SOURCE_BYTES`. Env var: `ATOMIC_ALLOW_CODE_SHIPPING` (`1` or `true`).
+    pub allow_code_shipping: bool,
 }
 
 /// Errors raised by [`Config::validate`].
@@ -191,6 +219,9 @@ pub enum ConfigError {
 
     #[error("{0} must not be 0")]
     ZeroPort(String),
+
+    #[error("max_task_failures must not be 0")]
+    ZeroTaskFailures,
 
     #[error("ATOMIC_LOCAL_IP is required in distributed mode")]
     MissingLocalIp,
@@ -256,6 +287,10 @@ impl Config {
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             allocator: AllocatorKind::Static,
             kube: KubeAllocatorConfig::default(),
+            max_task_failures: DEFAULT_MAX_TASK_FAILURES,
+            job_timeout: None,
+            allow_unversioned_workers: false,
+            allow_code_shipping: env_flag("ALLOW_CODE_SHIPPING"),
         }
     }
 
@@ -284,6 +319,10 @@ impl Config {
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             allocator: AllocatorKind::Static,
             kube: KubeAllocatorConfig::default(),
+            max_task_failures: DEFAULT_MAX_TASK_FAILURES,
+            job_timeout: None,
+            allow_unversioned_workers: false,
+            allow_code_shipping: env_flag("ALLOW_CODE_SHIPPING"),
         }
     }
 
@@ -312,6 +351,10 @@ impl Config {
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             allocator: AllocatorKind::Static,
             kube: KubeAllocatorConfig::default(),
+            max_task_failures: DEFAULT_MAX_TASK_FAILURES,
+            job_timeout: None,
+            allow_unversioned_workers: false,
+            allow_code_shipping: env_flag("ALLOW_CODE_SHIPPING"),
         }
     }
 
@@ -392,6 +435,16 @@ impl Config {
 
         let (allocator, kube) = allocator_from_env();
 
+        let max_task_failures = env_opt::<usize>("MAX_TASK_FAILURES")
+            .unwrap_or(DEFAULT_MAX_TASK_FAILURES)
+            .max(1);
+        let job_timeout = env_opt::<u64>("JOB_TIMEOUT_SECS")
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs);
+        let allow_unversioned_workers =
+            env_opt::<bool>("ALLOW_UNVERSIONED_WORKERS").unwrap_or(false);
+        let allow_code_shipping = env_flag("ALLOW_CODE_SHIPPING");
+
         // In env-var mode, workers come from hosts.conf — resolved by the caller.
         Ok(Config {
             local_ip,
@@ -419,7 +472,28 @@ impl Config {
             drain_timeout_ms,
             allocator,
             kube,
+            max_task_failures,
+            job_timeout,
+            allow_unversioned_workers,
+            allow_code_shipping,
         })
+    }
+
+    /// Allow or refuse Python and JavaScript steps on this process.
+    pub fn with_code_shipping(mut self, allow: bool) -> Self {
+        self.allow_code_shipping = allow;
+        self
+    }
+
+    /// Enable code shipping for a driver and workers on one machine: sets
+    /// `allow_code_shipping` and, when no token is configured, generates a random one. Meant
+    /// for loopback-only local setups; a remote cluster sets both explicitly.
+    pub fn with_local_code_shipping(mut self) -> Self {
+        self.allow_code_shipping = true;
+        if self.auth_token.as_deref().is_none_or(str::is_empty) {
+            self.auth_token = Some(uuid::Uuid::new_v4().simple().to_string());
+        }
+        self
     }
 
     pub fn is_local(&self) -> bool {
@@ -437,6 +511,9 @@ impl Config {
     /// doesn't exist) instead of failing deep inside connection or handshake code
     /// with a less direct error.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_task_failures == 0 {
+            return Err(ConfigError::ZeroTaskFailures);
+        }
         if self.mode == DeploymentMode::Distributed {
             if let Some(worker) = &self.worker {
                 if worker.port == 0 {
@@ -499,6 +576,45 @@ mod config_validate_tests {
     #[test]
     fn local_config_valid() {
         assert!(Config::local().validate().is_ok());
+    }
+
+    #[test]
+    fn test_retry_defaults() {
+        let config = Config::local();
+        assert_eq!(config.max_task_failures, DEFAULT_MAX_TASK_FAILURES);
+        assert_eq!(config.job_timeout, None);
+        assert!(!config.allow_unversioned_workers);
+    }
+
+    #[test]
+    fn test_code_shipping_off() {
+        let config = Config::local();
+        assert!(!config.allow_code_shipping);
+    }
+
+    #[test]
+    fn test_local_code_shipping() {
+        let config = Config::local().with_local_code_shipping();
+        assert!(config.allow_code_shipping);
+        assert!(config.auth_token.as_deref().is_some_and(|t| t.len() >= 16));
+    }
+
+    #[test]
+    fn test_local_keeps_token() {
+        let mut config = Config::local();
+        config.auth_token = Some("mine".into());
+        let config = config.with_local_code_shipping();
+        assert_eq!(config.auth_token.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn test_zero_failures() {
+        let mut config = Config::local();
+        config.max_task_failures = 0;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ZeroTaskFailures)
+        ));
     }
 
     #[test]

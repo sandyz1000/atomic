@@ -56,6 +56,9 @@ pub use worker_pool::InflightGuard;
 /// Consecutive TCP-level failure count per worker before removal.
 pub(crate) const MAX_WORKER_FAILURES: u32 = 3;
 
+/// Default for `Config::max_task_failures`.
+pub const DEFAULT_MAX_TASK_FAILURES: usize = 4;
+
 /// Driver-side merge of `TaskResultEnvelope::accumulator_deltas`, installed by the
 /// compute context. Called once per committed task result (duplicate speculative
 /// results are dropped before the sink fires); a retried stage re-runs its tasks,
@@ -65,13 +68,26 @@ pub type AccumulatorSink = Arc<dyn Fn(&[(usize, Vec<u8>)]) + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct DistributedScheduler {
     pub(crate) state: SchedulerState,
+    /// Transport-level dispatch retries per task submission (`submit_native_task`).
     pub(crate) max_failures: usize,
+    /// Failures one `(stage, partition)` may accumulate before the job fails with
+    /// `MaxTaskFailures`; counted across stage resubmits.
+    pub(crate) max_task_failures: usize,
+    /// Wall-clock budget for one job, covering dispatch retries, queueing and stage
+    /// resubmits. `None` leaves a job bounded only by the per-task limits.
+    pub(crate) job_timeout: Option<Duration>,
+    /// Debounce before a batch of failed stages is resubmitted.
+    pub(crate) resubmit_timeout: Duration,
+    /// Accept workers that advertise registry fingerprint 0 (no version information).
+    pub(crate) allow_unversioned_workers: bool,
     pub(crate) attempt_id: Arc<AtomicUsize>,
 
     /// Per-worker capability declarations — keyed by endpoint.
     pub(crate) worker_capabilities: Arc<DashMap<SocketAddrV4, WorkerCapabilities>>,
     /// Number of tasks currently in-flight to each worker.
     pub(crate) inflight: Arc<DashMap<SocketAddrV4, Arc<AtomicI16>>>,
+    /// Woken whenever an in-flight slot is released, so queued tasks retry placement.
+    pub(crate) capacity_freed: Arc<tokio::sync::Notify>,
     /// Consecutive TCP-level failure count per worker — reset on success, triggers removal at MAX_WORKER_FAILURES.
     pub(crate) worker_failures: Arc<DashMap<SocketAddrV4, u32>>,
     /// Broadcast ids already shipped to each worker. The driver sends a broadcast's
@@ -112,9 +128,14 @@ impl DistributedScheduler {
         Self {
             state: SchedulerState::new(),
             max_failures,
+            max_task_failures: DEFAULT_MAX_TASK_FAILURES,
+            job_timeout: None,
+            resubmit_timeout: Duration::from_millis(2000),
+            allow_unversioned_workers: false,
             attempt_id: Arc::new(AtomicUsize::new(0)),
             worker_capabilities: Arc::new(DashMap::new()),
             inflight: Arc::new(DashMap::new()),
+            capacity_freed: Arc::new(tokio::sync::Notify::new()),
             worker_failures: Arc::new(DashMap::new()),
             broadcast_sent: Arc::new(DashMap::new()),
             task_timeout: Some(Duration::from_secs(300)),
@@ -126,6 +147,36 @@ impl DistributedScheduler {
             driver_fingerprint: 0,
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Failures one `(stage, partition)` may accumulate before the job fails.
+    pub fn with_max_task_failures(mut self, max: usize) -> Self {
+        self.max_task_failures = max.max(1);
+        self
+    }
+
+    /// Wall-clock budget for one job. `None` removes the deadline.
+    pub fn with_job_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.job_timeout = timeout;
+        self
+    }
+
+    /// Debounce before a batch of failed stages is resubmitted.
+    pub fn with_resubmit_timeout(mut self, timeout: Duration) -> Self {
+        self.resubmit_timeout = timeout;
+        self
+    }
+
+    /// Accept workers that report registry fingerprint 0. Off by default: a worker
+    /// that cannot prove which task registry it runs is refused.
+    pub fn with_allow_unversioned_workers(mut self, allow: bool) -> Self {
+        self.allow_unversioned_workers = allow;
+        self
+    }
+
+    /// Run ids of the jobs currently executing on this scheduler.
+    pub fn active_jobs(&self) -> Vec<usize> {
+        self.job_cancel_tokens.iter().map(|e| *e.key()).collect()
     }
 
     /// Install the driver-side accumulator-delta merge. First call wins.
@@ -483,27 +534,60 @@ impl DistributedScheduler {
 
 #[async_trait::async_trait]
 impl NativeScheduler for DistributedScheduler {
+    fn max_task_failures(&self) -> usize {
+        self.max_task_failures
+    }
+
+    fn job_timeout(&self) -> Option<Duration> {
+        self.job_timeout
+    }
+
+    fn resubmit_timeout(&self) -> u128 {
+        self.resubmit_timeout.as_millis()
+    }
+
+    fn job_cancelled(&self, run_id: usize) -> bool {
+        self.job_cancel_tokens
+            .get(&run_id)
+            .is_some_and(|token| token.is_cancelled())
+    }
+
+    fn job_started(&self, run_id: usize) {
+        self.job_cancel_tokens
+            .insert(run_id, tokio_util::sync::CancellationToken::new());
+    }
+
+    /// Stops every task of the job still queued or in flight: their futures are dropped,
+    /// which closes the worker connections and releases the in-flight slots. A task a
+    /// worker has already started keeps running there; its result is discarded.
+    fn job_finished(&self, run_id: usize) {
+        if let Some((_, token)) = self.job_cancel_tokens.remove(&run_id) {
+            token.cancel();
+        }
+        self.state.event_queues.remove(&run_id);
+    }
+
+    /// Runs the task as a future on the shared dispatch runtime: queued tasks cost a
+    /// future, not a thread, and the job's token cancels them together.
     fn submit_task<T: Data, U: Data, F>(&self, task: TaskOption, target_executor: SocketAddrV4)
     where
         F: PartitionFn<T, U>,
     {
         let run_id = task.get_run_id();
         let scheduler = self.clone();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let event = match runtime {
-                Ok(rt) => rt.block_on(scheduler.execute_submitted_task(task, target_executor)),
-                Err(e) => CompletionEvent {
-                    task,
-                    reason: TaskEndReason::OtherFailure(format!(
-                        "failed to initialize tokio runtime for submit_task: {e}"
-                    )),
-                    result: Some(Box::new(()) as Box<dyn Data>),
+        let token = self.job_cancel_tokens.get(&run_id).map(|t| t.clone());
+        crate::dispatch_rt::spawn(async move {
+            let work = scheduler.execute_submitted_task(task, target_executor);
+            let event = match token {
+                Some(token) => tokio::select! {
+                    () = token.cancelled() => None,
+                    event = work => Some(event),
                 },
+                None => Some(work.await),
             };
-            scheduler.enqueue_completion_event(run_id, event);
+            if let Some(event) = event {
+                scheduler.enqueue_completion_event(run_id, event);
+            }
         });
     }
 

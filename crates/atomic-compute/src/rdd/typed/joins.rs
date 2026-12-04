@@ -23,13 +23,33 @@ where
         let ctx = self.context.clone();
         let num_partitions = self.rdd.number_of_splits();
 
-        let left_parts = self.collect().unwrap_or_default();
+        let left_parts = match self.collect() {
+            Ok(rows) => rows,
+            Err(e) => {
+                return failed_rdd(
+                    &ctx,
+                    "join_local: reading the left side",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let mut left_map: HashMap<K, Vec<V>> = HashMap::new();
         for (k, v) in left_parts {
             left_map.entry(k).or_default().push(v);
         }
 
-        let right_parts = other.collect().unwrap_or_default();
+        let right_parts = match other.collect() {
+            Ok(rows) => rows,
+            Err(e) => {
+                return failed_rdd(
+                    &ctx,
+                    "join_local: reading the right side",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let mut result: Vec<(K, (V, U))> = Vec::new();
         for (k, u) in right_parts {
             if let Some(vs) = left_map.get(&k) {
@@ -54,13 +74,33 @@ where
         let ctx = self.context.clone();
         let num_partitions = self.rdd.number_of_splits();
 
-        let right_parts = other.collect().unwrap_or_default();
+        let right_parts = match other.collect() {
+            Ok(rows) => rows,
+            Err(e) => {
+                return failed_rdd(
+                    &ctx,
+                    "left_outer_join_local: reading the right side",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let mut right_map: HashMap<K, Vec<U>> = HashMap::new();
         for (k, u) in right_parts {
             right_map.entry(k).or_default().push(u);
         }
 
-        let left_parts = self.collect().unwrap_or_default();
+        let left_parts = match self.collect() {
+            Ok(rows) => rows,
+            Err(e) => {
+                return failed_rdd(
+                    &ctx,
+                    "left_outer_join_local: reading the left side",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let mut result: Vec<(K, (V, Option<U>))> = Vec::new();
         for (k, v) in left_parts {
             match right_map.get(&k) {

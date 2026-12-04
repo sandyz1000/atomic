@@ -1,18 +1,11 @@
-use std::{
-    net::SocketAddrV4,
-    sync::{
-        Arc,
-        atomic::{AtomicI16, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddrV4, time::Duration};
 
 use atomic_data::distributed::{TaskEnvelope, TaskResultEnvelope};
 
 use crate::error::{LibResult, SchedulerError};
 
 use super::{
-    DistributedScheduler, InflightGuard,
+    DistributedScheduler,
     locality::{CacheEndpointResolver, LocalityResolver, StateShardResolver},
 };
 
@@ -95,18 +88,29 @@ impl DistributedScheduler {
         task: &TaskEnvelope,
         target: SocketAddrV4,
     ) -> LibResult<TaskResultEnvelope> {
-        match self.effective_timeout(task) {
-            Some(timeout) => {
-                tokio::time::timeout(timeout, self.submit_task_to_worker(task, target))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(SchedulerError::Transport(format!(
-                            "task timed out after {timeout:?}"
-                        )))
-                    })
+        // The round trip runs on the dispatch runtime, not the caller's: a driver that
+        // blocks a current-thread runtime on this future would otherwise starve the
+        // socket I/O it is waiting for. Dropping this future aborts the round trip.
+        let scheduler = self.clone();
+        let task = task.clone();
+        let timeout = self.effective_timeout(&task);
+        let round_trip = crate::dispatch_rt::spawn_scoped(async move {
+            match timeout {
+                Some(timeout) => {
+                    tokio::time::timeout(timeout, scheduler.submit_task_to_worker(&task, target))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(SchedulerError::Transport(format!(
+                                "task timed out after {timeout:?}"
+                            )))
+                        })
+                }
+                None => scheduler.submit_task_to_worker(&task, target).await,
             }
-            None => self.submit_task_to_worker(task, target).await,
-        }
+        });
+        round_trip
+            .await
+            .map_err(|e| SchedulerError::Transport(format!("dispatch task failed: {e}")))?
     }
 
     /// Increment the consecutive TCP-failure counter for `target`. Removes the worker
@@ -164,10 +168,15 @@ impl DistributedScheduler {
         let mut last_err = None;
         'retry: for attempt in 0..=self.max_failures {
             // First attempt honours the locality hint; retries use capacity round-robin.
-            let target = match (attempt, preferred) {
-                (0, Some(endpoint)) => self.pick_preferred_worker(endpoint, task.partition_id)?,
-                _ => self.next_executor_with_capacity()?,
+            // Either way the task queues here while every worker is at capacity, and the
+            // slot it claims is released when `slot` drops, whatever the outcome.
+            let hint = match (attempt, preferred) {
+                (0, Some(endpoint)) => {
+                    Some(self.pick_preferred_worker(endpoint, task.partition_id)?)
+                }
+                _ => None,
             };
+            let (target, slot) = self.acquire_slot(hint).await?;
 
             if let Err(e) = self.worker_accepts_task(&target, task) {
                 last_err = Some(e);
@@ -179,16 +188,6 @@ impl DistributedScheduler {
                 Some((env, newly)) => (env, newly.as_slice()),
                 None => (task, &[]),
             };
-
-            // Track in-flight count; guard decrements on drop regardless of outcome.
-            let counter = Arc::clone(
-                &*self
-                    .inflight
-                    .entry(target)
-                    .or_insert_with(|| Arc::new(AtomicI16::new(0))),
-            );
-            counter.fetch_add(1, Ordering::Relaxed);
-            let _guard = InflightGuard(counter);
 
             match self.send_task_once(dispatch_task, target).await {
                 Ok(result) => {
@@ -221,9 +220,11 @@ impl DistributedScheduler {
                 }
             }
 
-            // Exponential backoff: 100ms, 200ms, 400ms … 3.2s
+            // Exponential backoff: 100ms, 200ms, 400ms … 3.2s. The slot is free during it.
+            drop(slot);
             if attempt < self.max_failures {
-                tokio::time::sleep(Duration::from_millis(100 * (1u64 << attempt).min(32))).await;
+                crate::dispatch_rt::sleep(Duration::from_millis(100 * (1u64 << attempt).min(32)))
+                    .await;
             }
         }
         Err(last_err.unwrap_or_else(|| {

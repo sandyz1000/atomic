@@ -32,7 +32,7 @@ impl Parse for KvcTriple {
 /// pairs cross the network. Without this call, behaviour is unchanged (raw pairs shuffled).
 ///
 /// The dispatch key (`"K::V::combine"`) is generated from the source-level token text of `K`
-/// and `V` via `stringify!`, matching `register_shuffle_map!`. The `::combine` suffix keeps it
+/// and `V` plus the registering module, matching `register_shuffle_map!`. The `::combine` suffix keeps it
 /// distinct from the shuffle-map handler's `"K::V"` key in the shared `TASK_REGISTRY`.
 ///
 /// ```rust,ignore
@@ -44,7 +44,7 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
     TokenStream::from(quote! {
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
-                task_name: concat!(stringify!(#k), "::", stringify!(#v), "::combine"),
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "::combine@", module_path!()),
                 body_hash: 0,
                 handler: ::atomic_compute::__macro_support::combine_handler::<#k, #v>,
             }
@@ -52,7 +52,7 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::CombineKeyEntry {
                 type_id: || ::std::any::TypeId::of::<(#k, #v)>(),
-                key: concat!(stringify!(#k), "::", stringify!(#v), "::combine"),
+                key: concat!(stringify!(#k), "::", stringify!(#v), "::combine@", module_path!()),
             }
         );
     })
@@ -77,7 +77,7 @@ pub(crate) fn expand_lift(input: TokenStream) -> TokenStream {
         // keeps it distinct from any shuffle-map key in the shared TASK_REGISTRY).
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
-                task_name: concat!(stringify!(#k), "::", stringify!(#v), "::", stringify!(#c), "::combine"),
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "::", stringify!(#c), "::combine@", module_path!()),
                 body_hash: 0,
                 handler: ::atomic_compute::__macro_support::combine_lift_handler::<#k, #v, #c>,
             }
@@ -85,13 +85,13 @@ pub(crate) fn expand_lift(input: TokenStream) -> TokenStream {
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::CombineKeyEntry {
                 type_id: || ::std::any::TypeId::of::<(#k, #v, #c)>(),
-                key: concat!(stringify!(#k), "::", stringify!(#v), "::", stringify!(#c), "::combine"),
+                key: concat!(stringify!(#k), "::", stringify!(#v), "::", stringify!(#c), "::combine@", module_path!()),
             }
         );
         // The post-combine shuffle carries (K, C) pairs, so register that shuffle handler too.
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
-                task_name: concat!(stringify!(#k), "::", stringify!(#c)),
+                task_name: concat!(stringify!(#k), "::", stringify!(#c), "@", module_path!()),
                 body_hash: 0,
                 handler: ::atomic_compute::__macro_support::shuffle_map_handler::<#k, #c>,
             }
@@ -99,7 +99,7 @@ pub(crate) fn expand_lift(input: TokenStream) -> TokenStream {
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::ShuffleKeyEntry {
                 type_id: || ::std::any::TypeId::of::<(#k, #c)>(),
-                key: concat!(stringify!(#k), "::", stringify!(#c)),
+                key: concat!(stringify!(#k), "::", stringify!(#c), "@", module_path!()),
             }
         );
     })

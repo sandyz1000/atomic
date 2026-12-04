@@ -1,11 +1,115 @@
 use heck::ToUpperCamelCase;
 use proc_macro::TokenStream;
 use proc_macro2::Span;
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{ItemFn, LitStr, ReturnType, Type, parse_macro_input};
+use syn::parse::{Parse, ParseStream};
+use syn::{Expr, ExprLit, FnArg, ItemFn, Lit, LitStr, MetaNameValue, ReturnType, Type};
 
 use crate::body_hash::body_hash_parts;
 use crate::shape::{is_bool_type, is_vec_type};
+
+/// The argument list of `#[task(...)]`: nothing, a bare name literal, or `name = "..."`.
+struct TaskArgs {
+    name: Option<String>,
+}
+
+impl Parse for TaskArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.is_empty() {
+            return Ok(TaskArgs { name: None });
+        }
+        let (name, span_of) = if input.peek(LitStr) {
+            let lit: LitStr = input.parse()?;
+            (lit.value(), lit.span())
+        } else {
+            let nv: MetaNameValue = input.parse()?;
+            if !nv.path.is_ident("name") {
+                return Err(syn::Error::new_spanned(
+                    &nv.path,
+                    "unknown #[task] argument; the only supported form is `name = \"...\"`",
+                ));
+            }
+            match nv.value {
+                Expr::Lit(ExprLit {
+                    lit: Lit::Str(lit), ..
+                }) => (lit.value(), lit.span()),
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        other,
+                        "the task `name` must be a string literal",
+                    ));
+                }
+            }
+        };
+        if name.is_empty() {
+            return Err(syn::Error::new(span_of, "the task name must not be empty"));
+        }
+        if !input.is_empty() {
+            return Err(input.error("unexpected tokens after the task name"));
+        }
+        Ok(TaskArgs { name: Some(name) })
+    }
+}
+
+/// Reject function shapes the generated task struct and dispatcher cannot represent, with an
+/// error on the offending tokens instead of a type error inside generated code.
+fn check_signature(input: &ItemFn) -> syn::Result<()> {
+    let sig = &input.sig;
+    if let Some(asyncness) = &sig.asyncness {
+        return Err(syn::Error::new_spanned(
+            asyncness,
+            "#[task] functions cannot be async; a worker runs them synchronously",
+        ));
+    }
+    if !sig.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &sig.generics,
+            "#[task] functions cannot be generic; register one task per concrete type",
+        ));
+    }
+    if let Some(variadic) = &sig.variadic {
+        return Err(syn::Error::new_spanned(
+            variadic,
+            "#[task] functions cannot be variadic",
+        ));
+    }
+    let mut types = Vec::new();
+    for arg in &sig.inputs {
+        match arg {
+            FnArg::Typed(pat_type) => types.push(&*pat_type.ty),
+            FnArg::Receiver(receiver) => {
+                return Err(syn::Error::new_spanned(
+                    receiver,
+                    "#[task] must be a free function, not a method with `self`",
+                ));
+            }
+        }
+    }
+    match types.as_slice() {
+        [_] => Ok(()),
+        [first, second] => {
+            let same = |a: &Type, b: &Type| quote!(#a).to_string() == quote!(#b).to_string();
+            if !same(first, second) {
+                return Err(syn::Error::new_spanned(
+                    second,
+                    "a binary #[task] must be `fn(T, T) -> T`: both arguments need the same type",
+                ));
+            }
+            match &sig.output {
+                ReturnType::Type(_, ret) if same(first, ret) => Ok(()),
+                other => Err(syn::Error::new_spanned(
+                    other,
+                    "a binary #[task] must be `fn(T, T) -> T`: the return type must equal the argument type",
+                )),
+            }
+        }
+        _ => Err(syn::Error::new(
+            sig.paren_token.span.join(),
+            "a #[task] takes one argument (`fn(T) -> U`) or two of the same type (`fn(T, T) -> T`)",
+        )),
+    }
+}
 
 /// Attribute macro for defining a distributed Atomic task function.
 ///
@@ -61,43 +165,31 @@ use crate::shape::{is_bool_type, is_vec_type};
 /// - `TaskAction::Map`     — apply element-wise, return `Vec<U>`
 /// - `TaskAction::Filter`  — only if U is `bool`: keep elements where fn returns true
 /// - `TaskAction::FlatMap` — U must implement `IntoIterator`; flatten results
-/// - `TaskAction::Collect` — identity pass-through
+/// - `TaskAction::Collect` — same element-wise mapping as `Map`; the function is applied,
+///   not skipped
 ///
 /// **Binary `fn(T, T) -> T`** (two arguments, same type):
 /// - `TaskAction::Fold`    — fold with rkyv-decoded zero from `payload`
 /// - `TaskAction::Reduce`  — reduce using fn as combiner (error on empty partition)
 /// - `TaskAction::Aggregate` — same as Fold
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(item as ItemFn);
+    expand_tokens(attr.into(), item.into()).into()
+}
 
-    // Parse optional `name = "custom.op.id"` attribute argument.
-    let custom_name: Option<String> = if attr.is_empty() {
-        None
-    } else {
-        syn::parse::<LitStr>(attr.clone())
-            .ok()
-            .map(|lit| lit.value())
-            .or_else(|| {
-                let attr2: proc_macro2::TokenStream = attr.into();
-                syn::parse2::<syn::MetaNameValue>(attr2)
-                    .ok()
-                    .and_then(|mnv| {
-                        if mnv.path.is_ident("name") {
-                            if let syn::Expr::Lit(syn::ExprLit {
-                                lit: syn::Lit::Str(s),
-                                ..
-                            }) = mnv.value
-                            {
-                                Some(s.value())
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    })
-            })
+/// The expansion on `proc_macro2` tokens, so unit tests can run it outside a macro call.
+pub(crate) fn expand_tokens(attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
+    let args = match syn::parse2::<TaskArgs>(attr) {
+        Ok(args) => args,
+        Err(err) => return err.to_compile_error(),
     };
+    let input = match syn::parse2::<ItemFn>(item) {
+        Ok(input) => input,
+        Err(err) => return err.to_compile_error(),
+    };
+    if let Err(err) = check_signature(&input) {
+        return err.to_compile_error();
+    }
+    let custom_name = args.name;
 
     let fn_name = &input.sig.ident;
     let fn_name_str = fn_name.to_string();
@@ -151,9 +243,12 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         _ => false,
     };
 
-    // Body hash — FNV-1a of the function block tokens. Stable across line-number
-    // changes and reformatting; changes only when the body logic changes.
-    let (body_hash_short, body_hash_lit) = body_hash_parts(&quote! { #fn_block }.to_string());
+    // Fingerprint — FNV-1a of the signature and body tokens. Stable across line-number
+    // changes and reformatting; changes when the argument or return types or the body
+    // change, so a worker built from different logic or a different wire type fails the
+    // fingerprint check instead of decoding with the wrong type.
+    let (body_hash_short, body_hash_lit) =
+        body_hash_parts(&format!("{}|{}", quote! { #fn_sig }, quote! { #fn_block }));
 
     // task_name: custom names are left as-is (user owns stability); generated names
     // include the body hash so a body change produces a new task_name and workers fail
@@ -316,7 +411,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     };
 
-    TokenStream::from(quote! {
+    quote! {
         // 1. Preserve the original function unchanged — callable directly anywhere.
         #(#fn_attrs)*
         #fn_vis #fn_sig {
@@ -348,5 +443,5 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 handler: #dispatch_fn_name,
             }
         }
-    })
+    }
 }

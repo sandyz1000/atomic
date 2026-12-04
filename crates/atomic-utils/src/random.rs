@@ -27,6 +27,15 @@ pub const RNG_EPSILON: f64 = 5e-11;
 /// warnings for cases such as summing some numbers to get a sampling fraction of 1.000000001
 pub const ROUNDING_EPSILON: f64 = 1e-6;
 
+/// A sampler was built with a fraction it cannot sample from.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum SamplerError {
+    #[error("sampling fraction {0} is not a finite number")]
+    NonFinite(f64),
+    #[error("sampling fraction {0} is outside [0, 1] (allowing {ROUNDING_EPSILON} of slack)")]
+    OutOfRange(f64),
+}
+
 pub type RSamplerFunc<T> =
     Box<dyn Fn(Box<dyn Iterator<Item = T>>) -> Box<dyn Iterator<Item = T>> + 'static>;
 
@@ -56,18 +65,46 @@ fn random_rng() -> Pcg64 {
 pub struct PoissonSampler {
     fraction: f64,
     use_gap_sampling_if_possible: bool,
-    prob: f64,
+    /// Built once at construction so the per-partition closure has nothing left to unwrap.
+    dist: Option<Poisson<f64>>,
 }
 
 impl PoissonSampler {
-    pub fn new(fraction: f64, use_gap_sampling_if_possible: bool) -> PoissonSampler {
-        let prob = if fraction > 0.0 { fraction } else { 1.0 };
-
-        PoissonSampler {
+    /// Builds a with-replacement sampler that emits each element `Poisson(fraction)` times.
+    /// A `fraction` of zero or less yields an empty sample.
+    ///
+    /// # Errors
+    ///
+    /// [`SamplerError::NonFinite`] if `fraction` is NaN or infinite.
+    pub fn try_new(
+        fraction: f64,
+        use_gap_sampling_if_possible: bool,
+    ) -> Result<PoissonSampler, SamplerError> {
+        if !fraction.is_finite() {
+            return Err(SamplerError::NonFinite(fraction));
+        }
+        // `Poisson::new` only rejects a non-positive or non-finite rate, both excluded here.
+        let dist = if fraction > 0.0 {
+            Poisson::new(fraction).ok()
+        } else {
+            None
+        };
+        Ok(PoissonSampler {
             fraction,
             use_gap_sampling_if_possible,
-            prob,
-        }
+            dist,
+        })
+    }
+
+    /// Like [`try_new`](Self::try_new) for a fraction known to be finite.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a non-finite `fraction`, at construction on the driver rather than inside
+    /// a worker's per-partition closure. Prefer [`try_new`](Self::try_new) for a fraction
+    /// that comes from user input.
+    pub fn new(fraction: f64, use_gap_sampling_if_possible: bool) -> PoissonSampler {
+        Self::try_new(fraction, use_gap_sampling_if_possible).unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
@@ -75,41 +112,40 @@ impl<T: Clone + 'static> RandomSampler<T> for PoissonSampler {
     fn get_sampler(&self, seed: Option<u64>) -> RSamplerFunc<T> {
         let fraction = self.fraction;
         let use_gap_sampling_if_possible = self.use_gap_sampling_if_possible;
-        let prob = self.prob;
+        let dist = self.dist;
 
         Box::new(
             move |items: Box<dyn Iterator<Item = T>>| -> Box<dyn Iterator<Item = T>> {
-                if fraction <= 0.0 {
-                    Box::new(std::iter::empty())
-                } else {
-                    let use_gap_sampling = use_gap_sampling_if_possible
-                        && fraction <= DEFAULT_MAX_GAP_SAMPLING_FRACTION;
+                match dist {
+                    Some(dist) if fraction > 0.0 => {
+                        let use_gap_sampling = use_gap_sampling_if_possible
+                            && fraction <= DEFAULT_MAX_GAP_SAMPLING_FRACTION;
 
-                    let mut gap_sampling = if use_gap_sampling {
-                        // Initialize here and move to avoid constructing a new one each iteration
-                        Some(GapSamplingReplacement::new(fraction, RNG_EPSILON))
-                    } else {
-                        None
-                    };
-                    let dist = Poisson::new(prob).unwrap();
-
-                    let mut rng: Pcg64 = match seed {
-                        Some(s) => rng_from_seed(s),
-                        None => random_rng(),
-                    };
-
-                    Box::new(items.flat_map(move |item| {
-                        let count = if use_gap_sampling {
-                            gap_sampling.as_mut().unwrap().sample()
+                        let mut gap_sampling = if use_gap_sampling {
+                            // Initialize here and move to avoid constructing a new one each iteration
+                            Some(GapSamplingReplacement::new(fraction, RNG_EPSILON))
                         } else {
-                            dist.sample(&mut rng) as u64
+                            None
                         };
-                        if count != 0 {
-                            vec![item; count as usize]
-                        } else {
-                            vec![]
-                        }
-                    }))
+
+                        let mut rng: Pcg64 = match seed {
+                            Some(s) => rng_from_seed(s),
+                            None => random_rng(),
+                        };
+
+                        Box::new(items.flat_map(move |item| {
+                            let count = match gap_sampling.as_mut() {
+                                Some(gap) => gap.sample(),
+                                None => dist.sample(&mut rng) as u64,
+                            };
+                            if count != 0 {
+                                vec![item; count as usize]
+                            } else {
+                                vec![]
+                            }
+                        }))
+                    }
+                    _ => Box::new(std::iter::empty()),
                 }
             },
         )
@@ -122,16 +158,41 @@ pub struct BernoulliSampler {
 }
 
 impl BernoulliSampler {
+    /// Builds a without-replacement sampler that keeps each element with probability
+    /// `fraction`.
+    ///
+    /// # Errors
+    ///
+    /// [`SamplerError::NonFinite`] for NaN or infinity, [`SamplerError::OutOfRange`] for a
+    /// fraction outside `[0, 1]` beyond a small rounding slack.
+    pub fn try_new(fraction: f64) -> Result<BernoulliSampler, SamplerError> {
+        if !fraction.is_finite() {
+            return Err(SamplerError::NonFinite(fraction));
+        }
+        if !((0.0 - ROUNDING_EPSILON)..=(1.0 + ROUNDING_EPSILON)).contains(&fraction) {
+            return Err(SamplerError::OutOfRange(fraction));
+        }
+        Ok(BernoulliSampler { fraction })
+    }
+
+    /// Like [`try_new`](Self::try_new) for a fraction known to be valid.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an invalid `fraction`, at construction on the driver. Prefer
+    /// [`try_new`](Self::try_new) for a fraction that comes from user input.
     pub fn new(fraction: f64) -> BernoulliSampler {
-        assert!(((0.0 - ROUNDING_EPSILON)..=(1.0 + ROUNDING_EPSILON)).contains(&fraction));
-        BernoulliSampler { fraction }
+        Self::try_new(fraction).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn sample(&self, gap_sampling: Option<&mut GapSamplingReplacement>, rng: &mut Pcg64) -> u64 {
         match self.fraction {
             v if v <= 0.0 => 0,
             v if v >= 1.0 => 1,
-            v if v <= DEFAULT_MAX_GAP_SAMPLING_FRACTION => gap_sampling.unwrap().sample(),
+            v if v <= DEFAULT_MAX_GAP_SAMPLING_FRACTION => match gap_sampling {
+                Some(gap) => gap.sample(),
+                None => u64::from(rng.random::<f64>() <= v),
+            },
             v if rng.random::<f64>() <= v => 1,
             _ => 0,
         }
@@ -222,5 +283,55 @@ impl GapSamplingReplacement {
     fn advance(&mut self) {
         let u = self.epsilon.max(self.rng.random::<f64>());
         self.count_for_dropping = (u.log(std::f64::consts::E) / (-self.fraction)) as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_sampled(sampler: &impl RandomSampler<i32>) -> usize {
+        sampler.get_sampler(Some(7))(Box::new(0..10_000)).count()
+    }
+
+    #[test]
+    fn test_poisson_non_finite() {
+        assert_eq!(
+            PoissonSampler::try_new(f64::INFINITY, false).err(),
+            Some(SamplerError::NonFinite(f64::INFINITY))
+        );
+        assert!(PoissonSampler::try_new(f64::NAN, true).is_err());
+    }
+
+    #[test]
+    fn test_poisson_zero_empty() {
+        let sampler = PoissonSampler::try_new(0.0, true).expect("zero is valid");
+        assert_eq!(count_sampled(&sampler), 0);
+    }
+
+    #[test]
+    fn test_poisson_fractions() {
+        let gap = PoissonSampler::try_new(0.2, true).expect("valid");
+        let plain = PoissonSampler::try_new(0.2, false).expect("valid");
+        for sampler in [gap, plain] {
+            let n = count_sampled(&sampler);
+            assert!((1_500..2_500).contains(&n), "expected about 2000, got {n}");
+        }
+    }
+
+    #[test]
+    fn test_bernoulli_range() {
+        assert!(BernoulliSampler::try_new(1.5).is_err());
+        assert!(BernoulliSampler::try_new(f64::NAN).is_err());
+        assert!(BernoulliSampler::try_new(1.0 + ROUNDING_EPSILON / 2.0).is_ok());
+    }
+
+    #[test]
+    fn test_bernoulli_fractions() {
+        for fraction in [0.0, 0.1, 0.9, 1.0] {
+            let sampler = BernoulliSampler::try_new(fraction).expect("valid");
+            let n = count_sampled(&sampler) as f64 / 10_000.0;
+            assert!((n - fraction).abs() < 0.05, "fraction {fraction} gave {n}");
+        }
     }
 }

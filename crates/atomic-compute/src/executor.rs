@@ -7,9 +7,11 @@ use crate::error::{ComputeError, ComputeResult};
 use crate::registry::TASK_REGISTRY;
 use crate::runtimes::ComputeEngine;
 use atomic_data::distributed::{
-    TRANSPORT_HEADER_LEN, TaskEnvelope, TransportFrameKind, WireDecode, WireEncode,
-    WorkerCapabilities, encode_transport_frame, parse_transport_header,
+    FrameReadError, MAX_AUTH_FRAME_LEN, TaskEnvelope, TransportFrameKind, WireDecode, WireEncode,
+    WorkerCapabilities, encode_error_frame, max_frame_len, read_transport_header,
+    read_transport_payload, try_encode_transport_frame,
 };
+use atomic_data::error::DataError;
 
 use atomic_data::shuffle::error::NetworkError;
 use crossbeam::channel::{Receiver, Sender, bounded};
@@ -18,6 +20,13 @@ use tokio::{
     net::TcpListener,
     task::{JoinSet, spawn, spawn_blocking},
 };
+
+/// How long a peer may take to send a frame header before the connection is dropped. Only
+/// the header is timed: a large payload legitimately takes as long as the link needs.
+const FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest accepted shutdown-signal message on the signal port.
+const MAX_SIGNAL_LEN: usize = 64 * 1024;
 
 pub struct Executor {
     port: u16,
@@ -53,11 +62,37 @@ impl Executor {
         Ok(self)
     }
 
+    /// Run `task` and return its result envelope.
+    ///
+    /// A task that panics fails that task only: the panic is caught here and reported as a
+    /// `FatalFailure` result, so the worker keeps its shuffle outputs and cache and serves
+    /// the next task.
     pub fn execute_task(
         &self,
         task: &TaskEnvelope,
     ) -> ComputeResult<atomic_data::distributed::TaskResultEnvelope> {
-        self.backend.execute(&self.worker_id, task)
+        let run = std::panic::AssertUnwindSafe(|| self.backend.execute(&self.worker_id, task));
+        match std::panic::catch_unwind(run) {
+            Ok(result) => result,
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                log::error!(
+                    "task {}/{} panicked on {}: {message}",
+                    task.run_id,
+                    task.task_id,
+                    self.worker_id
+                );
+                Ok(atomic_data::distributed::TaskResultEnvelope::fatal_failure(
+                    task.run_id,
+                    task.stage_id,
+                    task.task_id,
+                    task.attempt_id,
+                    task.partition_id,
+                    self.worker_id.to_string(),
+                    format!("task panicked: {message}"),
+                ))
+            }
+        }
     }
 
     pub fn worker_capabilities(&self) -> WorkerCapabilities {
@@ -171,36 +206,91 @@ impl Executor {
     /// connections.
     ///
     /// When a cluster auth token is configured, the connection must open with a
-    /// matching `Auth` frame; anything else is dropped without a response.
+    /// matching `Auth` frame; anything else is dropped without a response, and no byte past
+    /// the (small) Auth frame is read or allocated for an unauthenticated peer.
+    ///
+    /// A malformed frame, an undecodable task or a failed execution is answered with an
+    /// `Error` frame and ends only this connection; the worker keeps serving.
     async fn handle_connection<S>(self: Arc<Self>, mut stream: S) -> ComputeResult<Signal>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         log::debug!("received new task @{} executor", self.port);
-        let (mut frame_kind, mut payload) = self.read_transport_frame(&mut stream).await?;
-        if atomic_data::env::get_auth_token().is_some() {
-            if frame_kind != TransportFrameKind::Auth
-                || !atomic_data::env::auth_token_matches(&payload)
-            {
-                log::warn!(
-                    "executor @{}: rejected unauthenticated connection",
+        let auth_required = atomic_data::env::get_auth_token().is_some();
+
+        let (mut frame_kind, mut payload) =
+            match self.read_request_frame(&mut stream, auth_required).await {
+                Ok(frame) => frame,
+                Err(err) => return self.refuse(&mut stream, err, !auth_required).await,
+            };
+
+        if auth_required
+            && (frame_kind != TransportFrameKind::Auth
+                || !atomic_data::env::auth_token_matches(&payload))
+        {
+            log::warn!(
+                "executor @{}: rejected unauthenticated connection",
+                self.port
+            );
+            return Ok(Signal::Continue);
+        }
+        if frame_kind == TransportFrameKind::Auth {
+            // Authenticated (or this worker has no token and ignores the client's): the
+            // request frame follows.
+            match self.read_request_frame(&mut stream, false).await {
+                Ok(frame) => (frame_kind, payload) = frame,
+                Err(err) => return self.refuse(&mut stream, err, true).await,
+            }
+        }
+
+        let exec_clone = Arc::clone(&self);
+        let outcome =
+            spawn_blocking(move || exec_clone.handle_transport_frame(frame_kind, payload)).await;
+        match outcome {
+            Ok(Ok((result_kind, result_payload))) => {
+                self.write_transport_frame(&mut stream, result_kind, &result_payload)
+                    .await?;
+                log::debug!("sent result data to driver");
+            }
+            Ok(Err(err)) => {
+                log::warn!("executor @{}: request failed: {err}", self.port);
+                self.write_error_frame(&mut stream, &err.to_string())
+                    .await?;
+            }
+            Err(join_err) => {
+                log::error!(
+                    "executor @{}: request handler aborted: {join_err}",
                     self.port
                 );
-                return Ok(Signal::Continue);
+                self.write_error_frame(&mut stream, "request handler aborted")
+                    .await?;
             }
-            (frame_kind, payload) = self.read_transport_frame(&mut stream).await?;
-        } else if frame_kind == TransportFrameKind::Auth {
-            // Client sends a token but this worker has none configured: ignore it.
-            (frame_kind, payload) = self.read_transport_frame(&mut stream).await?;
         }
-        let exec_clone = Arc::clone(&self);
-        let (result_kind, result_payload) =
-            spawn_blocking(move || exec_clone.handle_transport_frame(frame_kind, payload))
-                .await??;
-        self.write_transport_frame(&mut stream, result_kind, &result_payload)
-            .await?;
-        log::debug!("sent result data to driver");
         Ok(Signal::Continue)
+    }
+
+    /// Ends a connection whose frame could not be read. An I/O failure is a vanished peer
+    /// (propagated as such); a malformed frame is answered with an `Error` frame when
+    /// `reply` is set and never terminates the worker.
+    async fn refuse<S>(
+        &self,
+        stream: &mut S,
+        err: FrameReadError,
+        reply: bool,
+    ) -> ComputeResult<Signal>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        match err {
+            FrameReadError::Io(io) => Err(ComputeError::InputRead(io)),
+            FrameReadError::Malformed(reason) => {
+                log::warn!("executor @{}: malformed frame: {reason}", self.port);
+                if reply {
+                    self.write_error_frame(stream, &reason.to_string()).await?;
+                }
+                Ok(Signal::Continue)
+            }
+        }
     }
 
     /// Try to accept `stream` as a TLS connection. Returns `None` when handled (a
@@ -260,26 +350,40 @@ impl Executor {
         }
     }
 
-    async fn read_transport_frame<S>(
+    /// Reads one request frame, checking the declared length before allocating for it.
+    ///
+    /// While `auth_pending`, only an `Auth` frame within [`MAX_AUTH_FRAME_LEN`] is read;
+    /// any other kind or size is refused before its payload is touched. An `Auth` frame is
+    /// capped at [`MAX_AUTH_FRAME_LEN`] regardless.
+    async fn read_request_frame<S>(
         &self,
         stream: &mut S,
-    ) -> ComputeResult<(TransportFrameKind, Vec<u8>)>
+        auth_pending: bool,
+    ) -> Result<(TransportFrameKind, Vec<u8>), FrameReadError>
     where
         S: AsyncRead + Unpin,
     {
-        let mut header = [0_u8; TRANSPORT_HEADER_LEN];
-        stream
-            .read_exact(&mut header)
-            .await
-            .map_err(ComputeError::InputRead)?;
-        let (frame_kind, payload_len) = parse_transport_header(&header)
-            .map_err(|err| ComputeError::InvalidTransportFrame(err.to_string()))?;
-        let mut payload = vec![0_u8; payload_len];
-        stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(ComputeError::InputRead)?;
-        Ok((frame_kind, payload))
+        let limit = if auth_pending {
+            MAX_AUTH_FRAME_LEN
+        } else {
+            max_frame_len()
+        };
+        let (kind, len) =
+            tokio::time::timeout(FRAME_HEADER_TIMEOUT, read_transport_header(stream, limit))
+                .await
+                .map_err(|_elapsed| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if auth_pending && kind != TransportFrameKind::Auth {
+            return Err(DataError::Other("expected an Auth frame first".to_string()).into());
+        }
+        if kind == TransportFrameKind::Auth && len > MAX_AUTH_FRAME_LEN {
+            return Err(DataError::FrameTooLarge {
+                len,
+                limit: MAX_AUTH_FRAME_LEN,
+            }
+            .into());
+        }
+        let payload = read_transport_payload(stream, len).await?;
+        Ok((kind, payload))
     }
 
     async fn write_transport_frame<S>(
@@ -291,9 +395,23 @@ impl Executor {
     where
         S: AsyncWrite + Unpin,
     {
-        let frame = encode_transport_frame(frame_kind, payload);
+        match try_encode_transport_frame(frame_kind, payload) {
+            Ok(frame) => stream
+                .write_all(&frame)
+                .await
+                .map_err(ComputeError::OutputWrite),
+            // A result larger than the frame cap cannot be sent; tell the driver why
+            // instead of dropping the connection.
+            Err(err) => self.write_error_frame(stream, &err.to_string()).await,
+        }
+    }
+
+    async fn write_error_frame<S>(&self, stream: &mut S, message: &str) -> ComputeResult<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
         stream
-            .write_all(&frame)
+            .write_all(&encode_error_frame(message))
             .await
             .map_err(ComputeError::OutputWrite)
     }
@@ -316,6 +434,13 @@ impl Executor {
                 continue;
             }
             let len = u32::from_le_bytes(len_buf) as usize;
+            if len > MAX_SIGNAL_LEN {
+                log::warn!(
+                    "signal handler @{}: dropped a {len} byte message (cap {MAX_SIGNAL_LEN})",
+                    self.port
+                );
+                continue;
+            }
             let mut buf = vec![0u8; len];
             if stream.read_exact(&mut buf).await.is_err() {
                 continue;
@@ -368,6 +493,15 @@ impl Executor {
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         signal
     }
+}
+
+/// Text of a caught panic payload; `panic!` carries a `&str` or a `String`.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_string())
 }
 
 /// Inspect one completed `JoinSet` result.

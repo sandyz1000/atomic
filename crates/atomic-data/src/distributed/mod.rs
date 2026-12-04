@@ -16,8 +16,12 @@ pub type RkyvWireSerializer<'a> =
 pub type RkyvWireValidator<'a> = rkyv::api::high::HighValidator<'a, Error>;
 pub type RkyvWireStrategy = rkyv::rancor::Strategy<Pool, Error>;
 
-/// Semantic version for wire contracts used by distributed task transport.
-pub const WIRE_SCHEMA_V1: u16 = 1;
+/// Wire schema 2: ids and counts are fixed-width 64-bit integers ([`WireUsize`]); schema 1
+/// archived them as 32-bit and truncated larger values without an error.
+pub const WIRE_SCHEMA_V2: u16 = 2;
+
+/// The schema version this build writes and the only one it accepts on decode.
+pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V2;
 
 /// Decode an rkyv-encoded value from a byte slice.
 pub fn decode_payload<T: WireDecode>(bytes: &[u8]) -> crate::error::DataResult<T> {

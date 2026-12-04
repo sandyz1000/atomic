@@ -40,7 +40,7 @@ async fn test_slice_uneven() {
 }
 
 /// More partitions than elements: the requested count is honored with empty partitions,
-/// matching Spark's `parallelize`. `[4,5]` over 5 slices → `[[],[],[4],[],[5]]`.
+/// matching the contiguous-slice layout of `parallelize`. `[4,5]` over 5 slices → `[[],[],[4],[],[5]]`.
 #[tokio::test]
 async fn test_slice_sparse_partitions() {
     let ctx = ctx();

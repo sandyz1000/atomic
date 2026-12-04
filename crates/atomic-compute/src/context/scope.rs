@@ -64,7 +64,10 @@ impl Context {
             }
             match Context::probe_worker(endpoint) {
                 Ok(capabilities) => {
-                    parent_sched.register_worker(endpoint, capabilities);
+                    if let Err(e) = parent_sched.register_worker(endpoint, capabilities) {
+                        teardown(parent_sched, &newly_registered, allocator, &alloc_id).await;
+                        return Err(ComputeError::WorkerHandshake(e.to_string()));
+                    }
                     newly_registered.push(endpoint);
                 }
                 Err(e) => {

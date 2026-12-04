@@ -56,6 +56,7 @@ pub mod io;
 pub mod rdd;
 pub mod registry;
 pub mod runtimes;
+pub mod sandbox;
 pub mod task_traits;
 pub mod tls;
 

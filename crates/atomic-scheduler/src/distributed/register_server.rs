@@ -69,8 +69,13 @@ async fn register(
         }
     };
 
-    sched.dynamically_add_worker(endpoint, reg.capabilities);
-    Ok(text_response(StatusCode::OK, "registered"))
+    match sched.dynamically_add_worker(endpoint, reg.capabilities) {
+        Ok(()) => Ok(text_response(StatusCode::OK, "registered")),
+        Err(e) => {
+            log::warn!("register: {e}");
+            Ok(text_response(StatusCode::CONFLICT, "worker rejected"))
+        }
+    }
 }
 
 /// Start an HTTP listener that accepts worker self-registration on `POST /register`.

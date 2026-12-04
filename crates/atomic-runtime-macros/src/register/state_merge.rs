@@ -21,7 +21,7 @@ impl Parse for StateMergeInput {
 /// Register a state-merge function for distributed stateful streaming under a
 /// stable `name`. Place this once in the binary (driver and workers run the same
 /// binary). The worker looks up `name` in `STATE_MERGE_REGISTRY` when it handles a
-/// [`StepKind::MergeState`](atomic_data::distributed::StepKind::MergeState).
+/// `StepKind::MergeState`.
 ///
 /// ```rust,ignore
 /// atomic_compute::register_state_merge!("atomic_structured::windowed_v1", windowed_state_merge);

@@ -496,8 +496,9 @@ impl<T: Data + Clone> TypedRdd<T> {
     }
 
     /// Resolve `(source_partitions, steps)` for dispatching this RDD's pipeline: the staged
-    /// pipeline's own source+steps if one was built by `_task` methods, or the raw RDD
-    /// partitions (freshly encoded) with no steps otherwise. The un-staged case first runs
+    /// pipeline's steps over its source (encoded now, not when the `_task` method ran) if one
+    /// was built by `_task` methods, or the raw RDD partitions (freshly encoded) with no
+    /// steps otherwise. The un-staged case first runs
     /// any pending shuffle-map stage (in either mode) so a `ShuffledRdd` node in the lineage
     /// has output registered with `MapOutputTracker` before `encode_rdd_partitions`'
     /// `.compute()` tries to fetch it — shared by every un-staged dispatcher
@@ -508,9 +509,17 @@ impl<T: Data + Clone> TypedRdd<T> {
         T: WireSerde,
     {
         match &self.staged {
-            Some(s) => Ok((s.source_partitions.clone(), s.steps.clone())),
+            Some(plan) => {
+                let resolved = plan
+                    .resolve(&self.context)
+                    .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
+                Ok((resolved.source_partitions, resolved.steps))
+            }
             None => {
                 let rdd_base = self.rdd.get_rdd_base();
+                // Staged `_task` plans below this RDD run now, from the top level: a plan
+                // reached later by a shuffle's map input would start a job inside another.
+                crate::rdd::staged::materialize_upstream(&rdd_base)?;
                 // Detect shuffles anywhere upstream, not just as a direct dep — a narrow hop
                 // (`.values()`/`.map_values()`/`.filter()`) between the shuffle and this
                 // terminal action would otherwise hide it, leaving the shuffle-map

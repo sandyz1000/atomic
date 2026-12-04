@@ -1,0 +1,5 @@
+error: a binary #[task] must be `fn(T, T) -> T`: the return type must equal the argument type
+ --> tests/ui/fail/task_binary_return.rs:4:28
+  |
+4 | fn compare(a: i32, b: i32) -> bool {
+  |                            ^^^^^^^

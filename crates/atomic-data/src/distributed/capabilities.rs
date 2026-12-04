@@ -1,7 +1,7 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use super::WIRE_SCHEMA_V1;
+use super::{WIRE_SCHEMA_VERSION, WireVersion};
 
 /// Advertised by a worker on the TCP handshake.
 ///
@@ -12,6 +12,7 @@ use super::WIRE_SCHEMA_V1;
     Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize, Serialize, Deserialize,
 )]
 pub struct WorkerCapabilities {
+    #[rkyv(with = WireVersion)]
     pub version: u16,
     pub worker_id: String,
     pub max_tasks: u16,
@@ -31,7 +32,7 @@ pub struct WorkerCapabilities {
 impl WorkerCapabilities {
     pub fn new(worker_id: String, max_tasks: u16, registered_ops: Vec<String>) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             worker_id,
             max_tasks,
             registered_ops,

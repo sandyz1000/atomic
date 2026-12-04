@@ -33,6 +33,21 @@ pub enum SchedulerError {
     #[error("job aborted: {0}")]
     JobAborted(String),
 
+    /// The job was cancelled by `cancel_job` before it finished.
+    #[error("job {0} was cancelled")]
+    Cancelled(usize),
+
+    /// The job ran past its `job_timeout` deadline.
+    #[error("job {run_id} exceeded its {timeout:?} deadline")]
+    JobTimeout {
+        run_id: usize,
+        timeout: std::time::Duration,
+    },
+
+    /// A worker was refused at registration and will receive no tasks.
+    #[error("worker {endpoint} rejected: {reason}")]
+    WorkerRejected { endpoint: String, reason: String },
+
     #[error(transparent)]
     PartialJobError(#[from] PartialJobError),
 

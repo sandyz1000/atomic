@@ -107,6 +107,8 @@ pub fn init_shuffle(
         atomic_data::env::set_auth_token(token.clone());
     }
 
+    crate::runtimes::code_policy::apply_config(config.allow_code_shipping);
+
     // Install the PipelineTask dispatch hook (see atomic_data::task::PipelineExecutor's doc
     // comment for why this is a process-global rather than a direct dependency) — stateless,
     // safe to set on every call, including the idempotent-return path below.

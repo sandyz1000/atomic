@@ -150,7 +150,7 @@ async fn test_sparse_partitions() {
 async fn test_skewed_reduce() {
     let ctx = ctx();
     // Build 900 + 3 = 903 elements, parallelize into 4 partitions.
-    // Spark-style: partition 0 gets ceil(903/4)=226, etc. — skew via pre-split.
+    // Even split: partition 0 gets ceil(903/4)=226, etc. — skew via pre-split.
     // Simpler approach: just use one partition and verify.
     let n = 1000i32;
     let data: Vec<i32> = (1..=n).collect();

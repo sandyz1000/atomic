@@ -18,7 +18,7 @@ fn shuffle_map_tokens(k: &Type, v: &Type) -> TokenStream2 {
     quote! {
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
-                task_name: concat!(stringify!(#k), "::", stringify!(#v)),
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!()),
                 body_hash: 0,
                 handler: ::atomic_compute::__macro_support::shuffle_map_handler::<#k, #v>,
             }
@@ -26,7 +26,7 @@ fn shuffle_map_tokens(k: &Type, v: &Type) -> TokenStream2 {
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::ShuffleKeyEntry {
                 type_id: || ::std::any::TypeId::of::<(#k, #v)>(),
-                key: concat!(stringify!(#k), "::", stringify!(#v)),
+                key: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!()),
             }
         );
     }
@@ -39,8 +39,11 @@ fn shuffle_map_tokens(k: &Type, v: &Type) -> TokenStream2 {
 /// same call (they are the same binary in Atomic's model, so one call suffices).
 ///
 /// The dispatch key is generated at compile time from the source-level token text
-/// of `K` and `V` using `stringify!` (e.g. `"String::u32"`). This is stable across
-/// compiler versions, unlike `std::any::type_name`.
+/// of `K` and `V` plus the registering module (`"String::u32@my_crate::my_mod"`).
+/// `std::any::type_name` would name the real types, but it is not callable in the
+/// `const` context a registry entry needs. Token text alone collides for two different
+/// types that share a name in different modules, so the module path is part of the key;
+/// the driver never rebuilds the key, it reads it back from the `TypeId` registry.
 ///
 /// # Example
 ///
@@ -72,7 +75,7 @@ pub(crate) fn expand_sort(input: TokenStream) -> TokenStream {
         #base
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
-                task_name: concat!(stringify!(#k), "::", stringify!(#v), "::sorted"),
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::sorted"),
                 body_hash: 0,
                 handler: ::atomic_compute::__macro_support::sort_shuffle_map_handler::<#k, #v>,
             }
