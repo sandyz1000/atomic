@@ -2,6 +2,8 @@
 name = "group_by"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "group_by"

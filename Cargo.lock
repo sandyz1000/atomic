@@ -594,7 +594,6 @@ dependencies = [
  "atomic-scheduler",
  "atomic-utils",
  "aws-config",
- "aws-credential-types",
  "aws-sdk-s3",
  "base64 0.23.0",
  "clap",
@@ -605,9 +604,6 @@ dependencies = [
  "dyn-clone",
  "env_logger",
  "futures",
- "http 1.5.0",
- "http-body-util",
- "hyper 1.11.0",
  "hyper-util",
  "inventory",
  "itertools 0.15.0",
@@ -655,7 +651,6 @@ dependencies = [
  "lru 0.18.1",
  "once_cell",
  "parking_lot",
- "rand 0.10.2",
  "rkyv",
  "rustc-hash",
  "rustls 0.23.43",
@@ -695,8 +690,6 @@ version = "0.1.0"
 dependencies = [
  "atomic-compute",
  "atomic-data",
- "log",
- "num_cpus",
  "rand 0.10.2",
  "rkyv",
  "serde",
@@ -760,7 +753,6 @@ version = "0.1.0"
 dependencies = [
  "atomic-compute",
  "heck",
- "inventory",
  "proc-macro2",
  "quote",
  "syn 3.0.3",
@@ -825,21 +817,16 @@ dependencies = [
 name = "atomic-streaming"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "atomic-compute",
  "atomic-data",
  "log",
  "num_cpus",
  "parking_lot",
- "rand 0.10.2",
  "rdkafka",
  "rkyv",
  "serde",
- "serde_json",
  "tempfile",
  "thiserror",
- "tokio",
- "uuid",
 ]
 
 [[package]]

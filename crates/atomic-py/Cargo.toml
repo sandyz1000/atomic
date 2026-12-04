@@ -2,6 +2,8 @@
 name = "atomic-py"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [features]
 # Forward the Avro data source to atomic-sql / DataFusion.

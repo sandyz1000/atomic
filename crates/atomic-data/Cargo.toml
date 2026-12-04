@@ -2,6 +2,8 @@
 name = "atomic-data"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [features]
 default = []
@@ -27,7 +29,6 @@ http = { workspace = true }
 hyper = { workspace = true }
 http-body-util = { workspace = true }
 hyper-util = { workspace = true }
-rand = { workspace = true }
 uuid = { workspace = true }
 crossbeam = { workspace = true }
 once_cell = { workspace = true }

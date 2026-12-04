@@ -2,6 +2,8 @@
 name = "atomic-worker"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 # NOTE: exclude atomic-worker from `cargo test --workspace` because the
 # `embedded-runtime` feature activates pyo3 (which needs libpython) inside atomic-compute, causing

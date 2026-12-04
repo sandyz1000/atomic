@@ -8,7 +8,7 @@ This page is the single source for contributor guidance. The repository's
 
 ## Prerequisites
 
-- **Rust** (stable, 1.82+) via [rustup](https://rustup.rs/)
+- **Rust** (stable, 1.94+) via [rustup](https://rustup.rs/)
 - **Python 3.11+** and [maturin](https://maturin.rs/) for `atomic-py`
 - **Node.js 18+** and the [napi-rs CLI](https://napi.rs/) for `atomic-js`
 

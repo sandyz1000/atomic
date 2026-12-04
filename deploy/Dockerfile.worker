@@ -12,7 +12,7 @@
 # target/, .git, .venv and node_modules out of it.
 
 # Build stage. Edition 2024 needs Rust 1.85 or newer.
-FROM rust:1.90-bookworm AS build
+FROM rust:1.94-bookworm AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config libssl-dev cmake clang python3-dev \

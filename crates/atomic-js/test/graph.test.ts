@@ -27,7 +27,10 @@ beforeAll(() => {
   }
 });
 
-describe("P4.3 Graph", () => {
+// Each Pregel superstep is a scheduler job, and a job has a ~10 ms completion-poll floor, so
+// 50-iteration algorithms take about 1.5 s in a debug build and well over the 5 s default when
+// the CI runner is busy.
+describe("P4.3 Graph", { timeout: 30_000 }, () => {
   it("constructs empty graph", () => {
     if (!moduleLoaded) return;
     const g = new Graph([], []);

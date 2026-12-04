@@ -21,7 +21,7 @@
 # target/, .git, .venv and node_modules out of it.
 
 # Build stage. Edition 2024 needs Rust 1.85 or newer.
-FROM rust:1.90-slim-bookworm AS build
+FROM rust:1.94-slim-bookworm AS build
 
 # Native deps some crates need at build time (openssl/tls, pkg-config, cmake for
 # any vendored C). Kept minimal; drop what your app doesn't use.

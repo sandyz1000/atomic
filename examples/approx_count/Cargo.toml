@@ -2,6 +2,8 @@
 name = "approx_count"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "approx_count"

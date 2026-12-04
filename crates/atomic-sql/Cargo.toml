@@ -2,6 +2,8 @@
 name = "atomic-sql"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [features]
 # Enables the Avro data source, forwarding to DataFusion's optional Avro support.
