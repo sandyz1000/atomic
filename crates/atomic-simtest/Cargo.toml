@@ -1,0 +1,16 @@
+[package]
+name = "atomic-simtest"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Dev-only simulation harness: fake workers, chaos proxy, fault scripts, oracle, local cluster"
+
+[dependencies]
+atomic-data = { workspace = true }
+libc = { workspace = true }
+parking_lot = { workspace = true }
+proptest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
