@@ -459,3 +459,68 @@ fn test_duplicate_result() {
     assert_eq!(results.len(), 4);
     assert_eq!(worker.task_count(), 4, "no task ran twice");
 }
+
+/// T3-14: results that arrive out of partition order are returned in partition order, each
+/// carrying its own partition's bytes.
+#[test]
+fn test_reordered_results() {
+    let sim = Sim::new();
+    let worker = sim.scripted(
+        FakeWorker::builder()
+            .partition_script(
+                0,
+                vec![Behavior::Slow {
+                    delay: Duration::from_millis(400),
+                }],
+            )
+            .partition_script(
+                1,
+                vec![Behavior::Slow {
+                    delay: Duration::from_millis(150),
+                }],
+            )
+            .max_tasks(8),
+    );
+    let sched = Arc::new(quick(4));
+    register(&sched, &worker, 8);
+
+    let results = run_job(&sched, 4, Duration::from_secs(20)).expect("job completes");
+
+    let partitions: Vec<u64> = results
+        .iter()
+        .map(|bytes| u64::from_le_bytes(bytes.as_slice().try_into().expect("8 bytes")))
+        .collect();
+    assert_eq!(partitions, vec![0, 1, 2, 3]);
+}
+
+/// T3-15: a result frame that is truncated or corrupted fails that task, which is retried
+/// on the same worker; the worker stays alive and the job returns every partition.
+#[test]
+fn test_damaged_frames() {
+    for fault in [
+        Fault::Truncate { keep: 12 },
+        Fault::Corrupt {
+            offset: 40,
+            xor: 0xff,
+        },
+    ] {
+        let sim = Sim::new();
+        let worker = sim.worker(Behavior::succeed());
+        let script = FaultScript::none().with_fault_at(EventKind::Response, 0, fault);
+        let proxy = through_proxy(&sim, &worker, script);
+        let sched = Arc::new(quick(4));
+        sched
+            .register_worker(proxy.addr(), caps("via-proxy", 4))
+            .expect("accepted");
+
+        let results = run_job(&sched, 3, Duration::from_secs(30));
+
+        let rows =
+            results.unwrap_or_else(|e| panic!("{fault:?}: damaged frame was not retried: {e}"));
+        assert_eq!(rows.len(), 3, "{fault:?}");
+        assert!(
+            worker.task_count() >= 3,
+            "{fault:?}: worker stopped serving"
+        );
+    }
+}

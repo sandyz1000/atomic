@@ -7,6 +7,7 @@ use atomic_data::distributed::{
     ResultStatus, Step, StepKind, TaskAction, TaskEnvelope, TaskRuntime, WireDecode, WireEncode,
     WireSerde,
 };
+use atomic_data::error::DataError;
 use atomic_data::partial::{ApproximateEvaluator, result::PartialResult};
 use atomic_data::rdd::{Rdd, RddBase};
 use atomic_data::task_context::PartitionTask;
@@ -38,8 +39,9 @@ impl Context {
             runtime: TaskRuntime::Native,
             payload,
         }];
-        let encoded = Self::encode_rdd_partitions(rdd.clone())?;
-        let result_bytes = self.dispatch_pipeline(rdd, encoded, steps)?;
+        let (encoded, mut all_steps) = self.pipeline_source(rdd.clone())?;
+        all_steps.extend(steps);
+        let result_bytes = self.dispatch_pipeline(rdd, encoded, all_steps)?;
         result_bytes
             .into_iter()
             .map(|bytes| Vec::<U>::decode_wire(&bytes).map_err(ComputeError::from))
@@ -64,8 +66,9 @@ impl Context {
             runtime: TaskRuntime::Native,
             payload,
         }];
-        let encoded = Self::encode_rdd_partitions(rdd.clone())?;
-        let partition_results_raw = self.dispatch_pipeline(rdd, encoded, steps.clone())?;
+        let (encoded, mut all_steps) = self.pipeline_source(rdd.clone())?;
+        all_steps.extend(steps.clone());
+        let partition_results_raw = self.dispatch_pipeline(rdd, encoded, all_steps)?;
 
         let mut partition_values: Vec<T> = partition_results_raw
             .into_iter()
@@ -145,6 +148,67 @@ impl Context {
             self.scheduler
                 .run_pipeline_job(final_rdd, pipeline_data, partitions)
         })?)
+    }
+
+    /// The source partitions and leading steps a pipeline over `rdd` starts from.
+    ///
+    /// A shuffle whose reduce is expressed by registered tasks is read on workers: the
+    /// source is each reduce task's partition number and the leading step is the
+    /// `ShuffleReduce` that fetches and reduces its bucket. Anything else is computed on
+    /// the driver and shipped as bytes, recovering lost map outputs on the way.
+    pub(crate) fn pipeline_source<T>(
+        self: &Arc<Self>,
+        rdd: Arc<dyn Rdd<Item = T>>,
+    ) -> ComputeResult<(Vec<Vec<u8>>, Vec<Step>)>
+    where
+        T: Data + Clone + WireSerde,
+    {
+        if let Some(stage) = rdd.shuffle_reduce_stage() {
+            let sources = (0..rdd.number_of_splits() as u64)
+                .map(|partition| partition.to_le_bytes().to_vec())
+                .collect();
+            return Ok((sources, vec![stage.step()?]));
+        }
+        Ok((self.encode_with_recovery(rdd)?, Vec::new()))
+    }
+
+    /// [`encode_rdd_partitions`](Self::encode_rdd_partitions), rerunning the lost map task
+    /// and retrying when a shuffle read on the driver cannot reach a map output.
+    pub(crate) fn encode_with_recovery<T>(
+        self: &Arc<Self>,
+        rdd: Arc<dyn Rdd<Item = T>>,
+    ) -> ComputeResult<Vec<Vec<u8>>>
+    where
+        T: Data + Clone + WireSerde,
+    {
+        let mut recoveries = 0;
+        loop {
+            let outcome = env::Env::run_in_async_rt(|| Self::encode_rdd_partitions(rdd.clone()));
+            match outcome {
+                Err(ComputeError::Data(DataError::FetchFailed {
+                    shuffle_id,
+                    map_id,
+                    server_uri,
+                })) if recoveries < MAX_FETCH_RECOVERIES
+                    && self.recover_map_output(shuffle_id, map_id, &server_uri) =>
+                {
+                    recoveries += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Rerun map output `map_id` of `shuffle_id` on a live worker. `false` when this context
+    /// has no workers or the rerun failed.
+    fn recover_map_output(&self, shuffle_id: usize, map_id: usize, server_uri: &str) -> bool {
+        let Schedulers::Distributed(dist) = &self.scheduler else {
+            return false;
+        };
+        if let Some(tracker) = atomic_data::env::get_map_output_tracker() {
+            tracker.unregister_map_output(shuffle_id, map_id, server_uri.to_string());
+        }
+        rerun_lost_map_output(dist, &self.active_shuffle_stages, shuffle_id, map_id)
     }
 
     /// Encode every partition of an RDD into rkyv bytes.
@@ -240,59 +304,7 @@ impl Context {
         stages: super::ActiveShuffleStages,
     ) {
         driver_scheduler.set_map_output_recovery(Arc::new(move |shuffle_id, map_id| {
-            let (dep, steps) = match stages.get(&shuffle_id) {
-                Some(entry) => (Arc::clone(&entry.dep), entry.steps.clone()),
-                None => {
-                    log::error!(
-                        "map-output recovery: no dispatched stage recorded for \
-                         shuffle {shuffle_id}"
-                    );
-                    return false;
-                }
-            };
-            let partition = match dep.encode_partitions() {
-                Ok(mut parts) if map_id < parts.len() => parts.swap_remove(map_id),
-                Ok(parts) => {
-                    log::error!(
-                        "map-output recovery: map {map_id} out of bounds for \
-                         shuffle {shuffle_id} ({} partitions)",
-                        parts.len()
-                    );
-                    return false;
-                }
-                Err(e) => {
-                    log::error!(
-                        "map-output recovery: re-encoding shuffle {shuffle_id} input \
-                         failed: {e}"
-                    );
-                    return false;
-                }
-            };
-
-            // The hook runs inside the local scheduler's blocking event loop, so the
-            // dispatch future is spawned onto the shared runtime and awaited over a
-            // channel instead of a nested `block_on`.
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let dist = Arc::clone(&dist);
-            env::Env::run_in_async_rt(move || {
-                tokio::spawn(async move {
-                    let res = dist
-                        .rerun_shuffle_map_partition(shuffle_id, map_id, steps, partition)
-                        .await;
-                    let _ = tx.send(res);
-                });
-            });
-            match rx.recv() {
-                Ok(Ok(())) => true,
-                Ok(Err(e)) => {
-                    log::error!("map-output recovery dispatch failed: {e}");
-                    false
-                }
-                Err(e) => {
-                    log::error!("map-output recovery task dropped: {e}");
-                    false
-                }
-            }
+            rerun_lost_map_output(&dist, &stages, shuffle_id, map_id)
         }));
     }
 
@@ -380,6 +392,44 @@ impl Context {
         Ok(res)
     }
 
+    /// Run ids of the jobs executing on this context right now, for [`cancel_job`](Self::cancel_job).
+    pub fn active_jobs(&self) -> Vec<usize> {
+        let mut ids = self.scheduler.active_jobs();
+        if !matches!(self.scheduler, Schedulers::Local(_)) {
+            ids.extend(self.driver_scheduler.active_jobs());
+        }
+        ids
+    }
+
+    /// Cancel the running job `run_id` (see [`active_jobs`](Self::active_jobs)).
+    ///
+    /// The thread blocked in the job's action returns `SchedulerError::Cancelled` wrapped
+    /// in the action's error. On a distributed context the job's queued and in-flight tasks
+    /// are dropped, which frees their worker slots; a task a worker already started runs to
+    /// the end and its result is discarded. A local context cannot interrupt a task already
+    /// running on a thread.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no job with that id is running.
+    pub fn cancel_job(&self, run_id: usize) -> ComputeResult<()> {
+        match self.scheduler.cancel_job(run_id) {
+            Ok(()) => Ok(()),
+            Err(not_found) => self
+                .driver_scheduler
+                .cancel_job(run_id)
+                .map_err(|_| ComputeError::from(not_found)),
+        }
+    }
+
+    /// Cancel every job running on this context; returns how many were running.
+    pub fn cancel_all_jobs(&self) -> usize {
+        let ids = self.active_jobs();
+        ids.iter()
+            .filter(|&&id| self.cancel_job(id).is_ok())
+            .count()
+    }
+
     /// Collect all elements of an RDD into a `Vec`, distribution-aware.
     pub fn collect_rdd<T>(self: &Arc<Self>, rdd: Arc<dyn Rdd<Item = T>>) -> ComputeResult<Vec<T>>
     where
@@ -400,5 +450,68 @@ impl Context {
             return Ok(out);
         }
         Ok(TypedRdd::new(rdd, self.clone()).collect()?)
+    }
+}
+
+/// Reads of lost map outputs a driver-side encode may recover before giving up.
+const MAX_FETCH_RECOVERIES: usize = 4;
+
+/// Recompute map output `map_id` of `shuffle_id` on a live worker and re-register its fresh
+/// URI, so only the readers of that output retry. Shared by the local scheduler's hook and
+/// the driver-side encode. Returns whether the output is available again.
+fn rerun_lost_map_output(
+    dist: &Arc<atomic_scheduler::DistributedScheduler>,
+    stages: &super::ActiveShuffleStages,
+    shuffle_id: usize,
+    map_id: usize,
+) -> bool {
+    let (dep, steps) = match stages.get(&shuffle_id) {
+        Some(entry) => (Arc::clone(&entry.dep), entry.steps.clone()),
+        None => {
+            log::error!(
+                "map-output recovery: no dispatched stage recorded for shuffle {shuffle_id}"
+            );
+            return false;
+        }
+    };
+    let partition = match dep.encode_partitions() {
+        Ok(mut parts) if map_id < parts.len() => parts.swap_remove(map_id),
+        Ok(parts) => {
+            log::error!(
+                "map-output recovery: map {map_id} out of bounds for shuffle {shuffle_id} \
+                 ({} partitions)",
+                parts.len()
+            );
+            return false;
+        }
+        Err(e) => {
+            log::error!("map-output recovery: re-encoding shuffle {shuffle_id} input failed: {e}");
+            return false;
+        }
+    };
+
+    // The caller may be inside the local scheduler's blocking event loop, so the dispatch
+    // future is spawned onto the shared runtime and awaited over a channel instead of a
+    // nested `block_on`.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let dist = Arc::clone(dist);
+    env::Env::run_in_async_rt(move || {
+        tokio::spawn(async move {
+            let res = dist
+                .rerun_shuffle_map_partition(shuffle_id, map_id, steps, partition)
+                .await;
+            let _ = tx.send(res);
+        });
+    });
+    match rx.recv() {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            log::error!("map-output recovery dispatch failed: {e}");
+            false
+        }
+        Err(e) => {
+            log::error!("map-output recovery task dropped: {e}");
+            false
+        }
     }
 }

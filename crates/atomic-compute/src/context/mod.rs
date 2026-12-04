@@ -159,14 +159,6 @@ impl Context {
         atomic_data::env::clear_shuffle_infra();
     }
 
-    /// Cancel a running distributed job by its `run_id`. No-op in local mode.
-    pub fn cancel_job(&self, run_id: usize) -> ComputeResult<()> {
-        match &self.scheduler {
-            Schedulers::Distributed(sched) => Ok(sched.cancel_job(run_id)?),
-            Schedulers::Local(_) => Ok(()),
-        }
-    }
-
     /// Drop a distributed RDD's cache locations so the next job recomputes. No-op in local mode.
     pub fn invalidate_distributed_cache(&self, rdd_id: usize) {
         if let Schedulers::Distributed(sched) = &self.scheduler {

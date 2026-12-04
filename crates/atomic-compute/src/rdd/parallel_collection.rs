@@ -41,8 +41,7 @@ impl<T: Data> ParallelCollection<T> {
         }
     }
 
-    /// Split `data` into exactly `num_slices` partitions, mirroring Spark's
-    /// `ParallelCollectionRDD.slice`: partition `i` holds the half-open index range
+    /// Split `data` into exactly `num_slices` partitions: partition `i` holds the half-open index range
     /// `[i * len / num_slices, (i + 1) * len / num_slices)`. Sizes differ by at most one,
     /// and when `num_slices > len` the surplus partitions are empty — the requested
     /// partition count is always honored (it drives task parallelism, e.g. Monte-Carlo

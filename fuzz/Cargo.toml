@@ -49,3 +49,10 @@ path = "fuzz_targets/worker_capabilities.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "shuffle_reduce_payload"
+path = "fuzz_targets/shuffle_reduce_payload.rs"
+test = false
+doc = false
+bench = false

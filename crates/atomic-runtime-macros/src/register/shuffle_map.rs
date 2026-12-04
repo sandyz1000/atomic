@@ -6,6 +6,28 @@ use syn::parse_macro_input;
 
 use super::KvPair;
 
+/// The reduce-side handlers for `(K, V)`: merge and group, keyed by the shuffle's dispatch
+/// key plus a suffix. A driver embeds `<key>::reduce_merge` or `<key>::reduce_group` in a
+/// `ShuffleReduce` step; the worker runs the handler registered here.
+pub(super) fn reduce_tokens(k: &Type, v: &Type) -> TokenStream2 {
+    quote! {
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::reduce_merge"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::reduce_merge_handler::<#k, #v>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::reduce_group"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::reduce_group_handler::<#k, #v>,
+            }
+        );
+    }
+}
+
 /// The base hash-partitioned handler registration, shared by both macros below:
 /// `register_sort_shuffle_map!` registers this too (matching the original
 /// `macro_rules!`, which called `$crate::register_shuffle_map!($K, $V)` as its
@@ -15,7 +37,9 @@ use super::KvPair;
 /// `TASK_REGISTRY`/`TaskHandlerFn` every other registered task does, not a separate
 /// shuffle-specific registry/ABI.
 fn shuffle_map_tokens(k: &Type, v: &Type) -> TokenStream2 {
+    let reduce = reduce_tokens(k, v);
     quote! {
+        #reduce
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
                 task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!()),

@@ -59,6 +59,41 @@ pub trait RddBase: Send + Sync {
     fn extract_staged_pipeline(&self) -> Option<(Vec<Vec<u8>>, Vec<crate::distributed::Step>)> {
         None
     }
+
+    /// The reduce stage that reads this RDD's shuffle on workers, if its reduce is expressed
+    /// by registered tasks. `None` means the reduce is a driver-side closure, so the shuffle
+    /// is read on the driver.
+    fn shuffle_reduce_stage(&self) -> Option<ShuffleReduceStage> {
+        None
+    }
+}
+
+/// A shuffle read that runs as `ShuffleReduce` tasks: one task per reduce partition.
+#[derive(Debug, Clone)]
+pub struct ShuffleReduceStage {
+    pub shuffle_id: usize,
+    /// `TASK_REGISTRY` key of the registered reduce handler.
+    pub reduce_key: String,
+    pub kind: crate::distributed::ReduceKind,
+    /// Number of reduce partitions the map side wrote.
+    pub num_reduce_partitions: usize,
+}
+
+impl ShuffleReduceStage {
+    /// The pipeline step for this stage. The coalesced task count is read now, so build it
+    /// after the map stage has finished. Locations are left empty: the scheduler fills them
+    /// in when it dispatches each task.
+    pub fn step(&self) -> DataResult<crate::distributed::Step> {
+        let coalesced_partitions = crate::env::get_map_output_tracker()
+            .and_then(|tracker| tracker.get_coalesced_partitions(self.shuffle_id));
+        crate::distributed::ShuffleReducePayload {
+            kind: self.kind.clone(),
+            num_reduce_partitions: self.num_reduce_partitions,
+            coalesced_partitions,
+            locations: Vec::new(),
+        }
+        .into_step(self.shuffle_id, &self.reduce_key)
+    }
 }
 
 /// Typed RDD trait — the core compute primitive.

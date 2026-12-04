@@ -4,8 +4,9 @@
 use atomic_data::accumulator::{Accumulator, drain_deltas};
 use atomic_data::broadcast::{BROADCAST_CACHE_MISS, BroadcastVar};
 use atomic_data::distributed::{
-    StepKind, TaskEnvelope, TaskResultEnvelope, TaskRuntime, WireDecode, WireEncode,
-    WorkerCapabilities,
+    EngineAction, FetchFailedInfo, ReduceKind, ResultStatus, ShuffleReducePayload, StepKind,
+    TaskEnvelope, TaskResultEnvelope, TaskRuntime, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3,
+    WIRE_SCHEMA_VERSION, WireDecode, WireEncode, WorkerCapabilities,
 };
 use atomic_data::error::DataError;
 use atomic_data::partitioner::{Partitioner, PartitionerSchema};
@@ -49,10 +50,81 @@ fn test_caps_version_checked() {
 
 #[test]
 fn test_old_schema_rejected() {
-    let mut task = envelope();
-    task.version = 1;
-    let bytes = task.encode_wire().expect("encode");
-    assert!(TaskEnvelope::decode_wire(&bytes).is_err());
+    for old in [1, WIRE_SCHEMA_V2] {
+        let mut task = envelope();
+        task.version = old;
+        let bytes = task.encode_wire().expect("encode");
+        assert!(
+            matches!(
+                TaskEnvelope::decode_wire(&bytes),
+                Err(DataError::UnsupportedWireVersion { found, .. }) if found == old
+            ),
+            "schema {old} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_current_schema_v3() {
+    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V3);
+    assert_eq!(envelope().version, 3);
+}
+
+#[test]
+fn test_reduce_step_roundtrip() {
+    let payload = ShuffleReducePayload {
+        kind: ReduceKind::Merge {
+            merge_task: "m::add".into(),
+            zero: Some(vec![0, 0, 0, 0]),
+        },
+        num_reduce_partitions: 8,
+        coalesced_partitions: Some(3),
+        locations: vec![Some("http://10.0.0.1:9000".into()), None],
+    };
+    let step = payload.clone().into_step(7, "K::V::reduce_merge").unwrap();
+    let task = TaskEnvelope::new(1, 2, 3, 0, 4, "t".into(), vec![step], vec![]);
+    let decoded = TaskEnvelope::decode_wire(&task.encode_wire().unwrap()).unwrap();
+    let StepKind::Engine(EngineAction::ShuffleReduce {
+        shuffle_id,
+        reduce_key,
+    }) = &decoded.steps[0].kind
+    else {
+        panic!("not a reduce step: {:?}", decoded.steps[0].kind);
+    };
+    assert_eq!(
+        (*shuffle_id, reduce_key.as_str()),
+        (7, "K::V::reduce_merge")
+    );
+    assert_eq!(
+        ShuffleReducePayload::decode_wire(&decoded.steps[0].payload).unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn test_fetch_failed_status() {
+    let info = FetchFailedInfo {
+        shuffle_id: 5,
+        map_id: 9,
+        server_uri: "http://10.0.0.2:7001".into(),
+    };
+    let result = TaskResultEnvelope::fetch_failed(1, 2, 3, 0, 4, "w".into(), &info);
+    let decoded = TaskResultEnvelope::decode_wire(&result.encode_wire().unwrap()).unwrap();
+    assert_eq!(decoded.status, ResultStatus::FetchFailed);
+    let line = decoded.error.expect("error line");
+    assert_eq!(
+        FetchFailedInfo::find_in(&format!("wrapped: {line} (retry)")),
+        Some(info)
+    );
+}
+
+#[test]
+fn test_fetch_info_absent() {
+    assert_eq!(FetchFailedInfo::find_in("some other failure"), None);
+    assert_eq!(
+        FetchFailedInfo::find_in("atomic-fetch-failed shuffle=x"),
+        None
+    );
 }
 
 #[test]

@@ -187,6 +187,7 @@ impl DistributedScheduler {
             };
             match result.status {
                 atomic_data::distributed::ResultStatus::FatalFailure
+                | atomic_data::distributed::ResultStatus::FetchFailed
                 | atomic_data::distributed::ResultStatus::CacheMiss => {
                     return Err(SchedulerError::TaskFailed(
                         result

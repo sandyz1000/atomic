@@ -32,9 +32,10 @@ use crate::rdd::{Rdd, RddBase};
 trait PipelineSource: Send + Sync {
     fn base(&self) -> Arc<dyn RddBase>;
 
-    /// Encodes every partition. Runs any pending shuffle-map stage in the lineage first so a
-    /// `ShuffledRdd` upstream has registered output to fetch.
-    fn encode(&self, context: &Arc<Context>) -> ComputeResult<Vec<Vec<u8>>>;
+    /// Encodes every partition and returns the steps that must run before the plan's own: a
+    /// shuffle read on workers leads with its `ShuffleReduce`. Runs any pending shuffle-map
+    /// stage in the lineage first so a `ShuffledRdd` upstream has registered output to fetch.
+    fn encode(&self, context: &Arc<Context>) -> ComputeResult<(Vec<Vec<u8>>, Vec<Step>)>;
 
     /// Runs `steps` over `partitions` through the scheduler.
     fn dispatch(
@@ -61,21 +62,20 @@ impl<S: Data + Clone + WireSerde> PipelineSource for RddSource<S> {
         self.rdd.get_rdd_base()
     }
 
-    fn encode(&self, context: &Arc<Context>) -> ComputeResult<Vec<Vec<u8>>> {
+    fn encode(&self, context: &Arc<Context>) -> ComputeResult<(Vec<Vec<u8>>, Vec<Step>)> {
         materialize_upstream(&self.base())?;
         let cacheable = !self.has_upstream_shuffle();
         if cacheable && let Some(parts) = self.encoded.lock().as_ref() {
-            return Ok(parts.as_ref().clone());
+            return Ok((parts.as_ref().clone(), Vec::new()));
         }
         if !cacheable {
             context.run_pending_shuffle_stages(&self.base(), vec![])?;
         }
-        let rdd = self.rdd.clone();
-        let parts = crate::env::Env::run_in_async_rt(|| Context::encode_rdd_partitions(rdd))?;
+        let (parts, leading) = context.pipeline_source(self.rdd.clone())?;
         if cacheable {
             *self.encoded.lock() = Some(Arc::new(parts.clone()));
         }
-        Ok(parts)
+        Ok((parts, leading))
     }
 
     fn dispatch(
@@ -128,9 +128,11 @@ impl StagedPlan {
     /// Encodes the source and returns it with the steps. This is where a source that cannot
     /// be encoded surfaces, from the action that needs it.
     pub(crate) fn resolve(&self, context: &Arc<Context>) -> ComputeResult<ResolvedPlan> {
+        let (source_partitions, mut steps) = self.source.encode(context)?;
+        steps.extend(self.steps.iter().cloned());
         Ok(ResolvedPlan {
-            source_partitions: self.source.encode(context)?,
-            steps: self.steps.clone(),
+            source_partitions,
+            steps,
         })
     }
 

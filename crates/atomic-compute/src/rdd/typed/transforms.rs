@@ -84,7 +84,7 @@ impl<T: Data> TypedRdd<T> {
 
     /// Return the globally-distinct elements.
     ///
-    /// Mirrors Spark's `distinct` (`map(x => (x, ())).reduce_by_key(keep).map(key)`): each
+    /// Implemented as `map(x => (x, ())).reduce_by_key(keep).map(key)`: each
     /// element is keyed by itself and shuffled, so every equal element lands in the same
     /// reduce partition and collapses to one — duplicates across *different* input
     /// partitions are removed, not just within a partition. Like any shuffle op, the
@@ -292,7 +292,7 @@ impl<T: Data + Clone> TypedRdd<T> {
     }
 
     /// Apply a partial function to each element, keeping only the elements it maps to `Some`.
-    /// Mirrors Spark's `collect(PartialFunction)` — a fused filter + map. The closure runs on the
+    /// A fused filter + map. The closure runs on the
     /// driver; for worker-side dispatch use `flat_map_task` with a `#[task]` returning `Vec<U>`.
     pub fn collect_with<U, F>(self, f: F) -> TypedRdd<U>
     where
@@ -546,7 +546,7 @@ impl<T: Data> TypedRdd<T> {
                         ));
                         describe(rdd_base.as_ref(), depth + 1, out);
                     }
-                    Dependency::CoalescedSplitDep { rdd: inner, .. } => {
+                    Dependency::CoalescedSplitDep { prev: inner, .. } => {
                         out.push_str(&format!("{indent}  +- [Coalesced]\n"));
                         describe(inner.as_ref(), depth + 1, out);
                     }
@@ -574,14 +574,32 @@ impl<T: Data + Clone + 'static> TypedRdd<T> {
     /// - `with_replacement = false` → Bernoulli sampling (each element included at most once)
     ///
     /// Works in both local and distributed mode — sampling runs per-partition.
+    ///
+    /// A `fraction` the sampler rejects (NaN, infinite, or outside `[0, 1]` without
+    /// replacement) gives an RDD whose actions return that error.
     pub fn sample(self, with_replacement: bool, fraction: f64) -> TypedRdd<T> {
         use atomic_utils::random::BernoulliSampler;
         use atomic_utils::random::PoissonSampler;
         let id = self.context.new_rdd_id();
-        let sampler: Arc<dyn atomic_utils::random::RandomSampler<T>> = if with_replacement {
-            Arc::new(PoissonSampler::new(fraction, true))
-        } else {
-            Arc::new(BernoulliSampler::new(fraction))
+        let sampler: Result<Arc<dyn atomic_utils::random::RandomSampler<T>>, _> =
+            if with_replacement {
+                PoissonSampler::try_new(fraction, true)
+                    .map(|s| Arc::new(s) as Arc<dyn atomic_utils::random::RandomSampler<T>>)
+            } else {
+                BernoulliSampler::try_new(fraction)
+                    .map(|s| Arc::new(s) as Arc<dyn atomic_utils::random::RandomSampler<T>>)
+            };
+        let sampler = match sampler {
+            Ok(sampler) => sampler,
+            Err(e) => {
+                let parts = self.rdd.number_of_splits();
+                return failed_rdd(
+                    &self.context,
+                    "sample",
+                    &DataError::Other(e.to_string()),
+                    parts,
+                );
+            }
         };
         let rdd = PartitionwiseSampledRdd::new(id, self.rdd, sampler, false);
         TypedRdd::new(Arc::new(rdd), self.context)

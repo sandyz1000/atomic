@@ -50,6 +50,14 @@ impl ShuffleFetcher {
                 source: Box::new(err),
             })?;
         log::debug!("server uris for shuffle id #{shuffle_id}: {slots:?}");
+        Self::group_by_server(shuffle_id, slots)
+    }
+
+    /// [`maps_by_server`](Self::maps_by_server) over slots the caller already holds.
+    fn group_by_server(
+        shuffle_id: usize,
+        slots: Vec<Option<String>>,
+    ) -> LibResult<Vec<(String, Vec<usize>)>> {
         let mut by_uri: HashMap<String, Vec<usize>> = HashMap::new();
         for (map_id, slot) in slots.into_iter().enumerate() {
             let Some(server_uri) = slot else {
@@ -75,8 +83,36 @@ impl ShuffleFetcher {
         K: Data + WireSerde,
         V: Data + WireSerde,
     {
-        log::debug!("inside fetch_runs function");
         let server_queue = self.maps_by_server(shuffle_id).await?;
+        Self::fetch_runs_grouped(shuffle_id, reduce_id, server_queue).await
+    }
+
+    /// Like [`fetch_runs`](Self::fetch_runs), but reads the map outputs from `slots`
+    /// (indexed by `map_id`) instead of asking the tracker. A reduce task that was handed
+    /// its locations when it was dispatched uses this, so it never reads a stale tracker
+    /// copy. A `None` slot fails with `FetchFailed` for that map id.
+    pub async fn fetch_runs_at<K, V>(
+        shuffle_id: usize,
+        reduce_id: usize,
+        slots: Vec<Option<String>>,
+    ) -> LibResult<Vec<Vec<(K, V)>>>
+    where
+        K: Data + WireSerde,
+        V: Data + WireSerde,
+    {
+        let server_queue = Self::group_by_server(shuffle_id, slots)?;
+        Self::fetch_runs_grouped(shuffle_id, reduce_id, server_queue).await
+    }
+
+    async fn fetch_runs_grouped<K, V>(
+        shuffle_id: usize,
+        reduce_id: usize,
+        server_queue: Vec<(String, Vec<usize>)>,
+    ) -> LibResult<Vec<Vec<(K, V)>>>
+    where
+        K: Data + WireSerde,
+        V: Data + WireSerde,
+    {
         let total_results: usize = server_queue.iter().map(|(_, maps)| maps.len()).sum();
         log::debug!(
             "servers for shuffle id #{:?} & reduce id #{}: {:?}",
@@ -140,7 +176,13 @@ impl ShuffleFetcher {
                             Err(e) => {
                                 log::error!("Failed to deserialize data: {:?}", e);
                                 failure.store(true, atomic::Ordering::Release);
-                                return Err(ShuffleError::FailedFetchOp);
+                                // A bucket that does not decode is as lost as one that is
+                                // unreachable: rerunning its map task rewrites it.
+                                return Err(ShuffleError::FetchFailed {
+                                    shuffle_id,
+                                    map_id: input_id,
+                                    server_uri: base_server_uri.clone(),
+                                });
                             }
                         }
                     }
@@ -154,13 +196,23 @@ impl ShuffleFetcher {
         log::debug!("total_results fetch results: {}", total_results);
         let task_results = future::join_all(tasks).await;
         let mut runs: Vec<Vec<(K, V)>> = Vec::with_capacity(total_results);
+        let mut failure = None;
         for res in task_results {
             match res {
                 Ok(Ok(chunks)) => runs.extend(chunks),
-                _ => return Err(ShuffleError::FailedFetchOp),
+                Ok(Err(e)) => failure = Some(Self::prefer_fetch_failed(failure, e)),
+                Err(_) => {
+                    failure = Some(Self::prefer_fetch_failed(
+                        failure,
+                        ShuffleError::FailedFetchOp,
+                    ))
+                }
             }
         }
-        Ok(runs)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(runs),
+        }
     }
 
     /// Like [`fetch_runs`](Self::fetch_runs), but each fetched run is streamed to
@@ -238,13 +290,32 @@ impl ShuffleFetcher {
         }
         let task_results = future::join_all(tasks).await;
         let mut runs: Vec<SpilledRunIter<K, V>> = Vec::new();
+        let mut failure = None;
         for res in task_results {
             match res {
                 Ok(Ok(chunk_runs)) => runs.extend(chunk_runs),
-                _ => return Err(ShuffleError::FailedFetchOp),
+                Ok(Err(e)) => failure = Some(Self::prefer_fetch_failed(failure, e)),
+                Err(_) => {
+                    failure = Some(Self::prefer_fetch_failed(
+                        failure,
+                        ShuffleError::FailedFetchOp,
+                    ))
+                }
             }
         }
-        Ok(runs)
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(runs),
+        }
+    }
+
+    /// Of two failures from parallel fetch tasks keep the one that names a lost map output:
+    /// the other tasks only report that they aborted because of it.
+    fn prefer_fetch_failed(current: Option<ShuffleError>, new: ShuffleError) -> ShuffleError {
+        match current {
+            Some(kept @ ShuffleError::FetchFailed { .. }) => kept,
+            _ => new,
+        }
     }
 
     /// Fetch and flatten all map outputs for `reduce_id` into a single iterator.
@@ -420,6 +491,13 @@ impl ShuffleFetcher {
             log::error!("send_request failed: {e}");
             ShuffleError::FailedFetchOp
         })?;
+
+        // A server that no longer holds the bucket (a worker restarted on the same port
+        // with an empty cache) answers with an error status; its body is not shuffle data.
+        if !response.status().is_success() {
+            log::error!("shuffle server answered {}", response.status());
+            return Err(ShuffleError::FailedFetchOp);
+        }
 
         let body_bytes = response
             .into_body()
@@ -672,5 +750,49 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(n, 0);
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+
+    #[test]
+    fn test_lost_slot_named() {
+        let slots = vec![Some("http://10.0.0.1:1".to_string()), None];
+        let error = ShuffleFetcher::group_by_server(7, slots).expect_err("slot 1 is lost");
+        assert!(matches!(
+            error,
+            ShuffleError::FetchFailed {
+                shuffle_id: 7,
+                map_id: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_maps_grouped() {
+        let uri = "http://10.0.0.1:1".to_string();
+        let slots = vec![Some(uri.clone()), Some(uri.clone())];
+        let grouped = ShuffleFetcher::group_by_server(3, slots).expect("all present");
+        assert_eq!(grouped, vec![(uri, vec![0, 1])]);
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_fetch_failed() {
+        // Nothing listens on port 1: the connect fails and the fetch names the map output.
+        let slots = vec![Some("http://127.0.0.1:1".to_string())];
+        let error = ShuffleFetcher::fetch_runs_at::<u32, u32>(4, 0, slots)
+            .await
+            .expect_err("unreachable server");
+        assert!(matches!(
+            error,
+            ShuffleError::FetchFailed {
+                shuffle_id: 4,
+                map_id: 0,
+                ..
+            }
+        ));
     }
 }

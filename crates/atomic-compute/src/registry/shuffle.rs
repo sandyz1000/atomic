@@ -104,11 +104,27 @@ inventory::collect!(ShuffleKeyEntry);
 ///
 /// The driver calls `SHUFFLE_KEY_REGISTRY.get(&TypeId::of::<(K, V)>())` to obtain
 /// the key to embed in a `ShuffleMap` pipeline op payload.
+///
+/// A binary may register one `(K, V)` pair from several modules (a plain scenario and a sort
+/// scenario that share a type). The entry that also has a sorted handler wins, so a range
+/// shuffle never resolves to a key that can only hash-partition; among equals the smallest
+/// key stays, which keeps the choice independent of link order.
 pub static SHUFFLE_KEY_REGISTRY: Lazy<HashMap<TypeId, &'static str>> = Lazy::new(|| {
-    inventory::iter::<ShuffleKeyEntry>
-        .into_iter()
-        .map(|entry| ((entry.type_id)(), entry.key))
-        .collect()
+    let mut keys: HashMap<TypeId, &'static str> = HashMap::new();
+    let mut entries: Vec<&'static ShuffleKeyEntry> =
+        inventory::iter::<ShuffleKeyEntry>.into_iter().collect();
+    entries.sort_by_key(|entry| entry.key);
+    for entry in entries {
+        let type_id = (entry.type_id)();
+        let sorted = TASK_REGISTRY.contains_key(sorted_key(entry.key).as_str());
+        match keys.get(&type_id) {
+            Some(kept) if TASK_REGISTRY.contains_key(sorted_key(kept).as_str()) || !sorted => {}
+            _ => {
+                keys.insert(type_id, entry.key);
+            }
+        }
+    }
+    keys
 });
 
 /// Allocate `num_reduce_partitions` empty buckets and distribute `pairs` into them by

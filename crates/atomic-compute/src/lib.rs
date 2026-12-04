@@ -76,7 +76,8 @@ pub use atomic_data::{
 pub mod __macro_support {
     pub use crate::registry::{
         CombineKeyEntry, PartitionerEntry, ShuffleKeyEntry, StateMergeEntry, TaskEntry,
-        combine_handler, combine_lift_handler, shuffle_map_handler, sort_shuffle_map_handler,
+        combine_handler, combine_lift_handler, reduce_group_handler, reduce_merge_handler,
+        shuffle_map_handler, sort_shuffle_map_handler,
     };
     pub use crate::task_traits::{AggregateTask, BinaryTask, PartitionTask, UnaryTask};
     pub use atomic_data::distributed::{TaskAction, WireDecode, WireEncode};

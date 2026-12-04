@@ -1,13 +1,16 @@
 use crate::rdd::rdd_val::RddVals;
 use crate::rdd::{Rdd, RddBase};
 use crate::registry::SHUFFLE_KEY_REGISTRY;
+use crate::registry::{GROUP_SUFFIX, MERGE_SUFFIX};
 use atomic_data::aggregator::{Aggregator, CreateCombinerFn, MergeValueFn};
 use atomic_data::data::Data;
 use atomic_data::dependency::{Dependency, KeyComparator, ShuffleDependency, TypedShuffle};
-use atomic_data::distributed::WireSerde;
+use atomic_data::distributed::{ReduceKind, WireSerde};
 use atomic_data::error::DataError;
 use atomic_data::partitioner::Partitioner;
+use atomic_data::rdd::ShuffleReduceStage;
 use atomic_data::shuffle::fetcher::{ShuffleFetcher, SpilledRunIter};
+use atomic_data::shuffle::reduce_partitions_of;
 use atomic_data::split::{ShuffledRddSplit, Split};
 use itertools::Itertools;
 use std::any::TypeId;
@@ -105,6 +108,11 @@ where
     /// `create_combiner`/`merge_value` (which expect a raw `V`). Always `false` for the
     /// `C == V` path, where the wire type is unchanged and the reduce side is untouched.
     map_side_combined: bool,
+    /// Dispatch key of the shuffle, the base of the reduce handler's key.
+    shuffle_key: &'static str,
+    /// How a worker reduces this shuffle, when the reduce is expressed by registered tasks.
+    /// `None` leaves the reduce to `compute` on the driver (closure reducers).
+    reduce_kind: Option<ReduceKind>,
 }
 
 impl<K, V, C> Clone for ShuffledRdd<K, V, C>
@@ -123,6 +131,8 @@ where
             fetcher: self.fetcher.clone(),
             comparator: self.comparator.clone(),
             map_side_combined: self.map_side_combined,
+            shuffle_key: self.shuffle_key,
+            reduce_kind: self.reduce_kind.clone(),
         }
     }
 }
@@ -265,7 +275,20 @@ where
             fetcher,
             comparator,
             map_side_combined,
+            shuffle_key,
+            reduce_kind: None,
         }
+    }
+
+    /// Run this shuffle's reduce on workers as `ShuffleReduce` tasks, using `kind`.
+    ///
+    /// The reduce must be the registered equivalent of this RDD's aggregator; the caller
+    /// guarantees it. Sorted shuffles keep the driver-side merge.
+    pub fn with_reduce(mut self, kind: ReduceKind) -> Self {
+        if self.comparator.is_none() {
+            self.reduce_kind = Some(kind);
+        }
+        self
     }
 }
 
@@ -301,6 +324,20 @@ where
 
     fn partitioner(&self) -> Option<Partitioner> {
         Some(self.part.clone())
+    }
+
+    fn shuffle_reduce_stage(&self) -> Option<ShuffleReduceStage> {
+        let kind = self.reduce_kind.clone()?;
+        let suffix = match kind {
+            ReduceKind::Merge { .. } => MERGE_SUFFIX,
+            ReduceKind::Group => GROUP_SUFFIX,
+        };
+        Some(ShuffleReduceStage {
+            shuffle_id: self.shuffle_id,
+            reduce_key: format!("{}{suffix}", self.shuffle_key),
+            kind,
+            num_reduce_partitions: self.part.num_partitions(),
+        })
     }
 
     fn iterator_any(
@@ -352,22 +389,12 @@ where
         let coalesced_id = split.get_index();
         let original_num_partitions = self.part.num_partitions();
 
-        // Determine which original reduce-partition IDs this coalesced split covers.
-        let mut original_ids: Vec<usize> = vec![coalesced_id];
-
-        if let Some(tracker) = atomic_data::env::get_map_output_tracker()
-            && let Some(entry) = tracker.coalesced_parts.get(&self.shuffle_id)
-        {
-            let coalesced_n = *entry;
-            // Map coalesced_id → original reduce partition range.
-            // Simple even-split mapping: coalesced partition i covers
-            // [i * (original / coalesced), (i+1) * (original / coalesced)).
-            let ratio = original_num_partitions.max(1);
-            let per_coalesced = ratio.div_ceil(coalesced_n); // ceil
-            let start_id = coalesced_id * per_coalesced;
-            let end_id = ((coalesced_id + 1) * per_coalesced).min(original_num_partitions);
-            original_ids = (start_id..end_id).collect();
-        }
+        // The original reduce partitions this (possibly coalesced) split covers; the worker
+        // side of the shuffle uses the same mapping.
+        let coalesced = atomic_data::env::get_map_output_tracker()
+            .and_then(|tracker| tracker.get_coalesced_partitions(self.shuffle_id));
+        let original_ids: Vec<usize> =
+            reduce_partitions_of(coalesced_id, original_num_partitions, coalesced).collect();
 
         // Map-side pre-combined reduce (`aggregate_by_key_task`, `C != V`): the shuffle input
         // was lifted `V -> C` and combined per key on the map side, so the fetched pairs are

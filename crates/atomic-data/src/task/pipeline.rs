@@ -168,7 +168,18 @@ impl Task for PipelineTask {
         let executor = crate::env::get_pipeline_executor()
             .ok_or("PipelineTask: no pipeline executor installed")?;
         let envelope = self.to_envelope(id);
-        let output = executor.execute(&envelope)?;
+        // A reduce step that lost a map output reports it as `DataError::FetchFailed`, the
+        // error the local scheduler turns into a map-task rerun.
+        let output = executor.execute(&envelope).map_err(|message| {
+            match crate::distributed::FetchFailedInfo::find_in(&message) {
+                Some(info) => Box::new(crate::error::DataError::FetchFailed {
+                    shuffle_id: info.shuffle_id,
+                    map_id: info.map_id,
+                    server_uri: info.server_uri,
+                }) as Box<dyn std::error::Error>,
+                None => message.into(),
+            }
+        })?;
 
         if let Some(uri) = &output.shuffle_server_uri
             && let Some((shuffle_id, num_output_partitions)) = self.shuffle_dep()

@@ -75,7 +75,9 @@ cargo test --release -p atomic-engine --test test_pipeline_diff -- --ignored --t
 
 A failure prints the shrunk case and `ATOMIC_SIM_SEED=<n>`; set that variable to replay the run.
 
-The generator leaves out three behaviors that fail today for reasons outside this crate. Each is
-a constant in `pipeline_gen/strategy.rs` to flip once the fix lands: `reduce_task` on an empty
-partition (`GENERATE_REDUCE_TASK`), `coalesce` after a shuffle (`COALESCE_AFTER_SHUFFLE`), and
-ops that pair two reads of a shuffle output by position (`zip`, `random_split`).
+Sources have up to 16 partitions and reduce sides one per core, so shuffle stages usually hold
+more tasks than a worker has slots and the scheduler has to queue. A share of the cases chain two
+shuffles (`chained()` in `pipeline_gen/strategy.rs`), and `reduce_task` and `coalesce` after a
+shuffle are generated like any other op. The one op pair the generator still keeps off a
+shuffle output is `zip` and `random_split`, which pair two reads of the same RDD by position: a
+shuffle output has no stable row order between two reads.

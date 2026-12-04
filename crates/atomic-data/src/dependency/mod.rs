@@ -160,8 +160,9 @@ fn collect_reduce_side_shuffles(
             Dependency::OneToOne { rdd_base } | Dependency::Range { rdd_base, .. } => {
                 collect_reduce_side_shuffles(&rdd_base, out, visited)
             }
-            Dependency::CoalescedSplitDep { rdd, .. } => {
-                collect_reduce_side_shuffles(&rdd, out, visited)
+            // The coalesced RDD's own `rdd` is the RDD itself; its input is `prev`.
+            Dependency::CoalescedSplitDep { prev, .. } => {
+                collect_reduce_side_shuffles(&prev, out, visited)
             }
         }
     }
@@ -201,9 +202,54 @@ fn collect_ancestor_shuffles(
             Dependency::OneToOne { rdd_base } | Dependency::Range { rdd_base, .. } => {
                 collect_ancestor_shuffles(&rdd_base, out, visited)
             }
-            Dependency::CoalescedSplitDep { rdd, .. } => {
-                collect_ancestor_shuffles(&rdd, out, visited)
+            Dependency::CoalescedSplitDep { prev, .. } => {
+                collect_ancestor_shuffles(&prev, out, visited)
             }
         }
+    }
+}
+
+/// Ids of the shuffles that feed an RDD with more than one input (a co-group, join, zip or
+/// union), found anywhere in the lineage of `root`.
+///
+/// Adaptive coalescing sizes a shuffle on its own bytes, so two shuffles read by one RDD
+/// can end up with different partition counts, while such an RDD pairs its inputs by
+/// partition index. Those shuffles must keep the partition count the map side wrote.
+pub fn shuffles_with_siblings(root: &Arc<dyn RddBase>) -> std::collections::HashSet<usize> {
+    let mut found = std::collections::HashSet::new();
+    let mut visited = std::collections::HashSet::new();
+    collect_sibling_shuffles(root, &mut found, &mut visited);
+    found
+}
+
+fn collect_sibling_shuffles(
+    rdd: &Arc<dyn RddBase>,
+    found: &mut std::collections::HashSet<usize>,
+    visited: &mut std::collections::HashSet<usize>,
+) {
+    if !visited.insert(rdd.get_rdd_id()) {
+        return;
+    }
+    let dependencies = rdd.get_dependencies();
+    if dependencies.len() > 1 {
+        for dependency in &dependencies {
+            match dependency {
+                Dependency::Shuffle(shuffle) => {
+                    found.insert(shuffle.get_shuffle_id());
+                }
+                other => {
+                    // The input may be a shuffled RDD itself, or sit narrow hops above one.
+                    let input = other.get_rdd_base();
+                    found.extend(
+                        reduce_side_shuffles(&input)
+                            .iter()
+                            .map(|shuffle| shuffle.get_shuffle_id()),
+                    );
+                }
+            }
+        }
+    }
+    for dependency in dependencies {
+        collect_sibling_shuffles(&dependency.get_rdd_base(), found, visited);
     }
 }

@@ -28,6 +28,17 @@ fn combine_step(combine_key: &str, lift_task_name: Option<&str>, merge_task_name
     }
 }
 
+/// The worker-side form of a per-key merge by the registered binary task `task`.
+///
+/// `None` when the task carries bound parameters: the reduce handler calls the task by name
+/// and cannot rebuild them, so the merge stays on the driver.
+fn merge_reduce<V, B: BinaryTask<V>>(task: &B, zero: Option<Vec<u8>>) -> Option<ReduceKind> {
+    task.encode_params().is_empty().then(|| ReduceKind::Merge {
+        merge_task: B::NAME.to_string(),
+        zero,
+    })
+}
+
 impl<K, V> TypedRdd<(K, V)>
 where
     K: Data + Eq + std::hash::Hash + Clone,
@@ -54,6 +65,33 @@ where
         merge_value: MV,
         merge_combiners: MC,
         num_partitions: usize,
+    ) -> TypedRdd<(K, C)>
+    where
+        C: Data + Clone + WireSerde,
+        CC: Fn(V) -> C + Clone + Send + Sync + 'static,
+        MV: Fn(C, V) -> C + Clone + Send + Sync + 'static,
+        MC: Fn(C, C) -> C + Clone + Send + Sync + 'static,
+        K: WireSerde,
+        V: WireSerde,
+    {
+        self.combine_by_key_with(
+            create_combiner,
+            merge_value,
+            merge_combiners,
+            num_partitions,
+            None,
+        )
+    }
+
+    /// [`combine_by_key`](Self::combine_by_key) whose reduce also runs on workers when
+    /// `reduce` names its registered equivalent.
+    pub(crate) fn combine_by_key_with<C, CC, MV, MC>(
+        self,
+        create_combiner: CC,
+        merge_value: MV,
+        merge_combiners: MC,
+        num_partitions: usize,
+        reduce: Option<ReduceKind>,
     ) -> TypedRdd<(K, C)>
     where
         C: Data + Clone + WireSerde,
@@ -94,6 +132,10 @@ where
             staged_info,
             None,
         );
+        let shuffled = match reduce {
+            Some(kind) => shuffled.with_reduce(kind),
+            None => shuffled,
+        };
         TypedRdd::new(Arc::new(shuffled), self.context)
     }
 
@@ -182,7 +224,13 @@ where
     ///
     /// Equivalent to `combine_by_key` where the combiner type equals the value type.
     /// `zero` must be a neutral element: `f(zero.clone(), v) == v`.
-    pub(crate) fn fold_by_key<F>(self, zero: V, f: F, num_partitions: usize) -> TypedRdd<(K, V)>
+    pub(crate) fn fold_by_key<F>(
+        self,
+        zero: V,
+        f: F,
+        num_partitions: usize,
+        reduce: Option<ReduceKind>,
+    ) -> TypedRdd<(K, V)>
     where
         F: Fn(V, V) -> V + Clone + Send + Sync + 'static,
         V: WireSerde,
@@ -192,7 +240,7 @@ where
         let f2 = f.clone();
         let f3 = f;
         let z1 = zero.clone();
-        self.combine_by_key(move |v| f1(z1.clone(), v), f2, f3, num_partitions)
+        self.combine_by_key_with(move |v| f1(z1.clone(), v), f2, f3, num_partitions, reduce)
     }
 
     /// The staged pipeline resolved to `(source partitions, steps)`, for a shuffle whose
@@ -256,6 +304,7 @@ where
         merge_combiners: MC,
         partitioner: Partitioner,
         combine: CombineWiring,
+        reduce: Option<ReduceKind>,
     ) -> TypedRdd<(K, C)>
     where
         C: Data + Clone + WireSerde,
@@ -312,6 +361,10 @@ where
                 None,
             )
         };
+        let shuffled = match reduce {
+            Some(kind) => shuffled.with_reduce(kind),
+            None => shuffled,
+        };
         TypedRdd::new(Arc::new(shuffled), self.context)
     }
 
@@ -336,8 +389,9 @@ where
     {
         // No combine handler registered (or no staged pipeline / local mode): fall back to the
         // unchanged closure substrate — byte-identical to today's behaviour.
+        let reduce = merge_reduce(&task, None);
         match self.combine_wiring_cv(B::NAME) {
-            None => self.reduce_by_key(move |a, b| task.call(a, b)),
+            None => self.reduce_by_key_with(move |a, b| task.call(a, b), reduce),
             Some(combine) => {
                 let partitioner = Partitioner::hash::<K>(self.context.default_parallelism().max(1));
                 let f = move |a: V, b: V| task.call(a, b);
@@ -348,6 +402,7 @@ where
                     move |c1: V, c2: V| f2(c1, c2),
                     partitioner,
                     combine,
+                    reduce,
                 )
             }
         }
@@ -362,8 +417,9 @@ where
         V: WireSerde,
         K: WireSerde,
     {
+        let reduce = merge_reduce(&task, zero.encode_wire().ok());
         match self.combine_wiring_cv(B::NAME) {
-            None => self.fold_by_key(zero, move |a, b| task.call(a, b), num_partitions),
+            None => self.fold_by_key(zero, move |a, b| task.call(a, b), num_partitions, reduce),
             Some(combine) => {
                 let partitioner = Partitioner::hash::<K>(num_partitions.max(1));
                 let f = move |a: V, b: V| task.call(a, b);
@@ -376,6 +432,7 @@ where
                     move |c1: V, c2: V| f2(c1, c2),
                     partitioner,
                     combine,
+                    reduce,
                 )
             }
         }
@@ -442,6 +499,7 @@ where
                 let lift_cc = lift.clone();
                 let lift_mv = lift;
                 let merge_mv = merge.clone();
+                let reduce = merge_reduce(&merge, None);
                 let merge_mc = merge;
                 self.build_shuffle_combine(
                     move |v| lift_cc.call(v),
@@ -449,6 +507,7 @@ where
                     move |c1, c2| merge_mc.call(c1, c2),
                     partitioner,
                     combine,
+                    reduce,
                 )
             }
         }
@@ -565,6 +624,17 @@ where
         K: WireSerde,
         V: WireSerde,
     {
+        self.reduce_by_key_with(f, None)
+    }
+
+    /// [`reduce_by_key`](Self::reduce_by_key) whose reduce also runs on workers when
+    /// `reduce` names its registered equivalent.
+    fn reduce_by_key_with<F>(self, f: F, reduce: Option<ReduceKind>) -> TypedRdd<(K, V)>
+    where
+        F: Fn(V, V) -> V + Clone + Send + Sync + 'static,
+        K: WireSerde,
+        V: WireSerde,
+    {
         use crate::rdd::shuffled::ShuffledRdd;
         use atomic_data::aggregator::Aggregator;
         use atomic_data::shuffle::fetcher::ShuffleFetcher;
@@ -601,6 +671,10 @@ where
             staged_info,
             None,
         );
+        let shuffled = match reduce {
+            Some(kind) => shuffled.with_reduce(kind),
+            None => shuffled,
+        };
         TypedRdd::new(Arc::new(shuffled), self.context)
     }
 
@@ -651,7 +725,8 @@ where
             fetcher,
             staged_info,
             None,
-        );
+        )
+        .with_reduce(ReduceKind::Group);
         TypedRdd::new(Arc::new(shuffled), self.context)
     }
 

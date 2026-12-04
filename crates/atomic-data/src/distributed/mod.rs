@@ -20,8 +20,12 @@ pub type RkyvWireStrategy = rkyv::rancor::Strategy<Pool, Error>;
 /// archived them as 32-bit and truncated larger values without an error.
 pub const WIRE_SCHEMA_V2: u16 = 2;
 
+/// Wire schema 3: adds `EngineAction::ShuffleReduce`, its payload types, and
+/// `ResultStatus::FetchFailed`.
+pub const WIRE_SCHEMA_V3: u16 = 3;
+
 /// The schema version this build writes and the only one it accepts on decode.
-pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V2;
+pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V3;
 
 /// Decode an rkyv-encoded value from a byte slice.
 pub fn decode_payload<T: WireDecode>(bytes: &[u8]) -> crate::error::DataResult<T> {
@@ -180,6 +184,7 @@ mod tests {
             | EngineAction::Cache { .. }
             | EngineAction::ReadFileSplit
             | EngineAction::MergeState { .. }
+            | EngineAction::ShuffleReduce { .. }
             | EngineAction::CombineByKey { .. } => true,
             #[cfg(feature = "kafka")]
             EngineAction::KafkaConsume => true,

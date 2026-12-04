@@ -4,15 +4,15 @@ use atomic_data::accumulator;
 use atomic_data::broadcast;
 use atomic_data::cache::worker_partition_cache;
 use atomic_data::distributed::{
-    EngineAction, FileSplitPayload, ResultStatus, ShuffleMapPayload, StateMergePayload, Step,
-    StepKind, TaskAction, TaskEnvelope, TaskResultEnvelope, TaskRuntime, WireEncode,
-    decode_payload,
+    EngineAction, FetchFailedInfo, FileSplitPayload, ResultStatus, ShuffleMapPayload,
+    ShuffleReducePayload, StateMergePayload, Step, StepKind, TaskAction, TaskEnvelope,
+    TaskResultEnvelope, TaskRuntime, WireEncode, decode_payload,
 };
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 use crate::error::{ComputeError, ComputeResult};
 use crate::registry::{
-    STATE_MERGE_REGISTRY, ShuffleWriteCtx, TASK_REGISTRY, combine::CombineCtx,
+    STATE_MERGE_REGISTRY, ShuffleReduceCtx, ShuffleWriteCtx, TASK_REGISTRY, combine::CombineCtx,
     resolve_shuffle_handler,
 };
 use crate::runtimes::Dispatcher;
@@ -86,6 +86,32 @@ impl Dispatcher for NativeDispatcher {
                 };
                 let ctx_bytes = ctx.encode_wire().map_err(|e| {
                     ComputeError::InvalidPayload(format!("combine ctx encode: {e}"))
+                })?;
+                Ok(entry.call(&TaskAction::Map, &ctx_bytes, data)?)
+            }
+            StepKind::Engine(EngineAction::ShuffleReduce {
+                shuffle_id,
+                reduce_key,
+            }) => {
+                // Reduce task `partition_id` of the shuffle. `data` (the placeholder source)
+                // is unused; the handler reads its input over the network. The ctx is packed
+                // into the handler's `payload` the same way `ShuffleMap` packs its own.
+                let entry = TASK_REGISTRY.get(reduce_key.as_str()).ok_or_else(|| {
+                    ComputeError::UnknownOperation(format!(
+                        "no shuffle-reduce handler for reduce_key='{reduce_key}'; \
+                         add `register_shuffle_map!(K, V)` to your binary"
+                    ))
+                })?;
+                let spec: ShuffleReducePayload = decode_payload(&op.payload).map_err(|e| {
+                    ComputeError::InvalidPayload(format!("shuffle-reduce payload decode: {e}"))
+                })?;
+                let ctx = ShuffleReduceCtx {
+                    shuffle_id: *shuffle_id,
+                    reduce_partition: partition_id,
+                    spec,
+                };
+                let ctx_bytes = ctx.encode_wire().map_err(|e| {
+                    ComputeError::InvalidPayload(format!("shuffle reduce ctx encode: {e}"))
                 })?;
                 Ok(entry.call(&TaskAction::Map, &ctx_bytes, data)?)
             }
@@ -401,6 +427,20 @@ impl ComputeEngine {
         let output = match run_pipeline(&self.dispatchers, task, worker_id, data) {
             Ok(out) => out,
             Err(e) => {
+                let message = e.to_string();
+                // A lost map output is not a task bug: report it so the scheduler reruns
+                // the map task instead of failing the job.
+                if let Some(info) = FetchFailedInfo::find_in(&message) {
+                    return Ok(TaskResultEnvelope::fetch_failed(
+                        task.run_id,
+                        task.stage_id,
+                        task.task_id,
+                        task.attempt_id,
+                        task.partition_id,
+                        worker_id.to_string(),
+                        &info,
+                    ));
+                }
                 return Ok(TaskResultEnvelope::fatal_failure(
                     task.run_id,
                     task.stage_id,
@@ -408,7 +448,7 @@ impl ComputeEngine {
                     task.attempt_id,
                     task.partition_id,
                     worker_id.to_string(),
-                    e.to_string(),
+                    message,
                 ));
             }
         };

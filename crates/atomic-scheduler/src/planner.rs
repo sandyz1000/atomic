@@ -94,8 +94,8 @@ pub trait StagePlanner: Send + Sync {
                             Dependency::OneToOne { rdd_base }
                             | Dependency::Range { rdd_base, .. }
                             | Dependency::CoalescedSplitDep {
-                                rdd: rdd_base,
-                                prev: _,
+                                prev: rdd_base,
+                                rdd: _,
                             } => {
                                 log::debug!("narrow stage in missing stages");
                                 self.visit_missing_parent(missing, visited, rdd_base)
@@ -132,8 +132,8 @@ pub trait StagePlanner: Send + Sync {
                     Dependency::OneToOne { rdd_base }
                     | Dependency::Range { rdd_base, .. }
                     | Dependency::CoalescedSplitDep {
-                        rdd: rdd_base,
-                        prev: _,
+                        prev: rdd_base,
+                        rdd: _,
                     } => {
                         self.visit_for_parent_stages(parents, visited, rdd_base)
                             .await?;

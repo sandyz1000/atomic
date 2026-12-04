@@ -15,4 +15,4 @@ pub type Body = Full<Bytes>;
 pub use cache::{DashMapShuffleCache, ShuffleCache, SpillableShuffleCache};
 pub use config::ShuffleConfig;
 pub use manager::ShuffleManager;
-pub use map_output::MapOutputTracker;
+pub use map_output::{MapOutputTracker, reduce_partitions_of};

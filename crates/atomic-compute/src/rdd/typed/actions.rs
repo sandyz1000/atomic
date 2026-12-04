@@ -534,10 +534,9 @@ impl<T: Data + Clone> TypedRdd<T> {
                 // A shuffle-crossing `.compute()` below needs a Tokio reactor for the
                 // `ShuffleFetcher` HTTP pull — enter one the same way `run_pending_shuffle_stages`
                 // does, since that call's own guard is already dropped by the time we get here.
-                let rdd = self.rdd.clone();
-                let src = crate::env::Env::run_in_async_rt(|| Context::encode_rdd_partitions(rdd))
-                    .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
-                Ok((src, vec![]))
+                self.context
+                    .pipeline_source(self.rdd.clone())
+                    .map_err(|e| DataError::DowncastFailure(e.to_string()))
             }
         }
     }

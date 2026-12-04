@@ -1,6 +1,5 @@
 use std::{
     collections::{HashSet, VecDeque},
-    fmt::Debug,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
         Arc,
@@ -16,10 +15,9 @@ use atomic_data::{
         EngineAction, StateMergePayload, Step, StepKind, TaskEnvelope, TaskRuntime, WireEncode,
         WorkerCapabilities, decode_payload,
     },
-    partial::{ApproximateEvaluator, result::PartialResult},
     rdd::Rdd,
     task::{ShuffleMapTask, TaskOption},
-    task_context::{PartitionFn, PartitionTask},
+    task_context::PartitionFn,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -60,9 +58,8 @@ pub(crate) const MAX_WORKER_FAILURES: u32 = 3;
 pub const DEFAULT_MAX_TASK_FAILURES: usize = 4;
 
 /// Driver-side merge of `TaskResultEnvelope::accumulator_deltas`, installed by the
-/// compute context. Called once per committed task result (duplicate speculative
-/// results are dropped before the sink fires); a retried stage re-runs its tasks,
-/// so accumulators in retried stages may over-count — same caveat as local mode.
+/// compute context. Called once per committed task result; a retried stage re-runs its
+/// tasks, so accumulators in retried stages may over-count — same caveat as local mode.
 pub type AccumulatorSink = Arc<dyn Fn(&[(usize, Vec<u8>)]) + Send + Sync>;
 
 #[derive(Clone, Default)]
@@ -328,8 +325,12 @@ impl DistributedScheduler {
         target_executor: SocketAddrV4,
     ) -> CompletionEvent {
         let attempt_id = self.attempt_id.fetch_add(1, Ordering::SeqCst);
+        let envelope = match self.bind_reduce_locations(task.to_envelope(attempt_id)) {
+            Ok(envelope) => envelope,
+            Err(e) => return Self::failed_event(task_option, e.to_string()),
+        };
         let primary = self
-            .submit_native_task(&task.to_envelope(attempt_id), Some(target_executor))
+            .submit_native_task(&envelope, Some(target_executor))
             .await;
 
         // A cache-serve primary can miss (holder gone / evicted) — either a `CacheMiss`
@@ -346,8 +347,10 @@ impl DistributedScheduler {
 
         let outcome = if recompute_fallback {
             let fb_attempt = self.attempt_id.fetch_add(1, Ordering::SeqCst);
-            self.submit_native_task(&task.recompute_envelope(fb_attempt), None)
-                .await
+            match self.bind_reduce_locations(task.recompute_envelope(fb_attempt)) {
+                Ok(envelope) => self.submit_native_task(&envelope, None).await,
+                Err(e) => return Self::failed_event(task_option, e.to_string()),
+            }
         } else {
             primary
         };
@@ -381,15 +384,15 @@ impl DistributedScheduler {
                         result: Some(Box::new(result.data) as Box<dyn Data>),
                     }
                 }
-                _ => CompletionEvent {
-                    task: task_option,
-                    reason: TaskEndReason::OtherFailure(
-                        result
-                            .error
-                            .unwrap_or_else(|| "distributed pipeline task failed".to_string()),
-                    ),
-                    result: Some(Box::new(()) as Box<dyn Data>),
-                },
+                atomic_data::distributed::ResultStatus::FetchFailed => {
+                    Self::fetch_failed_event(task_option, task.meta.partition, result.error)
+                }
+                _ => Self::failed_event(
+                    task_option,
+                    result
+                        .error
+                        .unwrap_or_else(|| "distributed pipeline task failed".to_string()),
+                ),
             },
             Err(e) => CompletionEvent {
                 task: task_option,
@@ -397,6 +400,66 @@ impl DistributedScheduler {
                 result: Some(Box::new(()) as Box<dyn Data>),
             },
         }
+    }
+
+    /// The event for a task that could not read a map output: the loop reruns that map task
+    /// and then this one. A failure that names no map output is an ordinary task failure.
+    fn fetch_failed_event(
+        task: TaskOption,
+        reduce_id: usize,
+        error: Option<String>,
+    ) -> CompletionEvent {
+        let error = error.unwrap_or_default();
+        match atomic_data::distributed::FetchFailedInfo::find_in(&error) {
+            Some(info) => CompletionEvent {
+                task,
+                reason: TaskEndReason::FetchFailed(crate::dag::FetchFailedVals {
+                    server_uri: info.server_uri,
+                    shuffle_id: info.shuffle_id,
+                    map_id: info.map_id,
+                    reduce_id,
+                }),
+                result: Some(Box::new(()) as Box<dyn Data>),
+            },
+            None => {
+                Self::failed_event(task, format!("fetch failure without a map output: {error}"))
+            }
+        }
+    }
+
+    fn failed_event(task: TaskOption, reason: String) -> CompletionEvent {
+        CompletionEvent {
+            task,
+            reason: TaskEndReason::OtherFailure(reason),
+            result: Some(Box::new(()) as Box<dyn Data>),
+        }
+    }
+
+    /// Fill in the map output locations of every `ShuffleReduce` step from the tracker.
+    ///
+    /// Done per dispatch, after the upstream stage has finished and after any rerun of a lost
+    /// map task, so a reduce task never carries locations from when its plan was built. The
+    /// locations a lost output left behind stay `None`: the worker reports them as a fetch
+    /// failure for that exact map id.
+    fn bind_reduce_locations(&self, mut envelope: TaskEnvelope) -> LibResult<TaskEnvelope> {
+        use atomic_data::distributed::{ShuffleReducePayload, WireEncode};
+        for step in &mut envelope.steps {
+            let StepKind::Engine(EngineAction::ShuffleReduce { shuffle_id, .. }) = &step.kind
+            else {
+                continue;
+            };
+            let mut payload: ShuffleReducePayload = decode_payload(&step.payload)
+                .map_err(|e| SchedulerError::TaskFailed(format!("shuffle-reduce payload: {e}")))?;
+            payload.locations = self.state.map_output_slots(*shuffle_id).ok_or_else(|| {
+                SchedulerError::TaskFailed(format!(
+                    "shuffle {shuffle_id} has no registered map outputs"
+                ))
+            })?;
+            step.payload = payload.encode_wire().map_err(|e| {
+                SchedulerError::TaskFailed(format!("shuffle-reduce payload encode: {e}"))
+            })?;
+        }
+        Ok(envelope)
     }
 
     async fn execute_distributed_shuffle_task(
@@ -438,6 +501,9 @@ impl DistributedScheduler {
                             result: Some(Box::new(()) as Box<dyn Data>),
                         },
                     }
+                }
+                atomic_data::distributed::ResultStatus::FetchFailed => {
+                    Self::fetch_failed_event(task_option, task.meta.partition, result.error)
                 }
                 atomic_data::distributed::ResultStatus::RetryableFailure
                 | atomic_data::distributed::ResultStatus::FatalFailure
@@ -481,24 +547,6 @@ impl DistributedScheduler {
                 result: Some(Box::new(()) as Box<dyn Data>),
             },
         }
-    }
-
-    pub fn run_approximate_job<T: Data, U: Data + Clone, R, F, E>(
-        self: Arc<Self>,
-        func: Arc<F>,
-        final_rdd: Arc<dyn Rdd<Item = T>>,
-        evaluator: E,
-        timeout: Duration,
-    ) -> LibResult<PartialResult<R>>
-    where
-        F: PartitionTask<T, U>,
-        E: ApproximateEvaluator<U, R> + Send + Sync + 'static,
-        R: Clone + Debug + Send + Sync + 'static,
-    {
-        let _ = (self, func, final_rdd, evaluator, timeout);
-        Err(SchedulerError::UnsupportedOperation(
-            "distributed approximate jobs require the local scheduler",
-        ))
     }
 
     /// Entry point for a `Vec<Step>` pipeline job (`Context::dispatch_pipeline`) — the
@@ -676,9 +724,15 @@ impl NativeScheduler for DistributedScheduler {
 #[async_trait::async_trait]
 impl StagePlanner for DistributedScheduler {
     async fn get_shuffle_map_stage(&self, shuf: Arc<ShuffleDependency>) -> LibResult<Stage> {
-        let stage = self.state.shuffle_to_map_stage.get(&shuf.get_shuffle_id());
-        match stage {
-            Some(stage) => Ok(stage.clone()),
+        let stage_id = self
+            .state
+            .shuffle_to_map_stage
+            .get(&shuf.get_shuffle_id())
+            .map(|stage| stage.id);
+        match stage_id {
+            // The copy in `stage_cache` is the one that sees output changes; the one in
+            // `shuffle_to_map_stage` only indexes it.
+            Some(id) => Ok(self.state.fetch_from_stage_cache(id)),
             None => {
                 let stage = self
                     .new_stage(shuf.get_rdd_base(), Some(shuf.clone()))

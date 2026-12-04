@@ -104,8 +104,16 @@ pub trait NativeScheduler: StagePlanner {
         // Drop the lost output from both the stage's output_locs and the
         // MapOutputTracker, then mark the producing map stage failed so
         // `submit_missing_tasks` recomputes exactly that partition.
-        m.remove_stage_output_loc(shuffle_id, map_id, &server_uri);
-        m.unregister_map_output(shuffle_id, map_id, server_uri);
+        // Everything that server held is gone with it; clearing only the reported map output
+        // would cost one resubmit round per lost output.
+        let mut lost = m.map_ids_served_by(shuffle_id, &server_uri);
+        if !lost.contains(&map_id) {
+            lost.push(map_id);
+        }
+        for lost_map in lost {
+            m.remove_stage_output_loc(shuffle_id, lost_map, &server_uri);
+            m.unregister_map_output(shuffle_id, lost_map, server_uri.clone());
+        }
         jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id));
     }
 
@@ -238,7 +246,7 @@ pub trait NativeScheduler: StagePlanner {
                     log::debug!("started registering map outputs");
                     // TODO: logging
                     jt.running.lock().remove(&stage);
-                    if let Some(dep) = stage.shuffle_dependency {
+                    if let Some(dep) = stage.shuffle_dependency.clone() {
                         log::debug!(
                             "stage output locs before register mapoutput tracker: {:?}",
                             stage.output_locs
@@ -255,8 +263,19 @@ pub trait NativeScheduler: StagePlanner {
 
                         // After the map stage completes, compute the optimal number
                         // of reduce partitions based on actual bucket byte sizes.
-                        if state.coalesce_threshold_bytes > 0 {
-                            state.compute_coalescing(shuffle_id, stage.num_partitions);
+                        // A shuffle read next to another input keeps its written partition
+                        // count: the reader pairs inputs by partition index.
+                        if state.coalesce_threshold_bytes > 0
+                            && !atomic_data::dependency::shuffles_with_siblings(
+                                &jt.final_rdd.get_rdd_base(),
+                            )
+                            .contains(&shuffle_id)
+                        {
+                            state.compute_coalescing(
+                                shuffle_id,
+                                stage.num_partitions,
+                                dep.get_num_output_partitions(),
+                            );
                         }
                     }
                     // TODO: Cache
@@ -588,6 +607,19 @@ pub trait NativeScheduler: StagePlanner {
                             .await?;
                     }
                     FetchFailed(failed_vals) => {
+                        // A map output that is lost again after every rerun must end the
+                        // job, not loop: each reduce partition has the same failure budget
+                        // as any other task.
+                        let count = task_failure_counts
+                            .entry((evt.task.get_stage_id(), task_partition(&evt.task)))
+                            .or_insert(0);
+                        *count += 1;
+                        if *count >= self.max_task_failures() {
+                            return Err(SchedulerError::MaxTaskFailures(format!(
+                                "map output {} of shuffle {} stayed unreachable ({})",
+                                failed_vals.map_id, failed_vals.shuffle_id, failed_vals.server_uri
+                            )));
+                        }
                         self.on_event_failure(jt.clone(), failed_vals, evt.task.get_stage_id())
                             .await;
                         fetch_failure_start.get_or_insert_with(Instant::now);
@@ -789,10 +821,13 @@ impl SchedulerState {
 
     #[inline]
     pub fn stage_for_shuffle(&self, id: usize) -> Stage {
-        self.shuffle_to_map_stage
+        // `shuffle_to_map_stage` only indexes the stage; its clone never sees output changes.
+        let stage_id = self
+            .shuffle_to_map_stage
             .get(&id)
             .expect("stage must exist in shuffle_to_map_stage")
-            .clone()
+            .id;
+        self.fetch_from_stage_cache(stage_id)
     }
 
     #[inline]
@@ -863,7 +898,12 @@ impl SchedulerState {
     /// partition (summed across all map tasks). Merges adjacent small partitions until
     /// each coalesced partition holds at least `coalesce_threshold_bytes / original_n`
     /// average bytes.
-    pub fn compute_coalescing(&self, shuffle_id: usize, num_map_partitions: usize) {
+    pub fn compute_coalescing(
+        &self,
+        shuffle_id: usize,
+        num_map_partitions: usize,
+        num_reduce_partitions: usize,
+    ) {
         let tracker = match &self.map_output_tracker {
             Some(t) => t.clone(),
             None => return,
@@ -873,12 +913,6 @@ impl SchedulerState {
             None => return,
         };
 
-        // map_output_uris[shuffle_id].len() gives the original number of reduce partitions.
-        let num_reduce_partitions = tracker
-            .map_output_uris
-            .get(&shuffle_id)
-            .map(|v| v.len())
-            .unwrap_or(0);
         if num_reduce_partitions <= 1 {
             return; // nothing to coalesce
         }
@@ -926,9 +960,14 @@ impl SchedulerState {
 
     #[inline]
     pub fn remove_stage_output_loc(&self, shuffle_id: usize, map_id: usize, server_uri: &str) {
-        self.shuffle_to_map_stage
-            .get_mut(&shuffle_id)
+        let stage_id = self
+            .shuffle_to_map_stage
+            .get(&shuffle_id)
             .expect("stage must exist in shuffle_to_map_stage before remove_output_loc is called")
+            .id;
+        self.stage_cache
+            .get_mut(&stage_id)
+            .expect("stage must exist in stage_cache before remove_output_loc is called")
             .remove_output_loc(map_id, server_uri);
     }
 
@@ -956,6 +995,35 @@ impl SchedulerState {
     #[inline]
     pub fn get_next_task_id(&self) -> usize {
         self.next_task_id.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// The registered server URI of every map output of `shuffle_id`, indexed by map id; a
+    /// lost output is `None`. `None` when the shuffle was never registered.
+    pub fn map_output_slots(&self, shuffle_id: usize) -> Option<Vec<Option<String>>> {
+        self.map_output_tracker
+            .as_ref()?
+            .map_output_uris
+            .get(&shuffle_id)
+            .map(|slots| slots.clone())
+    }
+
+    /// Map ids of `shuffle_id` whose output is registered at `server_uri`.
+    pub fn map_ids_served_by(&self, shuffle_id: usize, server_uri: &str) -> Vec<usize> {
+        let Some(tracker) = &self.map_output_tracker else {
+            return Vec::new();
+        };
+        tracker
+            .map_output_uris
+            .get(&shuffle_id)
+            .map(|slots| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.as_deref() == Some(server_uri))
+                    .map(|(map_id, _)| map_id)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Returns true if the distributed scheduler already completed a shuffle

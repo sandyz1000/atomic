@@ -382,6 +382,27 @@ impl Drop for FetchingGuard<'_> {
     }
 }
 
+/// The original reduce partitions that coalesced reduce task `task` reads.
+///
+/// `original` is the partition count the map side wrote; `coalesced` is the task count after
+/// adaptive coalescing (`None` when it did not run). The driver-side reduce and the
+/// worker-side `ShuffleReduce` handler both use this, so they cover the same buckets.
+pub fn reduce_partitions_of(
+    task: usize,
+    original: usize,
+    coalesced: Option<usize>,
+) -> std::ops::Range<usize> {
+    match coalesced {
+        None => task..task + 1,
+        Some(n) => {
+            let per_task = original.max(1).div_ceil(n.max(1));
+            let start = (task * per_task).min(original);
+            let end = ((task + 1) * per_task).min(original);
+            start..end
+        }
+    }
+}
+
 /// Split a shuffle-server URI such as `http://10.0.0.1:9000` into host and port.
 /// Returns `None` when no host can be read.
 fn split_host_port(uri: &str) -> Option<(&str, Option<u16>)> {
@@ -580,5 +601,30 @@ mod tests {
             t.map_output_uris.get(&0).unwrap().clone(),
             vec![Some("http://10.0.0.2:9000".to_string())]
         );
+    }
+}
+
+#[cfg(test)]
+mod reduce_partition_tests {
+    use super::reduce_partitions_of;
+
+    #[test]
+    fn test_uncoalesced_one() {
+        assert_eq!(reduce_partitions_of(3, 8, None), 3..4);
+    }
+
+    #[test]
+    fn test_coalesced_cover_all() {
+        for (original, coalesced) in [(10, 4), (8, 4), (7, 3), (5, 5), (3, 1)] {
+            let covered: Vec<usize> = (0..coalesced)
+                .flat_map(|task| reduce_partitions_of(task, original, Some(coalesced)))
+                .collect();
+            assert_eq!(covered, (0..original).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn test_coalesced_past_end() {
+        assert!(reduce_partitions_of(6, 10, Some(8)).is_empty());
     }
 }

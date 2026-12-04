@@ -114,6 +114,9 @@ fn verify<E: Engine + ?Sized>(engine: &mut E, case: &Case) -> Result<(), TestCas
     let expected = Oracle
         .evaluate_case(case)
         .map_err(|e| TestCaseError::fail(format!("generator built an ill-typed case: {e}")))?;
+    if std::env::var_os("ATOMIC_SIM_TRACE").is_some() {
+        eprintln!("running {case:?}");
+    }
     let actual = engine.run(case).map_err(|e| {
         eprintln!("engine failed on {case:?}: {}", e.0);
         TestCaseError::fail(format!("engine failed: {}", e.0))

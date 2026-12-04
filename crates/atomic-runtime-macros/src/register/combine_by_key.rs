@@ -72,7 +72,9 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
 /// ```
 pub(crate) fn expand_lift(input: TokenStream) -> TokenStream {
     let KvcTriple { k, v, c } = parse_macro_input!(input as KvcTriple);
+    let reduce = super::shuffle_map::reduce_tokens(&k, &c);
     TokenStream::from(quote! {
+        #reduce
         // Combine-lift handler, keyed by the (K, V, C) dispatch string (`::combine` suffix
         // keeps it distinct from any shuffle-map key in the shared TASK_REGISTRY).
         ::atomic_compute::__macro_support::inventory::submit!(

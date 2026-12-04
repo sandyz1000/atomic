@@ -22,30 +22,18 @@ use super::spec::{Action, Case, Source};
 /// Largest intermediate dataset the builder allows; ops that would exceed it are skipped.
 const MAX_ROWS: usize = 600;
 
-/// Most partitions any stage of a generated pipeline may have.
+/// Most partitions a source or a narrow op may produce.
 ///
-/// A distributed stage with more tasks than the workers have slots (one slot per core on
-/// each worker) never finishes: the scheduler reports "all workers are at capacity" and
-/// retries forever instead of queueing (R3). Four stays inside a four-core runner.
-const MAX_PARTITIONS: usize = 4;
+/// More than any test cluster has workers, and more than the slots of a small runner, so
+/// a stage queues its tasks (R3).
+const MAX_PARTITIONS: usize = 16;
 
-/// Whether generated cases end in `reduce_task`.
-///
-/// The generated binary-task handler (`task_fn!`/`#[task]`) answers `Reduce` on an empty
-/// partition with an error, so any case with an empty partition fails and the local
-/// scheduler then panics with "some results still missing" instead of returning a typed
-/// error. Both live outside this crate's reach (`atomic-runtime-macros`, `atomic-scheduler`).
-/// Flip this once the handler returns an empty result for an empty partition; `fold_task`
-/// covers the same code path meanwhile and copes with empty partitions through its zero.
-const GENERATE_REDUCE_TASK: bool = false;
-
-/// Whether `coalesce` may follow a shuffle.
-///
-/// `reduce_side_shuffles` and the stage planner follow a coalesced RDD's `rdd` field, which
-/// is the coalesced RDD itself, so they never reach the shuffle behind it: the map stage is
-/// not run and the reduce side fails with "failed fetching shuffle data uris". The fix is in
-/// `atomic-data` and `atomic-scheduler` (follow `prev`). Flip this once they do.
-const COALESCE_AFTER_SHUFFLE: bool = false;
+/// Partitions of a reduce side: the context's default parallelism, one per core.
+fn reduce_partitions() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, 64)
+}
 
 /// The ops that dispatch to workers as `_task` steps in distributed mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -217,14 +205,14 @@ impl Builder {
         }
     }
 
-    /// Partitions after `op`, or `None` when that would exceed [`MAX_PARTITIONS`].
+    /// Partitions after `op`, or `None` when a narrow op would exceed [`MAX_PARTITIONS`].
     fn partitions_after(&self, op: &Op) -> Option<usize> {
         let next = match op {
             Op::UnionLiteral(_) => self.partitions + 2,
             Op::UnionSelf(_) | Op::RandomSplitRejoin { .. } => self.partitions * 2,
             Op::Coalesce(n) => self.partitions.min((*n).max(1)),
             // Reduce-side partitions come from the default parallelism, one per core.
-            Op::ReduceByKey(_) | Op::GroupFold(_) => MAX_PARTITIONS,
+            Op::ReduceByKey(_) | Op::GroupFold(_) => return Some(reduce_partitions()),
             _ => self.partitions,
         };
         (next <= MAX_PARTITIONS).then_some(next)
@@ -235,9 +223,6 @@ impl Builder {
         let Some((_, order)) = op.output(self.data.kind(), self.order) else {
             return false;
         };
-        if matches!(op, Op::Coalesce(_)) && self.shuffled && !COALESCE_AFTER_SHUFFLE {
-            return false;
-        }
         // These ops read the same RDD twice and pair the reads up by position. A shuffle
         // output has no stable row order between two reads, so the pairing is undefined.
         if matches!(op, Op::ZipSelf(_) | Op::RandomSplitRejoin { .. }) && self.shuffled {
@@ -302,9 +287,7 @@ impl Builder {
         ];
         if self.data.kind() == Kind::Ints {
             actions.extend([Action::Fold(seed.combine), Action::CountByValue]);
-            if GENERATE_REDUCE_TASK {
-                actions.push(Action::Reduce(seed.combine));
-            }
+            actions.push(Action::Reduce(seed.combine));
         }
         actions[usize::from(seed.pick) % actions.len()]
     }
@@ -484,10 +467,38 @@ fn crossed() -> impl Strategy<Value = Case> {
         })
 }
 
+/// Two or more shuffles back to back: a reduce, a value map, a second reduce or group, then
+/// whatever the seeds pick. Reduce-side partitions exceed the workers' slots on small hosts.
+fn chained() -> impl Strategy<Value = Case> {
+    (source(), [op_seed(), op_seed(), op_seed()], action_seed()).prop_map(
+        |(source, seeds, action)| {
+            let mut builder = Builder::new(&source);
+            if builder.data.kind() == Kind::Ints {
+                builder.try_push(Op::KeyBy(seeds[0].f));
+            }
+            builder.try_push(Op::ReduceByKey(seeds[0].combine));
+            builder.try_push(Op::MapValues(seeds[1].f));
+            let second = if seeds[1].small.is_multiple_of(2) {
+                Op::ReduceByKey(seeds[1].combine)
+            } else {
+                Op::GroupFold(GroupFold::Sum)
+            };
+            builder.try_push(second);
+            builder.push_seed(&seeds[2]);
+            let action = builder.action(&action);
+            Case {
+                source,
+                ops: builder.ops,
+                action,
+            }
+        },
+    )
+}
+
 /// The strategy the differential tests draw from: mostly free-form pipelines, with a
-/// share of `_task`-then-narrow ones.
+/// share of `_task`-then-narrow ones and of chained shuffles.
 pub fn case() -> impl Strategy<Value = Case> {
-    prop_oneof![3 => general(), 1 => crossed()]
+    prop_oneof![3 => general(), 1 => crossed(), 1 => chained()]
 }
 
 /// Every `_task` op followed by every narrow op, on one fixed multi-partition dataset.

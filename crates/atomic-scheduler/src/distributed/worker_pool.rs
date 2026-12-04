@@ -393,6 +393,8 @@ impl DistributedScheduler {
                     .map_or_else(|_| "<invalid-payload>".to_string(), |p| p.type_id);
                 format!("shuffle:{key}")
             }
+            // The reduce handler is a registered task; the step's own name is only a label.
+            StepKind::Engine(EngineAction::ShuffleReduce { reduce_key, .. }) => reduce_key.clone(),
             _ => op.task_name.clone(),
         }
     }

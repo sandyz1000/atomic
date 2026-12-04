@@ -54,6 +54,8 @@ pub struct LocalScheduler {
     /// after unpacking a `PipelineTask`'s result; nothing routes through it for `ResultTask`/
     /// `ShuffleMapTask` since those predate `#[task]`-level accumulator support.
     accumulator_sink: Arc<std::sync::OnceLock<crate::distributed::AccumulatorSink>>,
+    /// Jobs whose event loop is running, mapped to whether `cancel_job` was called for them.
+    running_jobs: Arc<DashMap<usize, bool>>,
 }
 
 impl LocalScheduler {
@@ -72,6 +74,27 @@ impl LocalScheduler {
             scheduler_lock: Arc::new(Mutex::new(())),
             map_output_recovery: Arc::new(std::sync::OnceLock::new()),
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
+            running_jobs: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Run ids of the jobs currently executing.
+    pub fn active_jobs(&self) -> Vec<usize> {
+        self.running_jobs.iter().map(|e| *e.key()).collect()
+    }
+
+    /// Cancel a running job by its `run_id`. The job's blocked caller gets
+    /// `SchedulerError::Cancelled`; a task already running on a thread finishes and its
+    /// result is dropped.
+    pub fn cancel_job(&self, run_id: usize) -> LibResult<()> {
+        match self.running_jobs.get_mut(&run_id) {
+            Some(mut cancelled) => {
+                *cancelled = true;
+                Ok(())
+            }
+            None => Err(crate::error::SchedulerError::TaskFailed(format!(
+                "job {run_id} not found or already completed"
+            ))),
         }
     }
 
@@ -353,6 +376,19 @@ impl NativeScheduler for LocalScheduler {
 
     fn max_task_failures(&self) -> usize {
         self.max_failures
+    }
+
+    fn job_started(&self, run_id: usize) {
+        self.running_jobs.insert(run_id, false);
+    }
+
+    fn job_finished(&self, run_id: usize) {
+        self.running_jobs.remove(&run_id);
+        self.state.event_queues.remove(&run_id);
+    }
+
+    fn job_cancelled(&self, run_id: usize) -> bool {
+        self.running_jobs.get(&run_id).is_some_and(|c| *c)
     }
 
     fn job_timeout(&self) -> Option<Duration> {

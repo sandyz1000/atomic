@@ -17,6 +17,7 @@
 
 pub mod combine;
 pub mod partitioner;
+pub mod reduce;
 pub mod shuffle;
 pub mod state_merge;
 
@@ -26,6 +27,9 @@ pub use combine::{
 };
 pub use partitioner::{
     PARTITIONER_REGISTRY, PartitionerEntry, PartitionerFactoryFn, lookup_partitioner,
+};
+pub use reduce::{
+    GROUP_SUFFIX, MERGE_SUFFIX, ShuffleReduceCtx, reduce_group_handler, reduce_merge_handler,
 };
 pub use shuffle::{
     HashShuffleWriter, SHUFFLE_KEY_REGISTRY, ShuffleKeyEntry, ShuffleWriteCtx, SortShuffleWriter,

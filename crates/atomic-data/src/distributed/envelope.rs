@@ -163,6 +163,24 @@ pub enum EngineAction {
         lift_task_name: Option<String>,
         merge_task_name: String,
     },
+    /// Reduce side of a shuffle, run on a worker. Reduce task `r` (the task's `partition_id`)
+    /// fetches bucket `r` of every map output of `shuffle_id` through the worker's own
+    /// `ShuffleFetcher`, decodes it and applies the reduce selected by `reduce_key` (a
+    /// `TASK_REGISTRY` key registered next to the shuffle-map handler for the same key and
+    /// value types). The result continues into the following steps of the pipeline, which
+    /// may include another `ShuffleMap`, so a chain of stages stays on workers.
+    ///
+    /// The step's `payload` is a [`ShuffleReducePayload`]. Its map output locations are
+    /// filled in by the scheduler when the task is dispatched, after the upstream stage has
+    /// finished, never when the plan was built. The task's `data` is the reduce partition
+    /// number as eight little-endian bytes, which stays correct when an action dispatches
+    /// only some of the partitions.
+    ShuffleReduce {
+        #[rkyv(with = WireUsize)]
+        shuffle_id: usize,
+        /// `TASK_REGISTRY` key of the registered reduce handler.
+        reduce_key: String,
+    },
     /// Kafka Direct source op (requires `kafka` feature). The worker `assign`+`seek`s to
     /// the given offset range and polls until `end_offset`, returning the messages as
     /// `rkyv`-encoded `Vec<String>`. `data` in the TaskEnvelope is ignored; all config
@@ -290,6 +308,53 @@ pub struct ShuffleMapPayload {
     pub partitioner_spec: PartitionerSchema,
 }
 
+/// What a [`EngineAction::ShuffleReduce`] step does with the rows it fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum ReduceKind {
+    /// Merge the values of each key with the registered binary task `merge_task`.
+    /// `zero`, when set, is the rkyv-encoded value folded in front of every key's values.
+    Merge {
+        merge_task: String,
+        zero: Option<Vec<u8>>,
+    },
+    /// Gather the values of each key into a `Vec`.
+    Group,
+}
+
+/// Payload for one `EngineAction::ShuffleReduce` pipeline op.
+///
+/// One payload serves every reduce task of the stage; the task's `partition_id` picks the
+/// bucket. `locations` is the only field the scheduler rewrites at dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ShuffleReducePayload {
+    pub kind: ReduceKind,
+    /// Number of reduce partitions the map side wrote.
+    #[rkyv(with = WireUsize)]
+    pub num_reduce_partitions: usize,
+    /// Number of reduce tasks after adaptive coalescing, when it ran for this shuffle.
+    #[rkyv(with = Map<WireUsize>)]
+    pub coalesced_partitions: Option<usize>,
+    /// Shuffle-server URI of each map output, indexed by `map_id`; `None` is a lost output.
+    /// Empty means the executing process resolves the locations from its own tracker.
+    pub locations: Vec<Option<String>>,
+}
+
+impl ShuffleReducePayload {
+    /// The pipeline step that runs this reduce on a worker.
+    pub fn into_step(self, shuffle_id: usize, reduce_key: &str) -> crate::error::DataResult<Step> {
+        use super::WireEncode;
+        Ok(Step {
+            task_name: format!("shuffle-reduce-{shuffle_id}"),
+            kind: StepKind::Engine(EngineAction::ShuffleReduce {
+                shuffle_id,
+                reduce_key: reduce_key.to_string(),
+            }),
+            runtime: TaskRuntime::Native,
+            payload: self.encode_wire()?,
+        })
+    }
+}
+
 /// Per-shard input for a `MergeState` task (rkyv-encoded into task `data`).
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StateMergePayload {
@@ -316,6 +381,48 @@ pub enum ResultStatus {
     /// The driver recovers by re-dispatching the full recompute pipeline for this
     /// partition and removing the stale `cache_locs` entry.
     CacheMiss,
+    /// A `ShuffleReduce` task could not read a map output (`error` holds a
+    /// [`FetchFailedInfo`] line). The scheduler reruns that map task, then the reduce task.
+    FetchFailed,
+}
+
+/// A map output a reduce task could not read.
+///
+/// Travels as one text line (`to_line`) in an error string, because the registered handler
+/// ABI returns `Result<_, String>`. [`find_in`](Self::find_in) recovers it from any message
+/// that embeds the line, however many layers of context were wrapped around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchFailedInfo {
+    pub shuffle_id: usize,
+    pub map_id: usize,
+    pub server_uri: String,
+}
+
+impl FetchFailedInfo {
+    const MARKER: &'static str = "atomic-fetch-failed";
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "{} shuffle={} map={} uri={}",
+            Self::MARKER,
+            self.shuffle_id,
+            self.map_id,
+            self.server_uri
+        )
+    }
+
+    pub fn find_in(text: &str) -> Option<Self> {
+        let rest = &text[text.find(Self::MARKER)? + Self::MARKER.len()..];
+        let mut fields = rest.split_whitespace();
+        let shuffle_id = fields.next()?.strip_prefix("shuffle=")?.parse().ok()?;
+        let map_id = fields.next()?.strip_prefix("map=")?.parse().ok()?;
+        let server_uri = fields.next()?.strip_prefix("uri=")?.to_string();
+        Some(Self {
+            shuffle_id,
+            map_id,
+            server_uri,
+        })
+    }
 }
 
 /// The wire envelope sent from driver to worker for every distributed task.
@@ -569,6 +676,35 @@ impl TaskResultEnvelope {
             error: Some(format!(
                 "cache evicted: rdd {rdd_id} partition {partition_id}"
             )),
+            worker_id,
+            shuffle_server_uri: None,
+            accumulator_deltas: vec![],
+            cached_partitions: vec![],
+            held_state_ids: vec![],
+        }
+    }
+
+    /// A reduce task could not read a map output: the scheduler reruns the lost map task
+    /// and then this task.
+    pub fn fetch_failed(
+        run_id: usize,
+        stage_id: usize,
+        task_id: usize,
+        attempt_id: usize,
+        partition_id: usize,
+        worker_id: String,
+        info: &FetchFailedInfo,
+    ) -> Self {
+        Self {
+            version: WIRE_SCHEMA_VERSION,
+            run_id,
+            stage_id,
+            task_id,
+            attempt_id,
+            partition_id,
+            status: ResultStatus::FetchFailed,
+            data: Vec::new(),
+            error: Some(info.to_line()),
             worker_id,
             shuffle_server_uri: None,
             accumulator_deltas: vec![],

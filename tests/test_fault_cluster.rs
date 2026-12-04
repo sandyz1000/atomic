@@ -17,6 +17,10 @@ fn integration_bin() -> std::path::PathBuf {
 }
 
 fn spawn_driver(cluster: &LocalCluster) -> std::process::Child {
+    spawn_scenario(cluster, SCENARIO)
+}
+
+fn spawn_scenario(cluster: &LocalCluster, scenario: &str) -> std::process::Child {
     let workers = cluster
         .endpoints()
         .iter()
@@ -24,7 +28,7 @@ fn spawn_driver(cluster: &LocalCluster) -> std::process::Child {
         .collect::<Vec<_>>()
         .join(",");
     Command::new(integration_bin())
-        .args([SCENARIO, "--driver", "--workers", &workers])
+        .args([scenario, "--driver", "--workers", &workers])
         .env("RUST_LOG", "warn")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -97,23 +101,30 @@ fn test_all_killed() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("driver error"));
 }
 
-/// C6: the typed action must rerun the lost map partition on the surviving worker and
-/// still return the oracle result. Today the reduce side fetches on the driver and the
-/// `FetchFailed` recovery hook is wired only through `LocalScheduler`.
+/// C6: the typed action reruns the lost map partition on the surviving worker and still
+/// returns the oracle result. `slow_reduce` keeps the reduce running for about a second, so a
+/// kill after the map stage loses map outputs that a running reduce task still has to read.
 #[test]
-#[ignore = "pending ShuffleReduce (R10)"]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
 fn test_typed_action_recovers() {
+    let expected = {
+        let mut sums = std::collections::BTreeMap::new();
+        for x in 0..320i64 {
+            *sums.entry((x % 8).to_string()).or_insert(0i64) += x;
+        }
+        serde_json::json!(sums).to_string()
+    };
     let mut cluster = LocalCluster::start(&integration_bin(), 2).expect("cluster");
-    let driver = spawn_driver(&cluster);
-    std::thread::sleep(Duration::from_millis(120));
+    let driver = spawn_scenario(&cluster, "slow_reduce");
+    std::thread::sleep(Duration::from_millis(1100));
     cluster.kill(0).expect("kill worker 0");
 
-    let output = wait_with_deadline(driver, Duration::from_secs(120));
+    let output = wait_with_deadline(driver, Duration::from_secs(150));
 
     assert!(
         output.status.success(),
         "typed action did not recover from a lost map output: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(stdout_json(&output), EXPECTED);
+    assert_eq!(stdout_json(&output), expected);
 }

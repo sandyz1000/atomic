@@ -170,7 +170,7 @@ fn check_signature(input: &ItemFn) -> syn::Result<()> {
 ///
 /// **Binary `fn(T, T) -> T`** (two arguments, same type):
 /// - `TaskAction::Fold`    — fold with rkyv-decoded zero from `payload`
-/// - `TaskAction::Reduce`  — reduce using fn as combiner (error on empty partition)
+/// - `TaskAction::Reduce`  — reduce using fn as combiner (empty bytes on an empty partition)
 /// - `TaskAction::Aggregate` — same as Fold
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand_tokens(attr.into(), item.into()).into()
@@ -280,8 +280,10 @@ pub(crate) fn expand_tokens(attr: TokenStream2, item: TokenStream2) -> TokenStre
                     let items = ::std::vec::Vec::<#input_type>::decode_wire(data)
                         .map_err(|e| e.to_string())?;
                     let mut iter = items.into_iter();
-                    let first = iter.next()
-                        .ok_or_else(|| "reduce called on empty partition".to_string())?;
+                    // An empty partition has no value: empty bytes, which the driver skips.
+                    let ::std::option::Option::Some(first) = iter.next() else {
+                        return ::std::result::Result::Ok(::std::vec::Vec::new());
+                    };
                     let result = iter.fold(first, |acc, x| __task.call(acc, x));
                     result.encode_wire().map_err(|e| e.to_string())
                 }

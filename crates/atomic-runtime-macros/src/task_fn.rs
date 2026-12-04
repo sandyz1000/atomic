@@ -366,9 +366,10 @@ pub(crate) fn expand_tokens(input: TokenStream2) -> TokenStream2 {
                             let items = ::std::vec::Vec::<#t>::decode_wire(data)
                                 .map_err(|e| e.to_string())?;
                             let mut iter = items.into_iter();
-                            let first = iter
-                                .next()
-                                .ok_or_else(|| "reduce on empty partition".to_string())?;
+                            // An empty partition has no value: empty bytes, which the driver skips.
+                            let ::std::option::Option::Some(first) = iter.next() else {
+                                return ::std::result::Result::Ok(::std::vec::Vec::new());
+                            };
                             let result = iter.fold(first, |acc, x| {
                                 __task.call(acc, x)
                             });

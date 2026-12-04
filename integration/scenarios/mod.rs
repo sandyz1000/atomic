@@ -20,6 +20,7 @@ mod map_fold;
 mod multi_stage;
 mod named_partitioner;
 mod pipeline_diff;
+pub mod reduce_stage;
 mod shuffle_wordcount;
 mod sort_by_task;
 mod staged_compose;
@@ -43,6 +44,9 @@ pub enum Scenario {
     DistributedState,
     StagedCompose,
     PipelineDiff,
+    WideChain,
+    SlowReduce,
+    PanicTask,
 }
 
 pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
@@ -61,5 +65,8 @@ pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>>
         Scenario::DistributedState => distributed_state::run_driver(ctx),
         Scenario::StagedCompose => staged_compose::run_driver(ctx),
         Scenario::PipelineDiff => pipeline_diff::run_driver(ctx),
+        Scenario::WideChain => reduce_stage::run_wide_chain(ctx),
+        Scenario::SlowReduce => reduce_stage::run_slow_reduce(ctx),
+        Scenario::PanicTask => reduce_stage::run_panic_task(ctx),
     }
 }

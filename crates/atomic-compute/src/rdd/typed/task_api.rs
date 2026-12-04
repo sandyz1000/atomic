@@ -224,8 +224,10 @@ where
             .dispatch_pipeline(self.rdd.clone(), source_partitions, steps)
             .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
 
+        // An empty partition reduces to no bytes at all: it has no value to contribute.
         let values: Vec<T> = partition_results_raw
             .into_iter()
+            .filter(|b| !b.is_empty())
             .map(|b| T::decode_wire(&b).map_err(|e| DataError::DowncastFailure(e.to_string())))
             .collect::<Result<_, _>>()?;
 

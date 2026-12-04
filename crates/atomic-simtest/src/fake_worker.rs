@@ -32,7 +32,8 @@ pub enum FailureKind {
     Fatal,
 }
 
-/// What a [`FakeWorker`] does with one task.
+/// What a [`FakeWorker`] does with one task. A success carries the task's partition id as
+/// eight little-endian bytes, so a test can tell which partition a result belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Behavior {
     /// Reply with a success result. `shuffle_server_uri` is what the scheduler records
@@ -355,7 +356,7 @@ fn result_ok(
         task.attempt_id,
         task.partition_id,
         shared.worker_id.clone(),
-        vec![],
+        (task.partition_id as u64).to_le_bytes().to_vec(),
         shuffle_server_uri,
     )
 }
