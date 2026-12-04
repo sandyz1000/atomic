@@ -229,10 +229,13 @@ jobs:
           key: ubuntu-js-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ubuntu-js-
 
-      # `npm install`, not `npm ci`: package-lock.json is out of sync with package.json.
       - name: Install JS dependencies
         working-directory: crates/atomic-js
-        run: npm install
+        run: npm ci
+
+      - name: Type-check
+        working-directory: crates/atomic-js
+        run: npm run type-check
 
       - name: Build native addon (debug) + TypeScript
         working-directory: crates/atomic-js
@@ -282,3 +285,36 @@ jobs:
 
       - name: Check for forbidden terms
         run: scripts/check_no_forbidden_terms.sh
+
+  docs-drift:
+    name: Docs drift
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check docs against the code
+        run: scripts/check_docs_drift.sh
+
+  # Builds with the minimum supported Rust version declared in Cargo.toml.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the declared MSRV
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.msrv.outputs.version }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Check the workspace
+        run: cargo check --workspace --exclude atomic-py --exclude atomic-worker --all-targets
