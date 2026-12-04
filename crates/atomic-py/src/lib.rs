@@ -3,6 +3,7 @@ mod distributed_vars;
 mod graph;
 pub(crate) mod parallel;
 mod rdd;
+mod sandbox;
 mod sql;
 mod streaming;
 mod structured;
@@ -14,6 +15,7 @@ use distributed_vars::{PyAccumulator, PyBroadcastVar};
 use graph::PyGraph;
 use parallel::run_partition;
 use rdd::{PyRdd, verify_picklable};
+use sandbox::{sandbox_dry_run, sandbox_transform, sandbox_validate};
 use sql::{PyDataFrame, PySqlContext};
 use streaming::{PyBatchQueue, PyDStream, PyStreamingContext};
 use structured::{
@@ -79,5 +81,8 @@ fn atomic(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySink>()?;
     m.add_function(wrap_pyfunction!(verify_picklable, m)?)?;
     m.add_function(wrap_pyfunction!(run_partition, m)?)?;
+    m.add_function(wrap_pyfunction!(sandbox_transform, m)?)?;
+    m.add_function(wrap_pyfunction!(sandbox_dry_run, m)?)?;
+    m.add_function(wrap_pyfunction!(sandbox_validate, m)?)?;
     Ok(())
 }

@@ -1,6 +1,6 @@
 # @atomic-compute/js
 
-Spark-like distributed RDD API for **Node.js** and **TypeScript**, backed by the Atomic Rust
+Distributed RDD API for **Node.js** and **TypeScript**, backed by the Atomic Rust
 engine via [napi-rs](https://napi.rs).
 
 - **Full TypeScript support** — generic `RDD<T>` with end-to-end type inference
@@ -74,10 +74,9 @@ node job.js
 
 ---
 
-## Spark-like Job Submission (TypeScript)
+## Job Submission (TypeScript)
 
-Write a self-contained TypeScript file and run it with `tsx` — the same mental model as
-`spark-submit` for Python/Scala.
+Write a self-contained TypeScript file and run it with `tsx`.
 
 ```typescript
 // word_count.ts
@@ -111,8 +110,11 @@ RUST_LOG=info ./target/release/atomic-worker --worker --port 10001 &
 RUST_LOG=info ./target/release/atomic-worker --worker --port 10002 &
 
 # Submit the job
+# Workers are read from ~/hosts.conf:
+#   master = "127.0.0.1:10000"
+#   slaves = ["atomic@127.0.0.1:10001", "atomic@127.0.0.1:10002"]
 ATOMIC_DEPLOYMENT_MODE=distributed \
-ATOMIC_WORKERS=127.0.0.1:10001,127.0.0.1:10002 \
+ATOMIC_LOCAL_IP=127.0.0.1 \
 npx tsx word_count.ts
 ```
 
@@ -363,7 +365,8 @@ npx tsx job.ts
 
 # Distributed mode
 export ATOMIC_DEPLOYMENT_MODE=distributed
-export ATOMIC_WORKERS=host1:10001,host2:10001   # comma-separated worker addresses
+export ATOMIC_LOCAL_IP=10.0.0.100               # this machine, as workers reach it
+# workers: ~/hosts.conf, slaves = ["atomic@host1:10001", "atomic@host2:10001"]
 npx tsx job.ts
 ```
 
@@ -416,6 +419,34 @@ atomic ship --workers user@host1,user@host2
 - **JSON wire format** — All element data is JSON-encoded. Elements must be JSON-serializable:
   numbers, strings, booleans, arrays, and plain objects. `Date`, `Map`, `Set`, `undefined`,
   `BigInt`, and functions cannot be stored in an RDD.
+- **Shuffle keys** — Keys must be strings, numbers or booleans. They keep their type, so `1` and
+  `"1"` are different keys; `1` and `1.0` are the same number. Arrays, objects and `null` are
+  rejected with an error naming the type.
+- **Worker policy** — Workers run shipped JavaScript or Python only when
+  `ATOMIC_ALLOW_CODE_SHIPPING=1` and a non-empty `ATOMIC_AUTH_TOKEN` are set; otherwise the step
+  fails with `code_shipping_disabled` or `code_shipping_no_token`. Each JavaScript step runs in a
+  fresh V8 isolate (no state carries over) with limits from `ATOMIC_CODE_TIMEOUT_SECS` (60),
+  `ATOMIC_CODE_HEAP_MB` (256), `ATOMIC_CODE_MAX_OUTPUT_MB` (64) and
+  `ATOMIC_CODE_MAX_SOURCE_BYTES` (65536). Executions are appended to the JSONL file named by
+  `ATOMIC_AUDIT_LOG`; row data is never logged.
+
+## Sandboxed agent code
+
+`sandboxTransform(language, op, source, rowsJson, limitsJson?)` runs one agent-written function
+(`language` is `"js"` or `"python"`; `op` is `map`, `filter`, `flat_map`, `reduce` or `key_by`)
+over a JSON array of rows, off the event loop and outside this process. It resolves with a JSON
+string: `{ok: true, rows, rowsIn, rowsOut, durationMs}` or
+`{ok: false, error: {kind, message, line, column, rowIndex}}`. Return values are checked against
+`op` and never coerced. `sandboxDryRun(..., sampleRows?, limitsJson?)` runs the first rows
+(default 100); `sandboxValidate(language, source, limitsJson?)` checks size and syntax.
+
+JavaScript runs in a fresh V8 isolate with no file, network, environment or process access.
+Python runs in a subprocess with a cleared environment, no inherited descriptors, a scratch
+working directory, resource limits and (Linux) a seccomp filter denying sockets and `exec`; on
+macOS there is no network or file-system deny. The Python import allowlist (`math`, `json`, `re`,
+`datetime`, `statistics`, `collections`, `itertools`, `functools`, `decimal`, `fractions`,
+`string`, `operator`) is a speed bump that gives readable errors, not the security boundary: for
+untrusted environments run workers in containers or VMs.
 
 ---
 
@@ -431,7 +462,8 @@ node demo/javascript/local_word_count.js
 node demo/javascript/map_reduce.js
 
 # Distributed word count (requires atomic-worker running)
+# workers: ~/hosts.conf, slaves = ["atomic@127.0.0.1:10001"]
 ATOMIC_DEPLOYMENT_MODE=distributed \
-ATOMIC_WORKERS=127.0.0.1:10001 \
+ATOMIC_LOCAL_IP=127.0.0.1 \
 node demo/javascript/distributed_word_count.js
 ```

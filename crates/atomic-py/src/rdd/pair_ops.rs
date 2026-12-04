@@ -8,6 +8,13 @@ use super::PyRdd;
 
 #[pymethods]
 impl PyRdd {
+    /// Like `group_by_key`, with the result spread over exactly `num_partitions` partitions.
+    pub fn group_by_key_n(&mut self, py: Python, num_partitions: usize) -> PyResult<PyRdd> {
+        let mut grouped = self.group_by_key(py)?;
+        grouped.num_partitions = num_partitions.max(1);
+        Ok(grouped)
+    }
+
     /// Group `(key, value)` pairs by key.
     ///
     /// In distributed mode dispatches a partition-level partial grouping to workers and

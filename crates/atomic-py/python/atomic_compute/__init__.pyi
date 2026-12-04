@@ -55,6 +55,14 @@ class Rdd(Generic[T]):
         """Group ``(key, value)`` pairs by key → ``(key, [values])`` pairs."""
         ...
 
+    def group_by_key_n(self, num_partitions: int) -> "Rdd[Tuple[K, List[V]]]":
+        """Like ``group_by_key``, spread over exactly ``num_partitions`` partitions."""
+        ...
+
+    def sort_by_key_range(self, num_partitions: int, ascending: bool = True) -> "Rdd[Tuple[K, V]]":
+        """Sort by key into ``num_partitions`` partitions, each a contiguous key range."""
+        ...
+
     def reduce_by_key(self, f: Callable[[V, V], V]) -> "Rdd[Tuple[K, V]]":
         """Aggregate values with the same key using ``f(acc, value) -> acc``."""
         ...
@@ -401,3 +409,38 @@ class SqlContext:
     ) -> None:
         """Register a Python callable as a SQL scalar UDF."""
         ...
+
+
+def sandbox_transform(
+    language: str,
+    op: str,
+    source: str,
+    rows_json: str,
+    limits_json: Optional[str] = None,
+) -> str:
+    """Run agent-written Python over rows in a hardened subprocess.
+
+    ``op`` is ``map``, ``filter``, ``flat_map``, ``reduce`` or ``key_by``. Returns a JSON
+    string: ``{"ok": true, "rows": [...], "rowsIn": N, "rowsOut": M, "durationMs": D}`` or
+    ``{"ok": false, "error": {"kind", "message", "line", "column", "rowIndex"}}``.
+    ``limits_json`` is an optional object ``{timeoutMs, heapMb, maxOutputBytes,
+    maxSourceBytes}``. The Python import allowlist is a speed bump, not the boundary.
+    """
+    ...
+
+
+def sandbox_dry_run(
+    language: str,
+    op: str,
+    source: str,
+    rows_json: str,
+    sample_rows: Optional[int] = None,
+    limits_json: Optional[str] = None,
+) -> str:
+    """Like ``sandbox_transform`` on the first ``sample_rows`` rows (default 100)."""
+    ...
+
+
+def sandbox_validate(language: str, source: str, limits_json: Optional[str] = None) -> str:
+    """Check size, syntax and the import allowlist. Returns ``{"ok": true}`` or an error."""
+    ...

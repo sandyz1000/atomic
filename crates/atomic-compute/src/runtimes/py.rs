@@ -1,50 +1,35 @@
-/// PyO3 thread-pool for Python task execution.
-///
-/// Each [`PyWorker`] is a dedicated OS thread that holds a PyO3 interpreter
-/// context. Workers communicate with their callers via synchronous Rust channels
-/// (zero-capacity rendezvous), so no tokio runtime is required in the pool.
-///
-/// ## GIL behaviour
-///
-/// Standard CPython has a process-wide GIL: only one thread runs Python bytecode
-/// at a time regardless of the number of workers. Round-robin dispatch across
-/// multiple workers gives true concurrency for I/O-bound tasks (the GIL is released
-/// during I/O). CPU-bound tasks serialize through the GIL — the same limitation as
-/// any embedded CPython approach. The architecture is forward-compatible with
-/// Python 3.13 free-threaded builds, which remove the GIL entirely.
-///
-/// ## Why not subprocess?
-///
-/// The old design spawned `python3` as a subprocess and communicated over
-/// length-prefixed JSON frames on stdin/stdout. This required `base64`-encoding
-/// pickled function bytes, managing child-process lifecycle, and handling IPC
-/// framing errors. The PyO3 thread-pool replaces all of that with direct in-process
-/// calls — no subprocess, no pipe, no JSON framing overhead.
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+//! Python task execution on workers.
+//!
+//! Each step runs in its own hardened subprocess (see [`crate::sandbox::py_subprocess`]):
+//! cleared environment, no inherited descriptors, scratch working directory, resource limits,
+//! a parent-enforced deadline, and on Linux a seccomp filter. The embedded in-process
+//! interpreter this module used to host is gone; a hostile or runaway function can no longer
+//! stall or corrupt the worker.
+//!
+//! The wire format is unchanged: [`PythonTaskPayload`] carries a cloudpickled partition-level
+//! callable and the partition travels as JSON. `cloudpickle` is required in the interpreter the
+//! subprocess runs (`ATOMIC_PYTHON`, else `python3`); there is no fallback to plain `pickle`.
+//! Steps are refused with a typed [`CodeShippingError`] unless the worker has code shipping
+//! enabled and an auth token (see [`code_policy`]).
 
-use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use std::time::Instant;
+
 use thiserror::Error;
 
 use crate::error::{ComputeError, ComputeResult};
+use crate::runtimes::code_policy::{self, CodeShippingError};
+use crate::sandbox::py_subprocess::{PyJob, run_job};
+use crate::sandbox::{AuditEntry, AuditLog, AuditOrigin, SandboxError, SandboxLimits};
 use atomic_data::distributed::PythonTaskPayload;
 
 #[derive(Debug, Error)]
 pub enum PythonTaskError {
-    #[error("Python error: {0}")]
-    Py(#[from] pyo3::PyErr),
     #[error("payload decode: {0}")]
     PayloadDecode(#[from] serde_json::Error),
-    #[error("data conversion: {0}")]
-    Convert(#[from] pythonize::PythonizeError),
-    #[error("worker channel closed")]
-    ChannelClosed,
-    #[error("tool source contains an embedded NUL byte")]
-    InvalidSource,
-    #[error("tool source has no top-level `run(args)` function")]
-    MissingRunFn,
+    #[error("Python error: {0}")]
+    Sandbox(#[from] SandboxError),
+    #[error(transparent)]
+    Policy(#[from] CodeShippingError),
 }
 
 impl From<PythonTaskError> for ComputeError {
@@ -53,104 +38,45 @@ impl From<PythonTaskError> for ComputeError {
     }
 }
 
-struct PyTask {
-    fn_bytes: Vec<u8>,
-    data: Vec<u8>,
-    reply: mpsc::SyncSender<Result<Vec<u8>, PythonTaskError>>,
-}
-
-struct PyWorker {
-    task_tx: mpsc::SyncSender<PyTask>,
-    _thread: std::thread::JoinHandle<()>,
-}
-
-impl PyWorker {
-    /// Execute one pickled Python task against a JSON-encoded partition.
-    ///
-    /// Called from within `Python::attach` so `py` is the live GIL token.
-    /// `pythonize`/`depythonize` convert between `serde_json::Value` and Python
-    /// objects in Rust — the only Python import needed is `cloudpickle`/`pickle`.
-    fn run_task(py: Python<'_>, fn_bytes: &[u8], data: &[u8]) -> Result<Vec<u8>, PythonTaskError> {
-        // Unpickle the user's task — cloudpickle is the only Python import needed.
-        let pickle = py.import("cloudpickle").or_else(|_| py.import("pickle"))?;
-        let fn_obj = pickle.call_method1("loads", (PyBytes::new(py, fn_bytes),))?;
-
-        // Deserialise partition bytes → serde_json::Value → Python object (no json module).
-        let value: serde_json::Value = serde_json::from_slice(data)?;
-        let partition = pythonize::pythonize(py, &value)?;
-
-        let result = fn_obj.call1((partition,))?;
-
-        // Convert Python result → serde_json::Value → bytes (no json module).
-        let out: serde_json::Value = pythonize::depythonize(&result)?;
-        Ok(serde_json::to_vec(&out)?)
-    }
-
-    fn spawn() -> Self {
-        let (task_tx, task_rx) = mpsc::sync_channel::<PyTask>(0);
-        let thread = std::thread::spawn(move || {
-            for task in task_rx {
-                let result = Python::attach(|py| Self::run_task(py, &task.fn_bytes, &task.data));
-                let _ = task.reply.send(result);
-            }
-        });
-        Self {
-            task_tx,
-            _thread: thread,
-        }
-    }
-
-    fn execute(&self, fn_bytes: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>, PythonTaskError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
-        self.task_tx
-            .send(PyTask {
-                fn_bytes,
-                data,
-                reply: reply_tx,
-            })
-            .map_err(|_| PythonTaskError::ChannelClosed)?;
-        reply_rx
-            .recv()
-            .map_err(|_| PythonTaskError::ChannelClosed)?
-    }
-}
-
-/// Pool of [`PyWorker`] threads. Round-robin dispatch minimises contention on
-/// the per-worker rendezvous channel.
-pub struct PyWorkerPool {
-    workers: Vec<PyWorker>,
-    next: AtomicUsize,
-}
-
-impl PyWorkerPool {
-    pub fn new(pool_size: usize) -> Self {
-        // Ensure Python is initialized before worker threads call attach().
-        Python::initialize();
-        Self {
-            workers: (0..pool_size).map(|_| PyWorker::spawn()).collect(),
-            next: AtomicUsize::new(0),
-        }
-    }
-
-    pub fn execute(&self, fn_bytes: Vec<u8>, data: Vec<u8>) -> Result<Vec<u8>, PythonTaskError> {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        self.workers[idx].execute(fn_bytes, data)
-    }
-}
-
-/// [`Dispatcher`] for `TaskRuntime::Python` steps.
-///
-/// Owns a [`PyWorkerPool`] and forwards pickled task bytes + partition data to it.
-/// Constructed by [`ComputeEngine::default`]; the pool starts on first construction.
+/// [`Dispatcher`](crate::runtimes::Dispatcher) for `TaskRuntime::Python` steps.
 pub(crate) struct PythonDispatcher {
-    pool: Arc<PyWorkerPool>,
+    limits: SandboxLimits,
+    audit: AuditLog,
 }
 
 impl PythonDispatcher {
-    pub(crate) fn new(pool_size: usize) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            pool: Arc::new(PyWorkerPool::new(pool_size)),
+            limits: SandboxLimits::from_env(),
+            audit: AuditLog::from_env(),
         }
+    }
+
+    /// Run one cloudpickled partition function over a JSON-encoded partition.
+    pub(crate) fn execute(&self, fn_bytes: &[u8], data: &[u8]) -> Result<Vec<u8>, PythonTaskError> {
+        let started = Instant::now();
+        let result = run_job(
+            PyJob::Pickled {
+                fn_bytes,
+                data_json: data,
+            },
+            &self.limits,
+        );
+        self.audit.record(&AuditEntry {
+            origin: AuditOrigin::Worker,
+            mode: "partition",
+            language: "python",
+            op: None,
+            source: &format!("<cloudpickle {} bytes>", fn_bytes.len()),
+            source_sha256_of: Some(fn_bytes),
+            input_rows: None,
+            duration: started.elapsed(),
+            outcome: match &result {
+                Ok(_) => "ok",
+                Err(e) => e.kind(),
+            },
+        });
+        Ok(result?.body.into_bytes())
     }
 
     fn dispatch_impl(
@@ -158,8 +84,9 @@ impl PythonDispatcher {
         op: &atomic_data::distributed::Step,
         data: &[u8],
     ) -> Result<Vec<u8>, PythonTaskError> {
+        code_policy::check_code_shipping()?;
         let spec: PythonTaskPayload = serde_json::from_slice(&op.payload)?;
-        self.pool.execute(spec.fn_bytes, data.to_vec())
+        self.execute(&spec.fn_bytes, data)
     }
 }
 
@@ -178,28 +105,37 @@ impl crate::runtimes::Dispatcher for PythonDispatcher {
 mod tests {
     use super::*;
 
+    /// Pickle `expr` (a Python expression) with cloudpickle; `None` when it is unavailable.
+    pub(crate) fn pickled(expr: &str) -> Option<Vec<u8>> {
+        let script = format!(
+            "import cloudpickle, sys; sys.stdout.buffer.write(cloudpickle.dumps({expr}))"
+        );
+        let out = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    }
+
     #[test]
-    fn pool_map_roundtrip() {
-        // Skip if cloudpickle or python3 not available.
-        let output = std::process::Command::new("python3")
-            .args([
-                "-c",
-                "import cloudpickle, sys; sys.stdout.buffer.write(cloudpickle.dumps(lambda p: [x*2 for x in p]))",
-            ])
-            .output();
-
-        let fn_bytes = match output {
-            Ok(o) if o.status.success() && !o.stdout.is_empty() => o.stdout,
-            _ => {
-                eprintln!("skipping pool_map_roundtrip: cloudpickle not available");
-                return;
-            }
+    fn test_map_roundtrip() {
+        let Some(fn_bytes) = pickled("lambda p: [x*2 for x in p]") else {
+            eprintln!("skipping test_map_roundtrip: cloudpickle not available");
+            return;
         };
-
-        let pool = PyWorkerPool::new(2);
-        let data = b"[1, 2, 3]".to_vec();
-        let result = pool.execute(fn_bytes, data).expect("map succeeded");
+        let result = PythonDispatcher::new()
+            .execute(&fn_bytes, b"[1, 2, 3]")
+            .expect("map succeeded");
         let parsed: Vec<i64> = serde_json::from_slice(&result).unwrap();
         assert_eq!(parsed, vec![2, 4, 6]);
+    }
+
+    #[test]
+    fn test_bad_pickle() {
+        // Garbage bytes are not a pickle: the runner reports an unpickle failure, not a panic.
+        let err = PythonDispatcher::new()
+            .execute(b"not a pickle", b"[1]")
+            .unwrap_err();
+        assert!(matches!(err, PythonTaskError::Sandbox(_)), "{err}");
     }
 }

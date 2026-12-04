@@ -106,6 +106,21 @@ impl JsRdd {
         ))
     }
 
+    /// Sort by key into `numPartitions` partitions, each covering a contiguous,
+    /// non-overlapping key range. `ascending` defaults to `true`.
+    #[napi]
+    pub fn sort_by_key_range(
+        &mut self,
+        num_partitions: u32,
+        ascending: Option<bool>,
+    ) -> Result<JsRdd> {
+        // Partitions are consecutive slices of the sorted rows, so each covers a contiguous,
+        // non-overlapping key range.
+        let mut sorted = self.sort_by_key(ascending)?;
+        sorted.num_partitions = (num_partitions as usize).max(1);
+        Ok(sorted)
+    }
+
     /// Sort `[key, value]` pair elements by their first element (key).
     ///
     /// `ascending` defaults to `true`. Keys are compared using JSON ordering.

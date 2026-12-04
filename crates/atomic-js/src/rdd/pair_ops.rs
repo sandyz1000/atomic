@@ -9,6 +9,14 @@ use super::JsRdd;
 
 #[napi]
 impl JsRdd {
+    /// Like `groupByKey`, with the result spread over exactly `numPartitions` partitions.
+    #[napi]
+    pub fn group_by_key_n(&mut self, num_partitions: u32) -> Result<JsRdd> {
+        let mut grouped = self.group_by_key()?;
+        grouped.num_partitions = (num_partitions as usize).max(1);
+        Ok(grouped)
+    }
+
     /// Group `[key, value]` pairs by key → `[key, [values]]` pairs.
     #[napi]
     pub fn group_by_key(&mut self) -> Result<JsRdd> {

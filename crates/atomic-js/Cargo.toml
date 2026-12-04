@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 napi = { version = "3.9.0", features = ["napi8", "serde-json"] }
 napi-derive = "3.5.6"
 atomic-data = { workspace = true, features = ["js"] }
-atomic-compute = { workspace = true }
+atomic-compute = { workspace = true, features = ["js"] }
 atomic-graph = { workspace = true }
 atomic-sql = { workspace = true }
 atomic-streaming = { workspace = true }

@@ -39,8 +39,11 @@ impl PyRdd {
                     Arc::clone(&self.context),
                 ))
             }
+            // Distributed: the pipeline is staged and the driver holds no elements, so an
+            // in-process fallback would silently return an empty RDD. Surface the error.
+            Err(e) if self.context.is_distributed() => Err(e),
             Err(_) => {
-                // Closure captures unpicklable values (e.g. BroadcastVar);
+                // Local mode: closure captures unpicklable values (e.g. BroadcastVar);
                 // fall back to direct in-process call.
                 let elements = self
                     .elements
@@ -83,6 +86,7 @@ impl PyRdd {
                     Arc::clone(&self.context),
                 ))
             }
+            Err(e) if self.context.is_distributed() => Err(e),
             Err(_) => {
                 let elements = self
                     .elements
@@ -132,6 +136,7 @@ impl PyRdd {
                     Arc::clone(&self.context),
                 ))
             }
+            Err(e) if self.context.is_distributed() => Err(e),
             Err(_) => {
                 let mut elements = Vec::new();
                 for item in &self.elements {

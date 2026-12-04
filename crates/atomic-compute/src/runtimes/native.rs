@@ -219,11 +219,7 @@ crate::cfg_python! {
     fn add_python(dispatchers: &mut HashMap<TaskRuntime, Box<dyn Dispatcher>>) {
         dispatchers.insert(
             TaskRuntime::Python,
-            Box::new(crate::runtimes::py::PythonDispatcher::new(
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4),
-            )),
+            Box::new(crate::runtimes::py::PythonDispatcher::new()),
         );
     }
 }

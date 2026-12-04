@@ -603,8 +603,8 @@ impl PyDataFrame {
     ///
     /// Returns rows that appear in both DataFrames (deduplicated).
     pub fn intersect(&self, other: &PyDataFrame) -> PyResult<Self> {
-        // DataFusion's `intersect` keeps duplicates (INTERSECT ALL); Spark's `intersect` is
-        // distinct, so use `intersect_distinct`.
+        // DataFusion's `intersect` keeps duplicates (INTERSECT ALL); this method returns
+        // distinct rows, so use `intersect_distinct`.
         let df = self
             .inner
             .clone()
@@ -618,7 +618,7 @@ impl PyDataFrame {
 
     /// Set difference — rows in `self` that are not in `other` (deduplicated).
     pub fn except(&self, other: &PyDataFrame) -> PyResult<Self> {
-        // DataFusion's `except` keeps duplicates (EXCEPT ALL); Spark's `except` is distinct.
+        // DataFusion's `except` keeps duplicates (EXCEPT ALL); this method returns distinct rows.
         let df = self
             .inner
             .clone()
@@ -1059,7 +1059,7 @@ impl PySqlContext {
     }
 
     /// Read a data source by path, returning a lazy `DataFrame`. `format` is one of
-    /// `csv`, `parquet`, `json`. Mirrors `spark.read.format(fmt).load(path)`.
+    /// `csv`, `parquet`, `json`.
     pub fn read(&self, format: &str, path: &str) -> PyResult<PyDataFrame> {
         use atomic_sql::context::DataFormat;
         let fmt = match format.to_ascii_lowercase().as_str() {

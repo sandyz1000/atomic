@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "atomic-compute"
 version = "0.1.0"
 requires-python = ">=3.11"
-description = "Atomic compute engine — Spark-like Python driver API backed by stable Rust"
+description = "Atomic compute engine — Python driver API backed by stable Rust"
 license = { text = "Apache-2.0" }
 readme = "../../README.md"
 classifiers = [

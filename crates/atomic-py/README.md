@@ -1,6 +1,6 @@
 # atomic-py
 
-Python bindings for the Atomic distributed compute engine — a Spark-like API for local and distributed data processing, SQL, graph analytics, and micro-batch streaming.
+Python bindings for the Atomic distributed compute engine — an RDD API for local and distributed data processing, SQL, graph analytics, and micro-batch streaming.
 
 ## Prerequisites
 
