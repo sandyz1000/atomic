@@ -1,0 +1,24 @@
+Stage 1: tasks=4, inputs=[], output=hash([l_orderkey@0], 4)
+  StageWriterExec: stage=1, output=hash([l_orderkey@0], 4)
+    FilterExec: l_receiptdate@2 > l_commitdate@1, projection=[l_orderkey@0]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 2: tasks=4, inputs=[], output=hash([o_orderkey@0], 4)
+  StageWriterExec: stage=2, output=hash([o_orderkey@0], 4)
+    FilterExec: o_orderdate@1 >= 1993-07-01 AND o_orderdate@1 < 1993-10-01, projection=[o_orderkey@0, o_orderpriority@2]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 3: tasks=4, inputs=[1, 2], output=hash([o_orderpriority@0], 4)
+  StageWriterExec: stage=3, output=hash([o_orderpriority@0], 4)
+    AggregateExec: mode=Partial, gby=[o_orderpriority@0 as o_orderpriority], aggr=[count(Int64(1))]
+      HashJoinExec: mode=Partitioned, join_type=RightSemi, on=[(l_orderkey@0, o_orderkey@0)], projection=[o_orderpriority@1]
+        StageReaderExec: stage=1, partitioning=Hash([l_orderkey@0], 4)
+        StageReaderExec: stage=2, partitioning=Hash([o_orderkey@0], 4)
+Stage 4: tasks=4, inputs=[3], output=passthrough(4)
+  StageWriterExec: stage=4, output=passthrough(4)
+    SortExec: expr=[o_orderpriority@0 ASC NULLS LAST], preserve_partitioning=[true]
+      ProjectionExec: expr=[o_orderpriority@0 as o_orderpriority, count(Int64(1))@1 as order_count]
+        AggregateExec: mode=FinalPartitioned, gby=[o_orderpriority@0 as o_orderpriority], aggr=[count(Int64(1))]
+          StageReaderExec: stage=3, partitioning=Hash([o_orderpriority@0], 4)
+Stage 5: tasks=1, inputs=[4], output=result
+  StageWriterExec: stage=5, output=result
+    SortPreservingMergeExec: [o_orderpriority@0 ASC NULLS LAST]
+      StageReaderExec: stage=4, partitioning=UnknownPartitioning(4)

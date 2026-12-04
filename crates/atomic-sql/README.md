@@ -117,3 +117,67 @@ DataFusion: PhysicalPlan (leaf = RddScanExec) ◄────┘
 | `DataFrame` | Lazy result of a SQL query. Call `.collect()` to execute. |
 | `RddTableProvider` | DataFusion `TableProvider` backed by an atomic RDD. |
 | `RddScanExec` | DataFusion `ExecutionPlan` leaf that runs one RDD partition via atomic. |
+
+---
+
+## Query limits
+
+`QueryLimits` caps a context's queries. Build a context with the builder:
+
+```rust
+use std::time::Duration;
+use atomic_sql::{AtomicSqlContext, QueryLimits};
+
+let ctx = AtomicSqlContext::builder()
+    .limits(
+        QueryLimits::default()
+            .with_memory_bytes(512 * 1024 * 1024)
+            .with_spill_dir("/var/tmp/atomic-spill")
+            .with_max_rows(100_000)
+            .with_timeout(Duration::from_secs(30)),
+    )
+    .build()?;
+```
+
+| Limit | Behavior when exceeded |
+| --- | --- |
+| `memory_bytes` | Operators share a `FairSpillPool` and spill to `spill_dir`. A query that cannot make progress fails with `AtomicSqlError::MemoryLimitExceeded`. |
+| `max_rows` | `DataFrame::collect` fails with `AtomicSqlError::RowLimitExceeded`. The result is never truncated. |
+| `timeout` | The action fails with `AtomicSqlError::Timeout` and its stream is dropped. Cancellation takes effect when an operator yields to the runtime. |
+
+`AtomicSqlContext::builder()` accepts `.config(..)`, `.compute(..)` and `.limits(..)`. The
+constructors `new`, `with_config` and `with_compute` still work.
+
+---
+
+## Distributed stages
+
+The `stages` module cuts a DataFusion physical plan into stages that run as independent tasks.
+It covers plan machinery only. Scheduling and the shuffle store live elsewhere.
+
+| Item | Role |
+| --- | --- |
+| `StageSplitter::split(plan)` | Returns a `StagedQuery` of `Stage`s in dependency order. Fails with `SplitError::Unsupported { node, .. }` instead of returning a plan it cannot show to be equivalent. |
+| `StageWriterExec` | Stage root. Writes each task's rows as Arrow IPC blobs, one per output bucket (hash, passthrough, single). |
+| `StageReaderExec` | Stage leaf. Reads one bucket of an upstream stage through a `StageInput` found in the task's `SessionConfig`, so a serialized plan runs anywhere. |
+| `AtomicPhysicalCodec` | `PhysicalExtensionCodec` for both nodes. `encode_plan` and `decode_plan` produce opaque `datafusion-proto` bytes. |
+| `LocalStageRunner` | Runs a `StagedQuery` in process. It encodes and decodes every stage plan before each task. |
+| `configure_session` / `plan_for_stages` | Disable dynamic filter pushdown and file-stream work stealing, which share state between partitions. |
+
+`AtomicSqlContext::explain_stages(sql)` returns the stage plan as text.
+
+Stages end at `CoalescePartitionsExec`, `SortPreservingMergeExec` and hash `RepartitionExec`.
+Broadcast (`CollectLeft`) and nested-loop join build sides read a single-bucket stage. Joins
+that emit unmatched build rows gather their probe side into one partition. Plan nodes outside
+a fixed list are rejected.
+
+The differential tests in `tests/stages_corpus.rs` and `tests/stages_random.rs` compare every
+query against plain DataFusion. `ATOMIC_SIM_CASES` sets the generated case count (default 128)
+and `ATOMIC_SQL_SF` the TPC-H scale factor (default 0.002).
+
+### Attribution
+
+The cut points and the writer/reader pairing follow the static planner of Apache DataFusion
+Ballista (`ballista-scheduler`, `src/planner.rs`), licensed under Apache-2.0. The
+`make_empty_exec_serde_safe` rewrite in `stages/splitter.rs` is ported from the same file.
+Atomic depends on `datafusion-proto` only, not on Ballista.

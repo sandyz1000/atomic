@@ -35,8 +35,10 @@ pub mod dataframe;
 pub mod errors;
 pub mod rdd_table;
 pub mod schema;
+pub mod stages;
 
 // Re-export the most commonly used types at the crate root.
+pub use conf::QueryLimits;
 pub use context::AtomicSqlContext;
 pub use context::DataFormat;
 pub use dataframe::DataFrame;

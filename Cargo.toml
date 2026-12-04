@@ -74,6 +74,7 @@ hyper-util = { version = "0.1.20", features = ["tokio", "server", "client"] }
 log = "0.4.33"
 arrow = { version = "58.3", default-features = false, features = ["ipc"] }
 datafusion = "54.1.0"
+datafusion-proto = "54.1.0"
 tokio-util = "0.7.19"
 dotenvy = "0.15.7"
 rand_distr = "0.6.0"

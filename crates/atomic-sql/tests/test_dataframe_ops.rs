@@ -38,6 +38,54 @@ async fn test_random_split_partitions() {
     assert_eq!(total, 6);
 }
 
+/// Row ids landing in each part of `random_split(weights, seed)` over `ids`.
+async fn split_ids(ids: &[i32], weights: &[f64], seed: u64) -> Vec<Vec<i32>> {
+    let ctx = AtomicSqlContext::new();
+    ctx.register_batches("t", vec![make_kv_batch(ids, &vec![0; ids.len()])])
+        .unwrap();
+    let df = ctx.sql("SELECT key FROM t ORDER BY key").await.unwrap();
+    let mut parts = Vec::new();
+    for part in df.random_split(weights, seed).await.unwrap() {
+        let mut keys: Vec<i32> = part
+            .collect()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|b| col_as_i32(b, 0))
+            .collect();
+        keys.sort_unstable();
+        parts.push(keys);
+    }
+    parts
+}
+
+#[tokio::test]
+async fn test_split_seed_stable() {
+    let ids: Vec<i32> = (0..400).collect();
+    let first = split_ids(&ids, &[0.7, 0.3], 7).await;
+    let second = split_ids(&ids, &[0.7, 0.3], 7).await;
+    assert_eq!(first, second);
+}
+
+#[tokio::test]
+async fn test_split_seed_varies() {
+    let ids: Vec<i32> = (0..400).collect();
+    let a = split_ids(&ids, &[0.5, 0.5], 1).await;
+    let b = split_ids(&ids, &[0.5, 0.5], 2).await;
+    assert_ne!(a, b);
+}
+
+#[tokio::test]
+async fn test_split_exhaustive() {
+    let ids: Vec<i32> = (0..400).collect();
+    let parts = split_ids(&ids, &[0.5, 0.25, 0.25], 99).await;
+    let mut all: Vec<i32> = parts.concat();
+    all.sort_unstable();
+    assert_eq!(all, ids);
+    let first = parts[0].len() as f64 / 400.0;
+    assert!((first - 0.5).abs() < 0.1, "first part holds {first}");
+}
+
 #[tokio::test]
 async fn test_freq_items() {
     let ctx = ctx_with_skewed_keys();

@@ -11,6 +11,8 @@ avro = ["datafusion/avro"]
 
 [dependencies]
 datafusion = { workspace = true }
+datafusion-proto = { workspace = true }
+prost = { version = "0.14", features = ["derive"] }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
@@ -23,3 +25,4 @@ atomic-data = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+proptest = "1.12"

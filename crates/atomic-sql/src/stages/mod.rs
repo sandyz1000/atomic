@@ -1,0 +1,68 @@
+//! Distributed query stages.
+//!
+//! A DataFusion physical plan is cut into [`Stage`]s at the operators that move rows between
+//! partitions. Each stage runs one task per output partition, and tasks exchange rows as Arrow
+//! IPC buckets. This module owns the plan machinery only: splitting, the two exchange nodes, the
+//! wire codec, and an in-process runner. Scheduling and the shuffle store live elsewhere.
+//!
+//! ```text
+//! StageSplitter::split(plan)      -> StagedQuery { stages, final_stage }
+//! AtomicPhysicalCodec::encode_plan -> Vec<u8>   (datafusion-proto protobuf, opaque)
+//! StageReaderExec  --StageInput--> buckets written by upstream StageWriterExec tasks
+//! ```
+//!
+//! The splitter follows the static planner of Apache DataFusion Ballista (Apache-2.0).
+//!
+//! Sessions that produce plans for this module, and sessions that execute stage tasks, must
+//! apply [`configure_session`].
+
+mod codec;
+mod input;
+mod reader;
+mod runner;
+mod splitter;
+mod writer;
+
+use std::sync::Arc;
+
+use datafusion::error::DataFusionError;
+use datafusion::execution::context::SessionContext;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::prelude::SessionConfig;
+
+pub use codec::AtomicPhysicalCodec;
+pub use input::{
+    BatchStream, InMemoryStageInput, StageInput, StageInputHandle, decode_ipc_blob,
+    install_stage_input,
+};
+pub use reader::StageReaderExec;
+pub use runner::{LocalStageRunner, StageRunError};
+pub use splitter::{SplitError, Stage, StageSplitter, StagedQuery};
+pub use writer::{IpcCompression, OutputPartitioning, StageWriterExec, blob_rows, blob_schema};
+
+/// Adjust `config` for staged execution.
+///
+/// Three DataFusion features share state between the partitions of one node, which breaks once
+/// each partition runs as its own task:
+///
+/// - dynamic filter pushdown makes hash join partitions wait for each other's build bounds;
+/// - file stream work stealing lets one partition's scan consume another partition's files.
+pub fn configure_session(mut config: SessionConfig) -> SessionConfig {
+    let options = config.options_mut();
+    options.optimizer.enable_dynamic_filter_pushdown = false;
+    options.optimizer.enable_join_dynamic_filter_pushdown = false;
+    options.optimizer.enable_topk_dynamic_filter_pushdown = false;
+    options.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
+    options.execution.enable_file_stream_work_stealing = false;
+    config
+}
+
+/// Plan `sql` on `session` under [`configure_session`] and return the physical plan to split.
+pub async fn plan_for_stages(
+    session: &SessionContext,
+    sql: &str,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let (mut state, plan) = session.sql(sql).await?.into_parts();
+    *state.config_mut() = configure_session(state.config().clone());
+    state.create_physical_plan(&plan).await
+}

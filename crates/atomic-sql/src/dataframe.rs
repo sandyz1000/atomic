@@ -1,10 +1,99 @@
-use datafusion::arrow::datatypes::DataType;
+use std::future::Future;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{ArrayRef, Float64Array};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::dataframe::DataFrame as DFDataFrame;
+use datafusion::datasource::MemTable;
+use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::{Expr, SortExpr};
 use datafusion::prelude::{JoinType, col, lit, random};
+use futures::StreamExt;
 
+use crate::conf::QueryLimits;
 use crate::errors::{AtomicSqlError, Result};
+
+/// The limits the owning context installed in this frame's session, or none.
+fn limits_of(df: &DFDataFrame) -> QueryLimits {
+    df.task_ctx()
+        .session_config()
+        .get_extension::<QueryLimits>()
+        .map(|limits| limits.as_ref().clone())
+        .unwrap_or_default()
+}
+
+/// Run `action`, failing with [`AtomicSqlError::Timeout`] if it outlives `limits.timeout`.
+/// Dropping the future cancels the DataFusion stream it was reading.
+async fn within_timeout<T>(
+    limits: &QueryLimits,
+    action: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    match limits.timeout {
+        Some(timeout) => tokio::time::timeout(timeout, action)
+            .await
+            .map_err(|_| AtomicSqlError::Timeout(timeout))?,
+        None => action.await,
+    }
+}
+
+/// Collect `df` under its context's limits: the timeout bounds the whole action, and the row cap
+/// stops the stream as soon as it is exceeded instead of buffering the rest.
+async fn collect_limited(df: DFDataFrame) -> Result<Vec<RecordBatch>> {
+    let limits = limits_of(&df);
+    let read = async {
+        let mut stream = df.execute_stream().await?;
+        let mut batches = Vec::new();
+        let mut rows = 0usize;
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            rows += batch.num_rows();
+            if let Some(limit) = limits.max_rows
+                && rows > limit
+            {
+                return Err(AtomicSqlError::RowLimitExceeded { limit });
+            }
+            batches.push(batch);
+        }
+        Ok(batches)
+    };
+    within_timeout(&limits, read).await
+}
+
+const SPLIT_COLUMN: &str = "__split_r";
+
+/// Append a `__split_r` column holding [`unit_hash`] of each row's position.
+fn tag_rows(
+    schema: &Schema,
+    batches: Vec<RecordBatch>,
+    seed: u64,
+) -> Result<(Arc<Schema>, Vec<RecordBatch>)> {
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    fields.push(Arc::new(Field::new(SPLIT_COLUMN, DataType::Float64, false)));
+    let tagged_schema = Arc::new(Schema::new(fields));
+
+    let mut position = 0u64;
+    let mut tagged = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let draws: Float64Array = (0..batch.num_rows() as u64)
+            .map(|i| unit_hash(seed, position + i))
+            .collect();
+        position += batch.num_rows() as u64;
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        columns.push(Arc::new(draws));
+        tagged.push(RecordBatch::try_new(Arc::clone(&tagged_schema), columns)?);
+    }
+    Ok((tagged_schema, tagged))
+}
+
+/// SplitMix64 mapped to `[0, 1)`: a fixed function of `(seed, index)`.
+fn unit_hash(seed: u64, index: u64) -> f64 {
+    let mut z = seed.wrapping_add(index.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
 
 /// Collect a one-row, one-column aggregate result as an `f64`, returning `None` when the
 /// single cell is null (undefined statistic / empty input).
@@ -150,9 +239,8 @@ impl DataFrame {
         )?))
     }
 
-    /// Set intersection with another DataFrame, deduplicated (distinct rows in both). Mirrors
-    /// Distinct set intersection. DataFusion's plain `intersect` keeps duplicates, so this uses
-    /// `intersect_distinct`.
+    /// Set intersection with another DataFrame, deduplicated (distinct rows in both).
+    /// DataFusion's plain `intersect` keeps duplicates, so this uses `intersect_distinct`.
     pub fn intersect(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.intersect_distinct(other.inner)?))
     }
@@ -160,23 +248,22 @@ impl DataFrame {
     /// Duplicate-preserving intersection (`INTERSECT ALL`).
     ///
     /// Multiplicity follows DataFusion's `INTERSECT ALL`, which keeps every left-side row that has
-    /// a match rather than an exact `min(m, n)` per row — the two agree when the right side
-    /// has no duplicates.
+    /// a match rather than `min(m, n)` copies per row; the two agree when the right side has no
+    /// duplicates.
     pub fn intersect_all(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.intersect(other.inner)?))
     }
 
-    /// Set difference, deduplicated: distinct rows in `self` not present in `other`. Mirrors
-    /// Distinct set difference. DataFusion's plain `except` keeps duplicates, so this uses
-    /// `except_distinct`.
+    /// Set difference, deduplicated: distinct rows in `self` not present in `other`.
+    /// DataFusion's plain `except` keeps duplicates, so this uses `except_distinct`.
     pub fn except(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.except_distinct(other.inner)?))
     }
 
     /// Duplicate-preserving difference (`EXCEPT ALL`).
     ///
-    /// Multiplicity follows DataFusion's `EXCEPT ALL` rather than an exact `max(m - n, 0)`
-    /// per row; the two agree when neither side has duplicates.
+    /// Multiplicity follows DataFusion's `EXCEPT ALL` rather than `max(m - n, 0)` copies per row;
+    /// the two agree when neither side has duplicates.
     pub fn except_all(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.except(other.inner)?))
     }
@@ -245,25 +332,33 @@ impl DataFrame {
     }
 
     /// Execute the plan and collect all results as a `Vec<RecordBatch>`.
+    ///
+    /// Honours the context's [`QueryLimits`]: fails with [`AtomicSqlError::RowLimitExceeded`] if
+    /// the result is larger than `max_rows` and with [`AtomicSqlError::Timeout`] if it runs past
+    /// `timeout`.
     pub async fn collect(self) -> Result<Vec<RecordBatch>> {
-        Ok(self.inner.collect().await?)
+        collect_limited(self.inner).await
     }
 
     /// Print a formatted table to stdout (default: 20 rows).
     pub async fn show(self) -> Result<()> {
-        self.inner.show().await?;
-        Ok(())
+        let limits = limits_of(&self.inner);
+        within_timeout(&limits, async { Ok(self.inner.show().await?) }).await
     }
 
     /// Print at most `num_rows` rows to stdout.
     pub async fn show_limit(self, num_rows: usize) -> Result<()> {
-        self.inner.show_limit(num_rows).await?;
-        Ok(())
+        let limits = limits_of(&self.inner);
+        within_timeout(&limits, async {
+            Ok(self.inner.show_limit(num_rows).await?)
+        })
+        .await
     }
 
     /// Return the number of rows.
     pub async fn count(self) -> Result<usize> {
-        Ok(self.inner.count().await?)
+        let limits = limits_of(&self.inner);
+        within_timeout(&limits, async { Ok(self.inner.count().await?) }).await
     }
 
     /// Write data to a Parquet file or directory.
@@ -462,20 +557,22 @@ impl DataFrame {
     /// Split the rows into several DataFrames by `weights`, assigning each row to exactly one
     /// output. Weights are normalised to sum to 1.
     ///
-    /// A single random value is drawn per row and the frame is cached so the draw is stable
-    /// across the band filters, making the parts disjoint and exhaustive. `seed` is accepted
-    /// for API parity but not honoured — DataFusion's `random()` is not seedable.
-    pub async fn random_split(self, weights: &[f64], _seed: u64) -> Result<Vec<Self>> {
+    /// The frame is materialised once and each row gets a value in `[0, 1)` that is a fixed
+    /// function of `seed` and the row's position, so the parts are disjoint and exhaustive. The
+    /// same `seed` over the same rows in the same order always yields the same split. When the
+    /// source order is not stable (an unsorted multi-partition scan), sort the frame first.
+    pub async fn random_split(self, weights: &[f64], seed: u64) -> Result<Vec<Self>> {
         let total: f64 = weights.iter().copied().filter(|w| *w > 0.0).sum();
         if total <= 0.0 {
             return Ok(Vec::new());
         }
-        // Freeze one random draw per row, then slice by cumulative weight band.
-        let tagged = self
-            .inner
-            .with_column("__split_r", random())?
-            .cache()
-            .await?;
+        let (state, plan) = self.inner.into_parts();
+        let session = SessionContext::new_with_state(state.clone());
+        let frame = DFDataFrame::new(state, plan);
+        let schema = Arc::clone(frame.schema().inner());
+        let (schema, batches) = tag_rows(&schema, frame.collect().await?, seed)?;
+        let table = MemTable::try_new(schema, vec![batches])?;
+        let tagged = session.read_table(Arc::new(table))?;
         let mut bounds = Vec::with_capacity(weights.len() + 1);
         let mut acc = 0.0f64;
         bounds.push(0.0f64);
@@ -490,11 +587,11 @@ impl DataFrame {
             let df = tagged
                 .clone()
                 .filter(
-                    col("__split_r")
+                    col(SPLIT_COLUMN)
                         .gt_eq(lit(lo))
-                        .and(col("__split_r").lt(lit(hi))),
+                        .and(col(SPLIT_COLUMN).lt(lit(hi))),
                 )?
-                .drop_columns(&["__split_r"])?;
+                .drop_columns(&[SPLIT_COLUMN])?;
             splits.push(Self::new(df));
         }
         Ok(splits)
@@ -503,8 +600,7 @@ impl DataFrame {
     /// Values of `column` that occur in at least `support` (a fraction in `0.0..=1.0`) of the
     /// rows, returned as `(value, count)` rows ordered by descending count.
     ///
-    /// Unlike an approximate-sketch statistic that returns one row of per-column arrays,
-    /// this is an exact count over one column.
+    /// This is an exact count over one column, not an approximate sketch over several.
     pub async fn freq_items(&self, column: &str, support: f64) -> Result<Self> {
         use datafusion::functions_aggregate::expr_fn::count;
         let total = self.inner.clone().count().await? as f64;
@@ -556,7 +652,7 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Rename all columns at once, returning a new DataFrame.
+    /// Rename all columns at once (`toDF`), returning a new DataFrame.
     pub fn to_df(self, col_names: &[&str]) -> Result<Self> {
         let existing: Vec<String> = self
             .inner
@@ -581,7 +677,7 @@ impl DataFrame {
 
     /// Return the last `n` rows. This is an **action** — it collects and reverses.
     pub async fn tail(self, n: usize) -> Result<Vec<RecordBatch>> {
-        let batches = self.inner.collect().await?;
+        let batches = collect_limited(self.inner).await?;
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         let skip = total.saturating_sub(n);
         let mut out = Vec::new();

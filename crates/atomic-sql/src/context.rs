@@ -6,12 +6,16 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionConfig};
 
-use crate::conf::AtomicSqlConfig;
+use crate::conf::{AtomicSqlConfig, QueryLimits};
 use crate::dataframe::DataFrame;
 use crate::errors::{AtomicSqlError, Result};
 use crate::rdd_table::RddTableProvider;
+use crate::stages::{StageSplitter, plan_for_stages};
 
 /// Infer a schema from the first non-empty batch in a flat list.
 fn infer_schema(batches: &[RecordBatch]) -> Result<SchemaRef> {
@@ -67,7 +71,98 @@ pub enum DataFormat {
     Avro,
 }
 
+fn session_config(config: &AtomicSqlConfig) -> SessionConfig {
+    SessionConfig::new()
+        .with_batch_size(config.batch_size)
+        .with_target_partitions(config.default_parallelism)
+        .with_parquet_pruning(config.enable_parquet_pruning)
+        .with_prefer_existing_sort(false)
+}
+
+/// Builds a [`SessionContext`] whose memory pool and spill directory follow `limits`, and whose
+/// config carries `limits` so [`DataFrame`] actions can enforce the row cap and timeout.
+fn limited_session(mut config: SessionConfig, limits: &QueryLimits) -> Result<SessionContext> {
+    let mut runtime = RuntimeEnvBuilder::new();
+    if let Some(bytes) = limits.memory_bytes {
+        runtime = runtime.with_memory_pool(Arc::new(FairSpillPool::new(bytes)));
+        // Sorts hold back a reservation to merge spilled runs. The default exceeds a small pool.
+        let execution = &mut config.options_mut().execution;
+        execution.sort_spill_reservation_bytes =
+            execution.sort_spill_reservation_bytes.min(bytes / 32);
+    }
+    if let Some(dir) = &limits.spill_dir {
+        std::fs::create_dir_all(dir)?;
+        let disk = DiskManagerBuilder::default()
+            .with_mode(DiskManagerMode::Directories(vec![dir.clone()]));
+        runtime = runtime.with_disk_manager_builder(disk);
+    }
+    let config = config.with_extension(Arc::new(limits.clone()));
+    Ok(SessionContext::new_with_config_rt(
+        config,
+        runtime.build_arc()?,
+    ))
+}
+
+/// Builder for [`AtomicSqlContext`]; see [`AtomicSqlContext::builder`].
+#[derive(Default)]
+pub struct AtomicSqlContextBuilder {
+    config: Option<AtomicSqlConfig>,
+    compute: Option<Arc<Context>>,
+    limits: QueryLimits,
+}
+
+impl AtomicSqlContextBuilder {
+    /// Session settings: batch size, parallelism, Parquet pruning.
+    pub fn config(mut self, config: AtomicSqlConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Back RDD tables with an atomic-compute [`Context`].
+    pub fn compute(mut self, sc: Arc<Context>) -> Self {
+        self.compute = Some(sc);
+        self
+    }
+
+    /// Per-query memory, row and time limits.
+    pub fn limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn build(self) -> Result<AtomicSqlContext> {
+        let config = self
+            .config
+            .as_ref()
+            .map_or_else(SessionConfig::new, session_config);
+        Ok(AtomicSqlContext {
+            session: limited_session(config, &self.limits)?,
+            sc: self.compute,
+        })
+    }
+}
+
 impl AtomicSqlContext {
+    /// Start a builder that combines configuration, a compute context and query limits.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// use std::time::Duration;
+    /// use atomic_sql::conf::QueryLimits;
+    /// use atomic_sql::context::AtomicSqlContext;
+    ///
+    /// # fn example() -> atomic_sql::errors::Result<()> {
+    /// let ctx = AtomicSqlContext::builder()
+    ///     .limits(QueryLimits::default().with_max_rows(10_000).with_timeout(Duration::from_secs(30)))
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn builder() -> AtomicSqlContextBuilder {
+        AtomicSqlContextBuilder::default()
+    }
+
     /// Create a context with default configuration.
     pub fn new() -> Self {
         Self {
@@ -78,13 +173,8 @@ impl AtomicSqlContext {
 
     /// Create a context from an [`AtomicSqlConfig`].
     pub fn with_config(config: AtomicSqlConfig) -> Self {
-        let session_config = SessionConfig::new()
-            .with_batch_size(config.batch_size)
-            .with_target_partitions(config.default_parallelism)
-            .with_parquet_pruning(config.enable_parquet_pruning)
-            .with_prefer_existing_sort(false);
         Self {
-            session: SessionContext::new_with_config(session_config),
+            session: SessionContext::new_with_config(session_config(&config)),
             sc: None,
         }
     }
@@ -175,6 +265,16 @@ impl AtomicSqlContext {
     pub async fn sql(&self, query: &str) -> Result<DataFrame> {
         let df = self.session.sql(query).await?;
         Ok(DataFrame::new(df))
+    }
+
+    /// Describe how `query` would split into distributed stages: each stage's id, task count,
+    /// input stages, output partitioning and plan.
+    ///
+    /// Fails with [`AtomicSqlError::Split`] when the plan contains a node that cannot be split
+    /// without risking a wrong result. Nothing is executed.
+    pub async fn explain_stages(&self, query: &str) -> Result<String> {
+        let plan = plan_for_stages(&self.session, query).await?;
+        Ok(StageSplitter::split(plan)?.to_string())
     }
 
     /// Register a flat list of [`RecordBatch`]es as a single-partition table.

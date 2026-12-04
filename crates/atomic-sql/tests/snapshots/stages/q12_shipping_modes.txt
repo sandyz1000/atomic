@@ -1,0 +1,26 @@
+Stage 1: tasks=4, inputs=[], output=hash([o_orderkey@0], 4)
+  StageWriterExec: stage=1, output=hash([o_orderkey@0], 4)
+    DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 2: tasks=4, inputs=[], output=hash([l_orderkey@0], 4)
+  StageWriterExec: stage=2, output=hash([l_orderkey@0], 4)
+    FilterExec: (l_shipmode@4 = MAIL OR l_shipmode@4 = SHIP) AND l_receiptdate@3 > l_commitdate@2 AND l_shipdate@1 < l_commitdate@2 AND l_receiptdate@3 >= 1994-01-01 AND l_receiptdate@3 < 1995-01-01, projection=[l_orderkey@0, l_shipmode@4]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 3: tasks=4, inputs=[1, 2], output=hash([l_shipmode@0], 4)
+  StageWriterExec: stage=3, output=hash([l_shipmode@0], 4)
+    AggregateExec: mode=Partial, gby=[l_shipmode@1 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
+      ProjectionExec: expr=[o_orderpriority@1 as o_orderpriority, l_shipmode@3 as l_shipmode]
+        SortMergeJoinExec: join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)]
+          SortExec: expr=[o_orderkey@0 ASC], preserve_partitioning=[true]
+            StageReaderExec: stage=1, partitioning=Hash([o_orderkey@0], 4)
+          SortExec: expr=[l_orderkey@0 ASC], preserve_partitioning=[true]
+            StageReaderExec: stage=2, partitioning=Hash([l_orderkey@0], 4)
+Stage 4: tasks=4, inputs=[3], output=passthrough(4)
+  StageWriterExec: stage=4, output=passthrough(4)
+    SortExec: expr=[l_shipmode@0 ASC NULLS LAST], preserve_partitioning=[true]
+      ProjectionExec: expr=[l_shipmode@0 as l_shipmode, sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)@1 as high_line_count, sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)@2 as low_line_count]
+        AggregateExec: mode=FinalPartitioned, gby=[l_shipmode@0 as l_shipmode], aggr=[sum(CASE WHEN orders.o_orderpriority = Utf8("1-URGENT") OR orders.o_orderpriority = Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END), sum(CASE WHEN orders.o_orderpriority != Utf8("1-URGENT") AND orders.o_orderpriority != Utf8("2-HIGH") THEN Int64(1) ELSE Int64(0) END)]
+          StageReaderExec: stage=3, partitioning=Hash([l_shipmode@0], 4)
+Stage 5: tasks=1, inputs=[4], output=result
+  StageWriterExec: stage=5, output=result
+    SortPreservingMergeExec: [l_shipmode@0 ASC NULLS LAST]
+      StageReaderExec: stage=4, partitioning=UnknownPartitioning(4)
