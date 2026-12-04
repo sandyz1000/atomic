@@ -1,77 +1,50 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { sqlCtx } from "./context";
+import type { ServerDeps } from "./deps";
+import type { PlanRow } from "./engine";
+import { errorMessage, fail, json } from "./result";
+import { assertReadOnlySql } from "./sql_policy";
 
 const MAX_HEAD_LINES = 200;
 const MAX_HEAD_BYTES = 64 * 1024;
 
-/// The binding's `exports` map blocks the `./package.json` subpath, so walk up from the resolved entry.
-function engineVersion(): string {
-  let dir = dirname(require.resolve("@atomic-compute/js"));
-  for (let depth = 0; depth < 4; depth++) {
-    const candidate = join(dir, "package.json");
-    if (existsSync(candidate)) {
-      const pkg = JSON.parse(readFileSync(candidate, "utf8")) as { name?: string; version?: string };
-      if (pkg.name === "@atomic-compute/js") return pkg.version ?? "unknown";
-    }
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return "unknown";
-}
-
-interface PlanRow {
-  plan: string;
-  plan_type: string;
-}
-
-function json(payload: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
-}
-
-function fail(message: string) {
-  return { content: [{ type: "text" as const, text: message }], isError: true };
-}
-
-// DataFusion collapses a stage whose plan matches the previous one to this sentinel,
-// so the text has to be carried forward before a stage can be read.
+/**
+ * DataFusion collapses a stage whose plan matches the previous one to this sentinel,
+ * so the text has to be carried forward before a stage can be read.
+ */
 const SAME_AS_ABOVE = "SAME TEXT AS ABOVE";
 
-function verbosePlan(sql: string): PlanRow[] {
-  const rows = sqlCtx.sql(`EXPLAIN VERBOSE ${sql}`).collect() as PlanRow[];
-  let last = "";
-  return rows.map((row) => {
-    if (row.plan.trim() === SAME_AS_ABOVE) return { plan_type: row.plan_type, plan: last };
-    last = row.plan;
-    return row;
-  });
-}
-
-/// Table names reach SQL as text, so they are checked against the registry rather than interpolated blind.
-// DataFusion reports "Absent" or "Exact(n)"/"Inexact(n)"; only the number is useful to a caller.
+/** DataFusion reports "Absent" or "Exact(n)"/"Inexact(n)"; only the number is useful to a caller. */
 function parseStatValue(raw: string): number | null {
   const match = /\((\d+)\)/.exec(raw);
   return match ? Number(match[1]) : null;
 }
 
-function registeredTable(name: string): string | undefined {
-  const tables = sqlCtx.tableNames();
-  return tables.includes(name) ? name : undefined;
-}
+export function registerIntrospectTools(server: McpServer, deps: ServerDeps) {
+  const { sql, roots } = deps;
 
-export function registerIntrospectTools(server: McpServer) {
+  function verbosePlan(query: string): PlanRow[] {
+    assertReadOnlySql(query);
+    let last = "";
+    return sql.explain(query).map((row) => {
+      if (row.plan.trim() === SAME_AS_ABOVE) return { plan_type: row.plan_type, plan: last };
+      last = row.plan;
+      return row;
+    });
+  }
+
+  /** Table names reach SQL as text, so they are checked against the registry rather than interpolated blind. */
+  function registeredTable(name: string): string | undefined {
+    return sql.tableNames().includes(name) ? name : undefined;
+  }
+
   server.registerTool(
     "atomic_version",
     {
       description: "Version of the Atomic engine binding loaded by this server.",
       inputSchema: {},
     },
-    async () => {
-      return json({ engine: "@atomic-compute/js", version: engineVersion(), node: process.version });
-    },
+    async () => json({ engine: "@atomic-compute/js", version: sql.version(), node: process.version }),
   );
 
   server.registerTool(
@@ -84,16 +57,16 @@ export function registerIntrospectTools(server: McpServer) {
         stage: z.enum(["analyzed", "optimized", "physical"]).default("optimized"),
       },
     },
-    async ({ sql, stage }) => {
+    async ({ sql: query, stage }) => {
       try {
-        const rows = verbosePlan(sql);
+        const rows = verbosePlan(query);
         const wanted =
           stage === "analyzed" ? "analyzed_logical_plan" : stage === "optimized" ? "logical_plan" : "physical_plan";
         const found = rows.find((r) => r.plan_type === wanted);
         if (!found) return fail(`Plan stage '${wanted}' not produced. Stages seen: ${rows.map((r) => r.plan_type).join(", ")}`);
         return json({ stage, plan: found.plan });
       } catch (e) {
-        return fail(String((e as Error).message ?? e));
+        return fail(errorMessage(e));
       }
     },
   );
@@ -106,13 +79,13 @@ export function registerIntrospectTools(server: McpServer) {
         sql: z.string().describe("SQL query to inspect"),
       },
     },
-    async ({ sql }) => {
+    async ({ sql: query }) => {
       try {
-        const plan = verbosePlan(sql).find((r) => r.plan_type === "logical_plan")?.plan ?? "";
+        const plan = verbosePlan(query).find((r) => r.plan_type === "logical_plan")?.plan ?? "";
         const tables = [...new Set([...plan.matchAll(/TableScan:\s*(\S+)/g)].map((m) => m[1]))];
         return json({ tables });
       } catch (e) {
-        return fail(String((e as Error).message ?? e));
+        return fail(errorMessage(e));
       }
     },
   );
@@ -128,10 +101,9 @@ export function registerIntrospectTools(server: McpServer) {
         sql: z.string().describe("SQL query to estimate"),
       },
     },
-    async ({ sql }) => {
+    async ({ sql: query }) => {
       try {
-        const rows = verbosePlan(sql);
-        const plan = rows.find((r) => r.plan_type === "physical_plan_with_stats")?.plan;
+        const plan = verbosePlan(query).find((r) => r.plan_type === "physical_plan_with_stats")?.plan;
         if (plan === undefined) return fail("Physical plan with statistics was not produced for this query.");
         const root = plan.split("\n")[0] ?? "";
         const stats = root.slice(root.indexOf("statistics="));
@@ -143,7 +115,7 @@ export function registerIntrospectTools(server: McpServer) {
           rootOperator: root.split(", statistics=")[0],
         });
       } catch (e) {
-        return fail(String((e as Error).message ?? e));
+        return fail(errorMessage(e));
       }
     },
   );
@@ -154,7 +126,7 @@ export function registerIntrospectTools(server: McpServer) {
       description: "List the tables registered in this server's SQL context.",
       inputSchema: {},
     },
-    async () => json({ tables: sqlCtx.tableNames() }),
+    async () => json({ tables: sql.tableNames() }),
   );
 
   server.registerTool(
@@ -167,12 +139,12 @@ export function registerIntrospectTools(server: McpServer) {
     },
     async ({ table }) => {
       if (registeredTable(table) === undefined) {
-        return fail(`Unknown table '${table}'. Registered: ${sqlCtx.tableNames().join(", ") || "(none)"}`);
+        return fail(`Unknown table '${table}'. Registered: ${sql.tableNames().join(", ") || "(none)"}`);
       }
       try {
-        return json({ table, columns: sqlCtx.sql(`DESCRIBE ${table}`).collect() });
+        return json({ table, columns: sql.describe(table) });
       } catch (e) {
-        return fail(String((e as Error).message ?? e));
+        return fail(errorMessage(e));
       }
     },
   );
@@ -185,12 +157,12 @@ export function registerIntrospectTools(server: McpServer) {
         sql: z.string().describe("SQL query to describe"),
       },
     },
-    async ({ sql }) => {
+    async ({ sql: query }) => {
       try {
-        const dtypes = sqlCtx.sql(sql).dtypes() as [string, string][];
-        return json({ columns: dtypes.map(([column, type]) => ({ column, type })) });
+        assertReadOnlySql(query);
+        return json({ columns: sql.queryColumns(query).map(([column, type]) => ({ column, type })) });
       } catch (e) {
-        return fail(String((e as Error).message ?? e));
+        return fail(errorMessage(e));
       }
     },
   );
@@ -199,7 +171,8 @@ export function registerIntrospectTools(server: McpServer) {
     "atomic_read_head",
     {
       description:
-        "Read the first lines of a local file, to discover a data source's format before registering it. Reads at most 200 lines / 64 KiB.",
+        `Read the first lines of a local file, to discover a data source's format before registering it. Reads at most ${MAX_HEAD_LINES} lines / ${MAX_HEAD_BYTES / 1024} KiB, ` +
+        "and only from files inside the server's allowed data roots.",
       inputSchema: {
         path: z.string().describe("Path to the file"),
         lines: z.number().int().positive().max(MAX_HEAD_LINES).default(20),
@@ -207,12 +180,9 @@ export function registerIntrospectTools(server: McpServer) {
     },
     async ({ path, lines }) => {
       try {
-        if (statSync(path).isDirectory()) return fail(`${path} is a directory; pass a file.`);
-        const text = readFileSync(path, { encoding: "utf8", flag: "r" }).slice(0, MAX_HEAD_BYTES);
-        const all = text.split("\n");
-        return json({ path, lines: all.slice(0, lines), truncated: all.length > lines });
+        return json(roots.readHead(path, lines, MAX_HEAD_BYTES));
       } catch (e) {
-        return fail(String((e as Error).message ?? e));
+        return fail(errorMessage(e));
       }
     },
   );

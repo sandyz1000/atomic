@@ -1,0 +1,168 @@
+import type {
+  CodeEngine,
+  CodeError,
+  CodeLanguage,
+  CodeLimits,
+  CodeOp,
+  CodeOutcome,
+  PlanRow,
+  QueryLimits,
+  QueryResult,
+  SourceFormat,
+  SqlEngine,
+  TaskRunner,
+} from "../../src/engine";
+import { WireContext } from "./wire_context";
+import { getRegisteredTasks } from "../../src/registry";
+import "../../tasks/index";
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const DEFAULT_ROWS = [
+  { id: 1, region: "east", amount: 10 },
+  { id: 2, region: "west", amount: 20 },
+  { id: 3, region: "east", amount: 30 },
+];
+
+/** In-memory `SqlEngine` that records what it was asked to do and enforces nothing itself. */
+export class MockSqlEngine implements SqlEngine {
+  readonly tables = new Map<string, { path: string; format: SourceFormat }>();
+  readonly queries: string[] = [];
+  readonly explained: string[] = [];
+  rows: unknown[] = DEFAULT_ROWS;
+  queryDelayMs = 0;
+  failWith: string | undefined;
+
+  version(): string {
+    return "0.0.0-mock";
+  }
+
+  registerSource(name: string, canonicalPath: string, format: SourceFormat): void {
+    this.tables.set(name, { path: canonicalPath, format });
+  }
+
+  tableNames(): string[] {
+    return [...this.tables.keys()];
+  }
+
+  async query(sql: string, limits: QueryLimits): Promise<QueryResult> {
+    this.queries.push(sql);
+    if (this.queryDelayMs > 0) await sleep(this.queryDelayMs);
+    if (this.failWith !== undefined) throw new Error(this.failWith);
+    return {
+      schema: [
+        ["id", "Int64"],
+        ["region", "Utf8"],
+        ["amount", "Int64"],
+      ],
+      rows: this.rows.slice(0, limits.maxRows),
+      truncated: this.rows.length > limits.maxRows,
+    };
+  }
+
+  explain(sql: string): PlanRow[] {
+    this.explained.push(sql);
+    return [
+      { plan_type: "analyzed_logical_plan", plan: "Projection: orders.id\n  TableScan: orders" },
+      { plan_type: "logical_plan", plan: "Projection: orders.id\n  TableScan: orders projection=[id]" },
+      { plan_type: "physical_plan", plan: "CsvExec: file_groups={1 group}" },
+      { plan_type: "physical_plan_with_stats", plan: "CsvExec: file_groups={1 group}, statistics=[Rows=Exact(3), Bytes=Exact(96), [(Col[0]:)]]" },
+    ];
+  }
+
+  describe(table: string): unknown[] {
+    return [{ column_name: "id", data_type: "Int64", is_nullable: "YES", table }];
+  }
+
+  queryColumns(): [string, string][] {
+    return [
+      ["id", "Int64"],
+      ["region", "Utf8"],
+    ];
+  }
+}
+
+/**
+ * Runs the registered tasks against `WireContext`, which executes every function the way a
+ * remote worker would: from its source text, with only the injected context in scope.
+ */
+export class WireTaskRunner implements TaskRunner {
+  readonly calls: { task: string; args: unknown }[] = [];
+  delayMs = 0;
+
+  async run(task: string, args: unknown): Promise<unknown> {
+    this.calls.push({ task, args });
+    if (this.delayMs > 0) await sleep(this.delayMs);
+    const entry = getRegisteredTasks().find((t) => t.spec.name === task);
+    if (entry === undefined) throw new Error(`Unknown task '${task}'`);
+    return entry.fn(new WireContext() as never, args);
+  }
+
+  async close(): Promise<void> {}
+}
+
+type RowFn = (...args: any[]) => any;
+
+export interface CodeCall {
+  stage: "validate" | "dry_run" | "run";
+  language: CodeLanguage;
+  op: CodeOp;
+  source: string;
+  rows: number;
+  limits: CodeLimits;
+}
+
+type PlannedFailure = {
+  stage?: CodeCall["stage"];
+  error: Partial<CodeError> & { kind: string; message: string };
+};
+
+/**
+ * Stand-in for the engine's sandbox. Tests register the behaviour a source text should have
+ * (`functions`) or the failure it should produce (`failures`); nothing here evaluates source
+ * text, which is the property the real tool must also keep.
+ */
+export class MockCodeEngine implements CodeEngine {
+  readonly calls: CodeCall[] = [];
+  readonly functions = new Map<string, RowFn>();
+  readonly failures = new Map<string, PlannedFailure>();
+  delayMs = 0;
+
+  private planned(stage: CodeCall["stage"], source: string): CodeOutcome | undefined {
+    const failure = this.failures.get(source);
+    if (failure === undefined || (failure.stage !== undefined && failure.stage !== stage)) return undefined;
+    return { ok: false, error: { line: null, column: null, rowIndex: null, ...failure.error } };
+  }
+
+  async validate(language: CodeLanguage, source: string, limits: CodeLimits): Promise<CodeOutcome> {
+    this.calls.push({ stage: "validate", language, op: "map", source, rows: 0, limits });
+    return this.planned("validate", source) ?? { ok: true, rows: [], rowsIn: 0, rowsOut: 0, durationMs: 0 };
+  }
+
+  async dryRun(language: CodeLanguage, op: CodeOp, source: string, rows: unknown[], limits: CodeLimits): Promise<CodeOutcome> {
+    this.calls.push({ stage: "dry_run", language, op, source, rows: rows.length, limits });
+    return this.planned("dry_run", source) ?? this.apply(op, source, rows);
+  }
+
+  async transform(language: CodeLanguage, op: CodeOp, source: string, rows: unknown[], limits: CodeLimits): Promise<CodeOutcome> {
+    this.calls.push({ stage: "run", language, op, source, rows: rows.length, limits });
+    if (this.delayMs > 0) await sleep(this.delayMs);
+    return this.planned("run", source) ?? this.apply(op, source, rows);
+  }
+
+  private apply(op: CodeOp, source: string, rows: unknown[]): CodeOutcome {
+    const fn = this.functions.get(source) ?? ((row: unknown) => row);
+    let out: unknown[] = [];
+    let index = -1;
+    try {
+      if (op === "map") out = rows.map((r, i) => ((index = i), fn(r)));
+      else if (op === "filter") out = rows.filter((r, i) => ((index = i), fn(r) === true));
+      else if (op === "flat_map") out = rows.flatMap((r, i) => ((index = i), fn(r) as unknown[]));
+      else if (op === "key_by") out = rows.map((r, i) => ((index = i), [fn(r), r]));
+      else out = rows.length === 0 ? [] : [rows.slice(1).reduce((acc, r, i) => ((index = i + 1), fn(acc, r)), rows[0])];
+    } catch (e) {
+      return { ok: false, error: { kind: "runtime", message: (e as Error).message, line: 1, column: 1, rowIndex: index >= 0 ? index : null } };
+    }
+    return { ok: true, rows: out, rowsIn: rows.length, rowsOut: out.length, durationMs: 1 };
+  }
+}

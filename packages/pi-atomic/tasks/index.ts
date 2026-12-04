@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { registerTask } from "../src/registry";
+import "./relational";
 
 registerTask(
   {
@@ -32,9 +33,14 @@ registerTask(
     handleArgs: ["rows"],
   },
   (ctx, args: { rows: Record<string, unknown>[]; column: string }) => {
+    // The column name travels as context: a closure over `args` would not survive being
+    // shipped to a worker as source text.
     const counts = ctx
       .parallelize(args.rows)
-      .map((row: Record<string, unknown>): [string, number] => [String(row[args.column]), 1])
+      .mapWithContext(
+        { column: args.column },
+        (row: Record<string, unknown>, c: { column: string }): [string, number] => [String(row[c.column]), 1],
+      )
       .reduceByKey((a: number, b: number) => a + b)
       .collect();
     return Object.fromEntries(counts);

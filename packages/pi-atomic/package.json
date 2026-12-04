@@ -8,7 +8,10 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/src/server.js",
-    "smoke": "tsx src/scripts/smoke.ts"
+    "smoke": "tsx scripts/smoke.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.test.json",
+    "pretest": "npm run build",
+    "test": "vitest run"
   },
   "dependencies": {
     "@atomic-compute/js": "file:../../crates/atomic-js",
@@ -18,6 +21,7 @@
   "devDependencies": {
     "tsx": "^4.22.4",
     "typescript": "^5.7.0",
+    "vitest": "^4.1.9",
     "@types/node": "^22.10.0"
   },
   "engines": {
