@@ -137,44 +137,54 @@ ctx.text_file("s3://my-bucket/data/input/")?.save_as_text_file("s3://my-bucket/d
 
 ## 6. TLS and the auth token
 
-TLS is always compiled in; enable it by configuring certs (below). TLS currently protects
-the shuffle HTTP path. A worker with TLS configured also wraps its task port in TLS, but
-the driver connects to that port over plain TCP; read the TLS section of
-[Configuration](/guides/configuration/#tls) before enabling it on workers.
+TLS is always compiled in; enable it by configuring certs (below). With all three settings
+present, every connection is mutual TLS: task dispatch, the worker handshake, the shutdown
+signal port, shuffle, the map-output tracker and worker registration. Read the TLS section of
+[Configuration](/guides/configuration/#tls) for what is checked and what is not.
 
 Set `ATOMIC_AUTH_TOKEN` to the same value on the driver, every worker, and `atomic stop`.
 Without it, any peer that can reach a worker can run tasks. See
 [`SECURITY.md`](https://github.com/sandyz1000/atomic/blob/main/SECURITY.md).
 
-Generate certificates with your preferred CA (example using `cfssl`):
+### Generate certificates for a test cluster
+
+`scripts/gen_test_certs.sh` makes a CA and one certificate per node with `openssl`. Name each
+node's address as a subject alternative name, because clients verify it:
 
 ```bash
-# Generate CA + worker certs
-cfssl gencert -initca ca-csr.json | cfssljson -bare ca
-cfssl gencert -ca=ca.pem -ca-key=ca-key.pem -config=config.json worker-csr.json | cfssljson -bare worker
+scripts/gen_test_certs.sh certs \
+  driver=IP:10.0.0.100 worker1=IP:10.0.0.101 worker2=IP:10.0.0.102
+# certs/ca.crt, certs/ca.key                 the CA (keep ca.key off the nodes)
+# certs/<node>/{ca.crt,tls.crt,tls.key}      what each node needs
 ```
 
-Configure each process:
+The certificates last 30 days and the CA key is not protected, so this is for tests. For a
+real cluster, issue certificates from your own CA with both `serverAuth` and `clientAuth`
+extended key usage and the node's address in the subject alternative names, for example with
+`cfssl` or cert-manager.
+
+Configure each process with its own directory:
 
 ```bash
-# Workers and driver both need the same CA cert + their own cert/key
-export ATOMIC_TLS_CA_CERT=/etc/atomic/ca.pem
-export ATOMIC_TLS_CERT=/etc/atomic/worker.pem
-export ATOMIC_TLS_KEY=/etc/atomic/worker-key.pem
+export ATOMIC_TLS_CA_CERT=/etc/atomic/ca.crt
+export ATOMIC_TLS_CERT=/etc/atomic/tls.crt
+export ATOMIC_TLS_KEY=/etc/atomic/tls.key
 ```
 
-Or in Rust:
+The driver, every worker, `atomic-worker` and `atomic stop` read these, so the same
+environment works for all of them. Or in Rust:
 
 ```rust
 let mut config = Config::distributed_driver(
     "10.0.0.100".parse()?,
     vec!["10.0.0.101:10001".parse()?],
-);
-config.tls_ca_cert = Some("/etc/atomic/ca.pem".into());
-config.tls_cert = Some("/etc/atomic/worker.pem".into());
-config.tls_key = Some("/etc/atomic/worker-key.pem".into());
+)
+.with_tls("/etc/atomic/ca.crt", "/etc/atomic/tls.crt", "/etc/atomic/tls.key");
 config.validate()?;
 ```
+
+Stop workers over TLS with `atomic stop --workers 10.0.0.101:10001 --tls-ca-cert ... --tls-cert
+... --tls-key ...`.
 
 ---
 

@@ -154,7 +154,11 @@ impl Context {
             }
         }
         if !self.config.workers.is_empty() {
-            Context::drop_executors(&self.config.workers);
+            let tls = match &self.scheduler {
+                Schedulers::Distributed(sched) => sched.tls_context(),
+                Schedulers::Local(_) => atomic_data::env::get_tls(),
+            };
+            Context::drop_executors(&self.config.workers, tls.as_deref());
         }
         atomic_data::env::clear_shuffle_infra();
     }

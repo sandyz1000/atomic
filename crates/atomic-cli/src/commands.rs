@@ -175,11 +175,13 @@ pub(crate) fn cmd_stop(args: StopArgs) -> Result<()> {
         return Ok(());
     }
 
+    let tls = args.tls.context()?;
     println!("Stopping {} worker(s)…", addresses.len());
     let outcome = stop_all(
         &addresses,
         args.auth_token.as_deref(),
         Duration::from_secs(args.wait_secs),
+        tls.as_ref(),
     );
     record_outcome(&cluster_config_path(), &outcome)?;
 

@@ -39,3 +39,7 @@ arrow = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+
+[dev-dependencies]
+# Throwaway CAs and node certificates for the mutual-TLS tests.
+rcgen = { workspace = true }

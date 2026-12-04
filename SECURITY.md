@@ -50,13 +50,15 @@ setting below, so read it with the operator checklist that follows.
 ### Trust boundaries
 
 - **Driver to worker (TCP task port).** A worker executes whatever task envelope a peer sends
-  to its task port. The only access control is the shared cluster auth token. Without
-  `ATOMIC_AUTH_TOKEN`, any process that can reach the port can run registered Rust tasks and,
-  on a worker with the embedded runtimes (`atomic-worker`), arbitrary Python and JavaScript.
-- **Worker to worker (shuffle HTTP) and worker to driver (registration HTTP).** These
-  endpoints require `Authorization: Bearer <token>` when a token is configured.
+  to its task port. Access control is the shared cluster auth token and, when TLS is
+  configured, a client certificate signed by the cluster CA. With neither, any process that
+  can reach the port can run registered Rust tasks and, on a worker with the embedded
+  runtimes (`atomic-worker`), arbitrary Python and JavaScript.
+- **Worker to worker (shuffle HTTP), the map-output tracker, and worker to driver
+  (registration HTTP).** These endpoints require `Authorization: Bearer <token>` when a token
+  is configured and a CA-signed client certificate when TLS is configured.
 - **Shutdown signal port (task port + 10).** A signal must carry the token when one is
-  configured; a missing or wrong token is dropped.
+  configured and arrive over mutual TLS when TLS is configured; anything else is dropped.
 - **Operator to worker host (SSH/SFTP).** `atomic ship` verifies the host key against
   `~/.ssh/known_hosts` and rejects unknown hosts.
 
@@ -92,14 +94,36 @@ setting below, so read it with the operator checklist that follows.
 - **Token comparison** is constant time.
 - **Wire decoding.** Envelopes are `rkyv` with validation, carry a schema version, and are
   rejected on a version mismatch. `fuzz/` holds targets for the frame and envelope decoders.
-- **TLS.** The shuffle HTTP server and its fetch client speak TLS when `ATOMIC_TLS_CA_CERT`,
-  `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` are set, and the server requires a client certificate
-  signed by the CA. A worker with the same settings also wraps its task port in TLS, but the
-  driver's task-dispatch client connects over plain TCP and does not perform a TLS handshake
-  today. Tasks therefore travel unencrypted from the driver, and the token is sent in clear
-  on that connection; isolate the driver-to-worker network (see below).
-- **Without a token** every endpoint above accepts any peer that can reach it. Run without a
-  token only on a network where every peer is trusted.
+- **TLS.** Set `ATOMIC_TLS_CA_CERT`, `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` (all three; a
+  partial set stops the process at startup) and every connection between Atomic processes is
+  mutual TLS, in both directions:
+  - driver to worker: task dispatch, the capability handshake (including DNS discovery and
+    per-job worker pods) and the heartbeat probe;
+  - the worker signal port, for `Context::stop()` and `atomic stop`;
+  - worker-to-worker and driver shuffle fetch, and the shuffle server's own status check;
+  - the map-output tracker server and its client, where a `MapOutputTracker` master serves
+    lookups (the default job flow keeps map outputs in the driver and starts no tracker server);
+  - the driver's worker-registration endpoint.
+
+  A server rejects a peer without a certificate signed by the CA. A client verifies the
+  server's certificate against the CA, its validity dates, and the IP address or name it
+  dialled, or the single shared name in `ATOMIC_TLS_SERVER_NAME` when that is set. TLS
+  1.2 and 1.3 are offered with rustls defaults.
+- **No silent downgrade.** A process with TLS configured does not fall back to plaintext: it
+  refuses an `http://` shuffle URI and a peer that does not answer the handshake, with a typed
+  error, and sends no task or token before the handshake completes. A process without TLS
+  that dials a TLS-only worker gets a `requires TLS` error and the driver does not register
+  that worker. A process without TLS speaks plaintext by definition, so its first frames,
+  including the token, leave unencrypted before it learns the peer wanted TLS.
+- **What TLS does not cover.** The Prometheus `/metrics` endpoint is plaintext and
+  unauthenticated; keep it off untrusted networks with the `NetworkPolicy`. Any certificate
+  the cluster CA signs may act as driver or worker; there are no separate roles, so the CA
+  must sign only cluster nodes. Certificate revocation (CRL, OCSP) is not checked; replace
+  certificates and restart nodes to rotate. The token, which still gates every endpoint when
+  set, travels inside TLS. Python and JavaScript code shipping, `pi-atomic`, SSH/SFTP and
+  connections to user data sources (S3, Kafka) are separate; see their sections.
+- **Without a token and without TLS** every endpoint above accepts any peer that can reach
+  it. Run that way only on a network where every peer is trusted.
 
 ### Supply chain
 
@@ -119,6 +143,9 @@ setting below, so read it with the operator checklist that follows.
   default.
 - Set `ATOMIC_AUTH_TOKEN` from a Kubernetes `Secret` (`auth.enabled=true`, the chart default).
   Never put the token in a ConfigMap, a command line, or an image.
+- Turn on mutual TLS (`tls.enabled=true`, with `tls.serverName` for certificates shared by
+  pods) when the pod network is not fully trusted. Without it the task payloads, shuffle data
+  and the token cross the network in clear.
 - Keep the `NetworkPolicy` the chart installs (`networkPolicy.enabled=true`): workers accept
   connections only from the driver and from other workers, and open connections only to other
   workers. Use a CNI that enforces `NetworkPolicy`.
@@ -134,6 +161,6 @@ setting below, so read it with the operator checklist that follows.
 
 - **Worker isolation**: Workers execute arbitrary Rust `#[task]` functions linked into the binary at compile time and Python/JavaScript tasks at runtime. Run workers on isolated machines or containers with appropriate resource limits.
 - **Auth token**: Set `ATOMIC_AUTH_TOKEN` identically on the driver and every worker.
-- **TLS**: Set `Config::tls_*` or the `ATOMIC_TLS_*` env vars to protect the shuffle path. TLS is always compiled in; there is no feature flag. See the threat model above for what TLS covers today.
+- **TLS**: Set `Config::tls_*` or the `ATOMIC_TLS_*` env vars on every process, driver and `atomic stop` included. TLS is always compiled in; there is no feature flag. The threat model above lists what it covers and what it does not. `scripts/gen_test_certs.sh` makes certificates for a test cluster; use your own PKI for a real one.
 - **S3 credentials**: Use IAM instance roles or environment variables; never embed credentials in source code.
 - **SSH key management**: `atomic ship` reads SSH private keys from the default agent or key path; ensure key permissions are `0600`.

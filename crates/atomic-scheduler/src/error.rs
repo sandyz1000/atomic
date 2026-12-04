@@ -51,6 +51,11 @@ pub enum SchedulerError {
     #[error(transparent)]
     PartialJobError(#[from] PartialJobError),
 
+    /// TLS is absent on one side, misconfigured, or a peer's identity was rejected. The
+    /// task was not delivered in plaintext.
+    #[error(transparent)]
+    Tls(#[from] atomic_data::tls::TlsError),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

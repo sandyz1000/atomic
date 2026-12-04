@@ -85,11 +85,19 @@ spec:
               value: {{ $v | quote }}
             {{- end }}
           # Ready means the task port accepts connections, which is what the driver dials.
-          # The startup probe waits for the shuffle server's /health first.
+          # The startup probe waits for the shuffle server's /health first. That endpoint
+          # needs the cluster token and, with TLS, a client certificate, which a kubelet
+          # httpGet cannot present, so with either enabled the probe is a plain connect to
+          # the task port instead.
           startupProbe:
+            {{- if or .Values.auth.enabled .Values.tls.enabled }}
+            tcpSocket:
+              port: task
+            {{- else }}
             httpGet:
               path: /health
               port: shuffle
+            {{- end }}
             periodSeconds: 2
             failureThreshold: 30
           readinessProbe:

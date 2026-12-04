@@ -49,6 +49,10 @@ pub enum ComputeError {
     #[error("worker handshake failed: {0}")]
     WorkerHandshake(String),
 
+    /// TLS is absent on one side, misconfigured, or a peer's identity was rejected.
+    #[error(transparent)]
+    Tls(#[from] atomic_data::tls::TlsError),
+
     #[error("failure while downcasting an object to a concrete type: {0}")]
     DowncastFailure(&'static str),
 

@@ -4,13 +4,21 @@
 //! `atomic-compute`), reads a little-endian `u32` length and then a JSON `SignalEnvelope`.
 //! The envelope's token must match the cluster auth token when one is configured; a
 //! rejected signal is dropped silently, so success is confirmed by watching the port close.
+//!
+//! When the cluster runs mutual TLS the signal port requires it as well: pass the CA
+//! certificate, a client certificate and its key (`--tls-ca-cert`, `--tls-cert`,
+//! `--tls-key`, or the `ATOMIC_TLS_*` variables). The signal then travels over TLS and is
+//! never sent in plaintext; a worker that requires TLS when none is configured is reported
+//! as such. The token is still required whenever the cluster sets one.
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use atomic_data::tls::{TlsContext, TlsError, TlsFiles, looks_like_tls_record};
+use clap::Args;
 use serde::Serialize;
 
 use crate::Result;
@@ -20,10 +28,53 @@ use crate::cluster::ClusterConfig;
 pub(crate) const SIGNAL_PORT_OFFSET: u16 = 10;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long to wait for a TLS alert after sending a plaintext signal.
+const TLS_SNIFF_TIMEOUT: Duration = Duration::from_millis(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Mutual-TLS identity for talking to a TLS-enabled cluster. All three paths or none.
+#[derive(Args, Debug, Default)]
+pub(crate) struct TlsArgs {
+    /// Cluster CA certificate (PEM). Requires `--tls-cert` and `--tls-key`.
+    #[arg(long, env = "ATOMIC_TLS_CA_CERT")]
+    pub(crate) tls_ca_cert: Option<PathBuf>,
+    /// Client certificate (PEM) signed by the cluster CA.
+    #[arg(long, env = "ATOMIC_TLS_CERT")]
+    pub(crate) tls_cert: Option<PathBuf>,
+    /// Private key (PEM) for the client certificate.
+    #[arg(long, env = "ATOMIC_TLS_KEY")]
+    pub(crate) tls_key: Option<PathBuf>,
+    /// Shared DNS name the workers' certificates carry; verified instead of the worker
+    /// address.
+    #[arg(long, env = "ATOMIC_TLS_SERVER_NAME")]
+    pub(crate) tls_server_name: Option<String>,
+}
+
+impl TlsArgs {
+    /// The TLS identity these arguments describe, or `None` when TLS is not requested.
+    pub(crate) fn context(self) -> Result<Option<TlsContext>, StopError> {
+        let files = match (self.tls_ca_cert, self.tls_cert, self.tls_key) {
+            (None, None, None) if self.tls_server_name.is_none() => return Ok(None),
+            (Some(ca_cert), Some(cert), Some(key)) => TlsFiles {
+                ca_cert,
+                cert,
+                key,
+                server_name: self.tls_server_name,
+            },
+            _ => return Err(StopError::PartialTls),
+        };
+        Ok(Some(TlsContext::from_files(&files)?))
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StopError {
+    #[error("TLS needs --tls-ca-cert, --tls-cert and --tls-key together")]
+    PartialTls,
+
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+
     #[error("cannot resolve worker address '{address}': {source}")]
     Resolve {
         address: String,
@@ -51,7 +102,10 @@ pub(crate) enum StopError {
         source: std::io::Error,
     },
 
-    #[error("signal delivered but {addr} still listens after {waited:?}; check the auth token")]
+    #[error(
+        "signal delivered but {addr} still listens after {waited:?}; \
+         check the auth token and the TLS settings"
+    )]
     StillListening { addr: SocketAddr, waited: Duration },
 
     #[error("failed to encode shutdown signal: {0}")]
@@ -98,24 +152,20 @@ pub(crate) fn signal_addr(address: &str) -> Result<SocketAddr, StopError> {
 
 /// Send a graceful-shutdown signal to the worker at `address` (its task `host:port`) and
 /// wait up to `wait` for its signal port to close.
+///
+/// With `tls` the signal travels over mutual TLS, and the worker's certificate is verified
+/// against the cluster CA and against the host in `address` (or the configured shared
+/// name). Without it the signal is plaintext, and a worker that requires TLS is reported
+/// as [`TlsError::PeerRequiresTls`].
 pub(crate) fn stop_worker(
     address: &str,
     token: Option<&str>,
     wait: Duration,
+    tls: Option<&TlsContext>,
 ) -> Result<(), StopError> {
     let addr = signal_addr(address)?;
     let frame = shutdown_frame(token)?;
-
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
-        .map_err(|source| StopError::Connect { addr, source })?;
-    stream
-        .set_write_timeout(Some(CONNECT_TIMEOUT))
-        .map_err(|source| StopError::Send { addr, source })?;
-    stream
-        .write_all(&frame)
-        .and_then(|()| stream.flush())
-        .map_err(|source| StopError::Send { addr, source })?;
-    drop(stream);
+    send_frame(address, addr, &frame, tls)?;
 
     let deadline = Instant::now() + wait;
     loop {
@@ -129,6 +179,61 @@ pub(crate) fn stop_worker(
     }
 }
 
+fn send_frame(
+    address: &str,
+    addr: SocketAddr,
+    frame: &[u8],
+    tls: Option<&TlsContext>,
+) -> Result<(), StopError> {
+    let send_err = |source| StopError::Send { addr, source };
+    match tls {
+        Some(tls) => {
+            let host = host_of(address);
+            let mut stream = tls.connect_blocking(host, addr, CONNECT_TIMEOUT)?;
+            stream
+                .write_all(frame)
+                .and_then(|()| stream.flush())
+                .map_err(send_err)
+        }
+        None => {
+            let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+                .map_err(|source| StopError::Connect { addr, source })?;
+            stream
+                .set_write_timeout(Some(CONNECT_TIMEOUT))
+                .map_err(send_err)?;
+            stream
+                .write_all(frame)
+                .and_then(|()| stream.flush())
+                .map_err(send_err)?;
+            refuse_tls_reply(&stream, addr)
+        }
+    }
+}
+
+/// A TLS-only worker answers a plaintext signal with a TLS alert; report that instead of
+/// leaving the caller to guess why the port never closed.
+fn refuse_tls_reply(stream: &TcpStream, addr: SocketAddr) -> Result<(), StopError> {
+    let mut head = [0_u8; 3];
+    stream
+        .set_read_timeout(Some(TLS_SNIFF_TIMEOUT))
+        .map_err(|source| StopError::Send { addr, source })?;
+    match stream.peek(&mut head) {
+        Ok(n) if n == head.len() && looks_like_tls_record(&head) => {
+            Err(TlsError::PeerRequiresTls {
+                peer: addr.to_string(),
+            }
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The host part of a `host:port` address, brackets removed from an IPv6 literal.
+fn host_of(address: &str) -> &str {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
 /// Result of stopping a set of workers: who stopped and who did not.
 pub(crate) struct StopOutcome {
     pub(crate) stopped: Vec<String>,
@@ -137,13 +242,18 @@ pub(crate) struct StopOutcome {
 
 /// Stop every worker, printing one line per host. Never aborts early: each host reports
 /// its own success or failure.
-pub(crate) fn stop_all(addresses: &[String], token: Option<&str>, wait: Duration) -> StopOutcome {
+pub(crate) fn stop_all(
+    addresses: &[String],
+    token: Option<&str>,
+    wait: Duration,
+    tls: Option<&TlsContext>,
+) -> StopOutcome {
     let mut outcome = StopOutcome {
         stopped: Vec::new(),
         failed: Vec::new(),
     };
     for address in addresses {
-        match stop_worker(address, token, wait) {
+        match stop_worker(address, token, wait, tls) {
             Ok(()) => {
                 println!("  {address}: stopped");
                 outcome.stopped.push(address.clone());
@@ -167,6 +277,10 @@ pub(crate) fn record_outcome(config_path: &Path, outcome: &StopOutcome) -> Resul
         .without_workers(&outcome.stopped)
         .save_to(config_path)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/pki.rs"]
+mod pki;
 
 #[cfg(test)]
 mod tests {
@@ -274,7 +388,13 @@ mod tests {
     #[test]
     fn test_stop_delivers_token() {
         let fake = FakeSignalListener::start(Some("s3cret"));
-        stop_worker(&fake.task_addr, Some("s3cret"), Duration::from_secs(3)).unwrap();
+        stop_worker(
+            &fake.task_addr,
+            Some("s3cret"),
+            Duration::from_secs(3),
+            None,
+        )
+        .unwrap();
         let seen = fake.finish();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].token.as_deref(), Some("s3cret"));
@@ -283,15 +403,20 @@ mod tests {
     #[test]
     fn test_stop_no_auth() {
         let fake = FakeSignalListener::start(None);
-        stop_worker(&fake.task_addr, None, Duration::from_secs(3)).unwrap();
+        stop_worker(&fake.task_addr, None, Duration::from_secs(3), None).unwrap();
         fake.finish();
     }
 
     #[test]
     fn test_bad_token_reported() {
         let fake = FakeSignalListener::start(Some("right"));
-        let err =
-            stop_worker(&fake.task_addr, Some("wrong"), Duration::from_millis(400)).unwrap_err();
+        let err = stop_worker(
+            &fake.task_addr,
+            Some("wrong"),
+            Duration::from_millis(400),
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, StopError::StillListening { .. }), "{err}");
         fake.finish();
     }
@@ -320,7 +445,7 @@ mod tests {
         );
         let addrs = vec![a.task_addr.clone(), b.task_addr.clone()];
         let (_dir, path) = record_with(&[&addrs[0], &addrs[1]]);
-        let outcome = stop_all(&addrs, None, Duration::from_secs(3));
+        let outcome = stop_all(&addrs, None, Duration::from_secs(3), None);
         assert!(outcome.failed.is_empty());
         record_outcome(&path, &outcome).unwrap();
         assert!(ClusterConfig::load_from(&path).unwrap().workers.is_empty());
@@ -334,7 +459,7 @@ mod tests {
         let strict = FakeSignalListener::start(Some("right"));
         let addrs = vec![good.task_addr.clone(), strict.task_addr.clone()];
         let (_dir, path) = record_with(&[&addrs[0], &addrs[1]]);
-        let outcome = stop_all(&addrs, None, Duration::from_millis(400));
+        let outcome = stop_all(&addrs, None, Duration::from_millis(400), None);
         assert_eq!(outcome.stopped, vec![addrs[0].clone()]);
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].0, addrs[1]);
@@ -348,10 +473,157 @@ mod tests {
     fn test_unreachable_worker() {
         let fake = FakeSignalListener::start(None);
         let addr = fake.task_addr.clone();
-        stop_worker(&addr, None, Duration::from_secs(3)).unwrap();
+        stop_worker(&addr, None, Duration::from_secs(3), None).unwrap();
         fake.finish();
         // The listener is gone now, so a second stop cannot connect.
-        let err = stop_worker(&addr, None, Duration::from_millis(100)).unwrap_err();
+        let err = stop_worker(&addr, None, Duration::from_millis(100), None).unwrap_err();
         assert!(matches!(err, StopError::Connect { .. }), "{err}");
+    }
+
+    use super::pki;
+    use atomic_compute::executor::Executor;
+
+    const CLUSTER_TOKEN: &str = "cluster-secret";
+
+    /// The token is process-global, so every Executor-backed test shares one.
+    fn use_token() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| atomic_data::env::set_auth_token(CLUSTER_TOKEN.to_string()));
+    }
+
+    /// A real in-process worker whose task and signal ports require TLS.
+    struct TlsWorker {
+        task_addr: String,
+        handle: JoinHandle<atomic_compute::error::ComputeResult<Signal>>,
+    }
+
+    impl TlsWorker {
+        fn start(files: Option<&atomic_data::tls::TlsFiles>) -> Self {
+            use_token();
+            let port = loop {
+                let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = probe.local_addr().unwrap().port();
+                drop(probe);
+                if port < u16::MAX - SIGNAL_PORT_OFFSET
+                    && TcpListener::bind(("127.0.0.1", port + SIGNAL_PORT_OFFSET)).is_ok()
+                {
+                    break port;
+                }
+            };
+            let mut executor = Executor::new(port, 2);
+            if let Some(files) = files {
+                let tls = TlsContext::from_files(files).unwrap();
+                executor = executor.with_tls(Arc::new(tls));
+            }
+            let executor = Arc::new(executor);
+            let handle = thread::spawn(move || executor.worker());
+            let signal = ("127.0.0.1", port + SIGNAL_PORT_OFFSET);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while TcpStream::connect(signal).is_err() {
+                assert!(Instant::now() < deadline, "worker never started");
+                sleep(Duration::from_millis(20));
+            }
+            Self {
+                task_addr: format!("127.0.0.1:{port}"),
+                handle,
+            }
+        }
+    }
+
+    #[test]
+    fn test_stop_mtls() {
+        let pki = pki::LoopbackPki::new();
+        let worker = TlsWorker::start(Some(&pki.node("worker")));
+        let operator = TlsContext::from_files(&pki.node("operator")).unwrap();
+        stop_worker(
+            &worker.task_addr,
+            Some(CLUSTER_TOKEN),
+            Duration::from_secs(10),
+            Some(&operator),
+        )
+        .unwrap();
+        worker.handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_stop_mtls_token() {
+        let pki = pki::LoopbackPki::new();
+        let worker = TlsWorker::start(Some(&pki.node("worker")));
+        let operator = TlsContext::from_files(&pki.node("operator")).unwrap();
+        // Valid certificate, wrong or missing token: the worker keeps running.
+        for token in [Some("wrong"), None] {
+            let err = stop_worker(
+                &worker.task_addr,
+                token,
+                Duration::from_millis(300),
+                Some(&operator),
+            )
+            .unwrap_err();
+            assert!(matches!(err, StopError::StillListening { .. }), "{err}");
+        }
+        assert!(!worker.handle.is_finished());
+    }
+
+    #[test]
+    fn test_stop_plain_refused() {
+        let pki = pki::LoopbackPki::new();
+        let worker = TlsWorker::start(Some(&pki.node("worker")));
+        let err = stop_worker(
+            &worker.task_addr,
+            Some(CLUSTER_TOKEN),
+            Duration::from_millis(300),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StopError::Tls(TlsError::PeerRequiresTls { .. })),
+            "{err}"
+        );
+        assert!(!worker.handle.is_finished());
+    }
+
+    #[test]
+    fn test_stop_foreign_cert() {
+        let pki = pki::LoopbackPki::new();
+        let worker = TlsWorker::start(Some(&pki.node("worker")));
+        let other = pki::Ca::new("other-ca");
+        let foreign = TlsContext::from_files(&pki.node_from(&other, "foreign")).unwrap();
+        let outcome = stop_worker(
+            &worker.task_addr,
+            None,
+            Duration::from_millis(500),
+            Some(&foreign),
+        );
+        assert!(outcome.is_err());
+        assert!(!worker.handle.is_finished());
+    }
+
+    #[test]
+    fn test_stop_plain_worker() {
+        let pki = pki::LoopbackPki::new();
+        let worker = TlsWorker::start(None);
+        let operator = TlsContext::from_files(&pki.node("operator")).unwrap();
+        let err = stop_worker(
+            &worker.task_addr,
+            None,
+            Duration::from_millis(500),
+            Some(&operator),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, StopError::Tls(_) | StopError::Send { .. }),
+            "{err}"
+        );
+        assert!(!worker.handle.is_finished());
+    }
+
+    #[test]
+    fn test_partial_tls_args() {
+        let args = TlsArgs {
+            tls_cert: Some(PathBuf::from("/t/cert.pem")),
+            ..TlsArgs::default()
+        };
+        assert!(matches!(args.context(), Err(StopError::PartialTls)));
+        assert!(TlsArgs::default().context().unwrap().is_none());
     }
 }

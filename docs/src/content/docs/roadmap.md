@@ -35,7 +35,6 @@ Capabilities that may be built. None is committed.
   supersteps.
 - **Checkpointing for session windows, joins, deduplication and map-groups queries** in
   structured streaming. They return `CheckpointUnsupported` today.
-- **TLS on the driver's task-dispatch connection.**
 - **Web dashboard** for job and stage timelines. Prometheus plus Grafana is the current
   recommendation.
 - **Kinesis source, GCS and Azure Blob connectors.**

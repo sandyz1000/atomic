@@ -106,17 +106,63 @@ Cause. The shuffle is registered, but no map output arrived within
 Fix. Check that the map stage's workers are alive. Raise the variable if map stages
 legitimately take longer than the wait.
 
-## TLS on the task port
+## TLS
 
-Symptom. The worker logs `TLS handshake failed`, or the driver cannot complete a task
-exchange with a worker that has TLS configured.
+Every TLS failure names the peer and says which side lacks TLS or which certificate was
+refused. The settings are in [Configuration](/guides/configuration/#tls).
 
-Cause. A worker with `ATOMIC_TLS_*` set wraps its task port in TLS, and the driver's
-task client connects over plain TCP.
+### `requires TLS but this process has no TLS configuration`
 
-Fix. Do not set `ATOMIC_TLS_*` on workers that receive driver tasks until the driver
-dispatch path supports TLS. Shuffle HTTP is the part TLS protects today; see
-[Configuration](/guides/configuration/#tls).
+Symptom. The driver fails at startup with that message, or `atomic stop` reports it, and
+the worker logs `refused ...: does not speak TLS but TLS is configured here` or `closed the
+connection during the TLS handshake`.
+
+Cause. The worker has `ATOMIC_TLS_*` set and this process does not. The driver stops before
+it sends a task and does not register the worker.
+
+Fix. Set `ATOMIC_TLS_CA_CERT`, `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` on the driver (or
+`--tls-*` on `atomic stop`), or remove them from the workers.
+
+### `does not speak TLS but TLS is configured here`
+
+Symptom. A process with TLS configured fails to reach a peer with that message, or a shuffle
+fetch fails with `refusing a plaintext connection to http://...`.
+
+Cause. The peer has no TLS configuration. A process with TLS never falls back to plaintext.
+
+Fix. Configure TLS on the peer, or remove it here. Every process of the cluster must agree.
+
+### `the certificate of <peer> was not accepted`
+
+Symptom. The handshake fails with a reason such as `UnknownIssuer` or `BadSignature`,
+`ExpiredContext`, or `NotValidForNameContext`.
+
+Cause. The peer's certificate was not signed by the CA this process trusts, has expired, or
+is not valid for the address dialled. `NotValidForNameContext` lists the name expected and
+the names the certificate presented; the expected IP address is missing from its subject
+alternative names.
+
+Fix. Reissue the certificate with the right address, or give every node certificate one shared
+name and set `ATOMIC_TLS_SERVER_NAME` to it. Check validity with
+`openssl x509 -in cert.pem -noout -dates -ext subjectAltName`.
+
+### `rejected this process's TLS identity`
+
+Symptom. The connection is accepted and then closed with a TLS alert such as `UnknownCA`,
+`CertificateExpired` or `DecryptError`. The worker logs the handshake failure.
+
+Cause. The peer refused this process's own certificate: signed by another CA, expired, or
+missing. A server requires a client certificate on every connection.
+
+Fix. Issue this process a certificate from the cluster CA. All nodes, the driver included,
+need `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY`.
+
+### `closed the connection during the TLS handshake`
+
+Symptom. A worker logs this at debug level, often every few seconds.
+
+Cause. A health check or port scanner connected and left without a handshake, such as a
+Kubernetes `tcpSocket` probe. It is harmless.
 
 ## Reproduce a simulated failure
 

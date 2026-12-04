@@ -28,6 +28,12 @@ pub enum ShuffleError {
         server_uri: String,
     },
 
+    /// TLS is misconfigured, absent on one side, or the peer's identity was rejected. Not
+    /// retried and never turned into a lost-map-output recompute: rerunning a map task
+    /// cannot fix a certificate.
+    #[error(transparent)]
+    Tls(#[from] crate::tls::TlsError),
+
     #[error("failed to start shuffle server")]
     FailedToStart,
 
@@ -68,6 +74,9 @@ pub enum NetworkError {
 
     #[error("HTTP error: {0}")]
     HttpError(String),
+
+    #[error(transparent)]
+    Tls(#[from] crate::tls::TlsError),
 
     #[error("map-output master unreachable: {0}")]
     MasterUnreachable(String),

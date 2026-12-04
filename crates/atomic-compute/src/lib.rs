@@ -58,7 +58,7 @@ pub mod registry;
 pub mod runtimes;
 pub mod sandbox;
 pub mod task_traits;
-pub mod tls;
+pub use atomic_data::tls;
 
 // Feature-gate macros (`cfg_x!`/`cfg_not_x!`, item positions only — see that crate's
 // `lib.rs` and the `atomic-rust-standards` skill for the convention and why there's no

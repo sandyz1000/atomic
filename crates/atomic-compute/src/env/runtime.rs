@@ -107,6 +107,13 @@ pub fn init_shuffle(
         atomic_data::env::set_auth_token(token.clone());
     }
 
+    // The same identity secures every listener and dialer in this process, so it is
+    // installed once, next to the token, before anything binds a port or connects.
+    let tls = config.tls_context()?;
+    if let Some(tls) = &tls {
+        atomic_data::env::set_tls(Arc::clone(tls));
+    }
+
     crate::runtimes::code_policy::apply_config(config.allow_code_shipping);
 
     // Install the PipelineTask dispatch hook (see atomic_data::task::PipelineExecutor's doc
@@ -126,7 +133,7 @@ pub fn init_shuffle(
         config.shuffle_port,
         config.log.log_cleanup,
     );
-    apply_tls_config(&mut shuffle_config, config);
+    shuffle_config.tls = tls;
 
     let cache: Arc<dyn atomic_data::shuffle::cache::ShuffleCache> =
         if let Some(threshold) = config.shuffle_spill_threshold {
@@ -161,34 +168,5 @@ pub fn init_shuffle(
     atomic_data::env::set_shuffle_server_uri(uri.clone());
     log::info!("shuffle service started at {uri}");
 
-    // When TLS is active, build and store a client-side TLS connector so that
-    // ShuffleFetcher can fetch from https:// shuffle server URIs.
-    set_tls_connector(&shuffle_config, config);
-
     Ok(())
-}
-
-fn apply_tls_config(shuffle_config: &mut ShuffleConfig, config: &super::Config) {
-    shuffle_config.tls_cert = config.tls_cert.clone();
-    shuffle_config.tls_key = config.tls_key.clone();
-    shuffle_config.tls_ca = config.tls_ca_cert.clone();
-}
-
-fn set_tls_connector(shuffle_config: &ShuffleConfig, config: &super::Config) {
-    if !shuffle_config.tls_enabled() {
-        return;
-    }
-    let (Some(cert), Some(key), Some(ca)) =
-        (&config.tls_cert, &config.tls_key, &config.tls_ca_cert)
-    else {
-        return;
-    };
-    use crate::tls::{TlsConnector, make_client_config};
-    match make_client_config(cert, key, ca) {
-        Ok(client_cfg) => {
-            let connector = Arc::new(TlsConnector::from(client_cfg));
-            atomic_data::env::set_shuffle_tls_connector(connector);
-        }
-        Err(e) => log::warn!("Failed to build shuffle TLS connector: {e}"),
-    }
 }

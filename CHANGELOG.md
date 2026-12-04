@@ -36,6 +36,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adds a `NetworkPolicy` and a `PodDisruptionBudget`. The default image is a distroless
   non-root image.
 - `SECURITY.md` has a threat model and the beta version policy.
+- Mutual TLS now covers every connection in a cluster, not only shuffle: the driver dials
+  workers over TLS for task dispatch, the capability handshake and the heartbeat probe; the
+  worker signal port (`Context::stop()` and `atomic stop`), the map-output tracker and the
+  worker-registration endpoint require TLS too. Servers require a client certificate signed
+  by the cluster CA; clients verify the server certificate against the CA and the address
+  they dial, or the shared name in the new `ATOMIC_TLS_SERVER_NAME`. Once TLS is configured
+  nothing falls back to plaintext: a plaintext peer, an `http://` shuffle URI, or a peer that
+  requires TLS when this process has none fails with a typed `TlsError`, and no task or
+  token is sent before the handshake.
+- Fixed the worker's task port being served with the CA certificate as its own certificate
+  when `ATOMIC_TLS_*` was set. The shuffle server's startup status check now uses TLS and the
+  cluster token like any other client.
+- `Config::local()`, `Config::distributed_driver()`, `Config::worker()` and
+  `Config::from_env()` all read `ATOMIC_TLS_CA_CERT`, `ATOMIC_TLS_CERT`, `ATOMIC_TLS_KEY` and
+  `ATOMIC_TLS_SERVER_NAME`, so `AtomicApp::build()` honours them (it ignored them before, so
+  the Helm chart's `tls.enabled` had no effect on the Rust app image). `Config::validate()`
+  rejects a partial set, an unreadable or mismatched certificate, and a server name without
+  the paths; `start_worker` now validates. `atomic stop` takes `--tls-ca-cert`, `--tls-cert`,
+  `--tls-key` and `--tls-server-name`.
+- The Helm chart sets the TLS environment for the driver and every worker, adds
+  `tls.serverName`, passes it to per-job pods, and uses a task-port startup probe when the
+  token or TLS is on. The chart's `ATOMIC_SHUFFLE_PORT` is now `ATOMIC_SHUFFLE_SERVICE_PORT`,
+  which `Config` reads.
+- `scripts/gen_test_certs.sh` creates a CA and per-node certificates for a test cluster.
 
 ### Correctness
 

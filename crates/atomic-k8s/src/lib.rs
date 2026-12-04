@@ -30,7 +30,7 @@ pub use pod_spec::{ALLOC_ID_LABEL, DriverOwner, ROLE_LABEL};
 use pod_spec::{PodTemplate, build_pod, ready_ip};
 pub use security::{
     AUTH_SECRET_ENV, AUTH_SECRET_KEY_ENV, DEFAULT_AUTH_SECRET_KEY, SecretKeyRef, TLS_SECRET_ENV,
-    WorkerSecurity,
+    TLS_SERVER_NAME_ENV, WorkerSecurity,
 };
 
 /// Convert a plain env map into Kubernetes `EnvVar`s (no `valueFrom` support).

@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::distributed::{WireDecode, WireEncode};
 use crate::shuffle::error::NetworkError;
 use crate::shuffle::map_output_server::{MapOutputServerHandle, spawn_shuffling_server};
+use crate::tls::TlsContext;
 use dashmap::{DashMap, DashSet};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -40,6 +41,9 @@ pub struct MapOutputTracker {
     /// Queried by `ShuffledRdd::number_of_splits()` and `ShuffleFetcher::fetch`.
     pub coalesced_parts: Arc<DashMap<usize, usize>>,
     server_handle: Arc<Mutex<Option<MapOutputServerHandle>>>,
+    /// Mutual-TLS identity for the tracker server and client. `None` falls back to the
+    /// process-wide identity ([`crate::env::get_tls`]); with neither the tracker is plaintext.
+    tls: Option<Arc<TlsContext>>,
 }
 
 // Only master_addr doesn't have a default.
@@ -53,12 +57,23 @@ impl Default for MapOutputTracker {
             master_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0),
             coalesced_parts: Arc::new(DashMap::new()),
             server_handle: Arc::new(Mutex::new(None)),
+            tls: None,
         }
     }
 }
 
 impl MapOutputTracker {
     pub fn new(is_master: bool, master_addr: SocketAddr) -> Self {
+        Self::new_with_tls(is_master, master_addr, None)
+    }
+
+    /// Like [`new`](Self::new) with an explicit mutual-TLS identity for the server (master)
+    /// or client (every other process).
+    pub fn new_with_tls(
+        is_master: bool,
+        master_addr: SocketAddr,
+        tls: Option<Arc<TlsContext>>,
+    ) -> Self {
         let output_tracker = MapOutputTracker {
             is_master,
             map_output_uris: Arc::new(DashMap::new()),
@@ -67,6 +82,7 @@ impl MapOutputTracker {
             master_addr,
             coalesced_parts: Arc::new(DashMap::new()),
             server_handle: Arc::new(Mutex::new(None)),
+            tls,
         };
         output_tracker.server();
         output_tracker
@@ -117,22 +133,10 @@ impl MapOutputTracker {
             }
         };
 
-        let io = TokioIo::new(stream);
-
-        // Handshake and establish HTTP connection
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(NetworkError::from)?;
-
-        // Spawn connection task
-        tokio::spawn(async move {
-            if let Err(err) = conn.await {
-                log::error!("Connection failed: {:?}", err);
-            }
-        });
-
-        // Build HTTP request
-        let uri: hyper::Uri = format!("http://{}/shuffle", self.master_addr)
+        let tls = self.tls.clone().or_else(crate::env::get_tls);
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let peer = self.master_addr.to_string();
+        let uri: hyper::Uri = format!("{scheme}://{peer}/shuffle")
             .parse()
             .map_err(NetworkError::from)?;
 
@@ -147,8 +151,16 @@ impl MapOutputTracker {
             .body(Full::new(Bytes::from(shuffle_id_bytes)))
             .map_err(NetworkError::from)?;
 
-        // Send request
-        let resp = sender.send_request(req).await.map_err(NetworkError::from)?;
+        let resp = match tls {
+            Some(tls) => {
+                let tls_stream = tls
+                    .connect(&self.master_addr.ip().to_string(), stream)
+                    .await
+                    .map_err(NetworkError::from)?;
+                Self::send(TokioIo::new(tls_stream), req, &peer).await?
+            }
+            None => Self::send(TokioIo::new(stream), req, &peer).await?,
+        };
 
         // Check status
         if resp.status() != hyper::StatusCode::OK {
@@ -182,12 +194,41 @@ impl MapOutputTracker {
             .collect())
     }
 
+    /// One request over a fresh connection; a TLS failure hidden in the error chain (the
+    /// master rejected this process's identity, or is not speaking TLS) becomes typed.
+    async fn send<IO>(
+        io: TokioIo<IO>,
+        req: hyper::Request<Full<Bytes>>,
+        peer: &str,
+    ) -> Result<hyper::Response<hyper::body::Incoming>>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let to_error = |e: hyper::Error| match crate::tls::classify_chain(peer, &e) {
+            Some(tls) => NetworkError::from(tls),
+            None => NetworkError::from(e),
+        };
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(to_error)?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                log::error!("Connection failed: {:?}", err);
+            }
+        });
+        Ok(sender.send_request(req).await.map_err(to_error)?)
+    }
+
     fn server(&self) {
         if !self.is_master {
             return;
         }
         log::debug!("map output tracker server starting");
-        let handle = spawn_shuffling_server(self.master_addr, self.map_output_uris.clone());
+        let handle = spawn_shuffling_server(
+            self.master_addr,
+            self.map_output_uris.clone(),
+            self.tls.clone().or_else(crate::env::get_tls),
+        );
         *self.server_handle.lock() = Some(handle);
     }
 

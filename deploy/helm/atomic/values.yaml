@@ -90,12 +90,22 @@ auth:
   # set `token` or `existingSecret` there so the token stays stable).
   token: ""
 
-# mTLS between driver and workers (built into the image; no feature flag). When enabled,
-# the Secret `secretName` (keys ca.crt, tls.crt, tls.key) is mounted read-only at
-# /etc/atomic/tls and the ATOMIC_TLS_* paths are set. The Secret must already exist.
+# Mutual TLS on every connection in the cluster (built into the image; no feature flag):
+# driver-to-worker tasks and handshake, the signal port, worker-to-worker shuffle, the
+# map-output tracker and worker registration. When enabled, the Secret `secretName` (keys
+# ca.crt, tls.crt, tls.key) is mounted read-only at /etc/atomic/tls in the driver and the
+# workers, and ATOMIC_TLS_CA_CERT / ATOMIC_TLS_CERT / ATOMIC_TLS_KEY are set for both. The
+# Secret must already exist. The Prometheus /metrics endpoint stays plaintext.
+#
+# Every certificate must be valid for server and client use. Clients verify the server's
+# certificate against the address they dial, and pod IPs are not known when a Secret is
+# issued, so a Secret shared by all pods needs `serverName`: a DNS name every certificate
+# carries as a subject alternative name. Leave it empty only when each pod has its own
+# certificate naming its IP.
 tls:
   enabled: false
   secretName: ""
+  serverName: ""
 
 # Prometheus scrape annotations on worker pods.
 metrics:

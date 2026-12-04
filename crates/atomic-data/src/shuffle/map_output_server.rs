@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::distributed::{WireDecode, WireEncode};
+use crate::tls::TlsContext;
 use dashmap::DashMap;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
@@ -11,6 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
@@ -59,6 +61,7 @@ impl MapOutputServerHandle {
 pub(crate) fn spawn_shuffling_server(
     master_addr: SocketAddr,
     map_output_uris: ServerUris,
+    tls: Option<Arc<TlsContext>>,
 ) -> MapOutputServerHandle {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -77,6 +80,7 @@ pub(crate) fn spawn_shuffling_server(
         let mut server = Listener {
             listener,
             map_output_uris,
+            tls,
             limit_connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             notify_shutdown,
             shutdown_complete_tx,
@@ -113,6 +117,7 @@ pub(crate) fn spawn_shuffling_server(
 struct Listener {
     listener: TcpListener,
     map_output_uris: ServerUris,
+    tls: Option<Arc<TlsContext>>,
     limit_connections: Arc<Semaphore>,
     notify_shutdown: broadcast::Sender<()>,
     shutdown_complete_tx: mpsc::Sender<()>,
@@ -128,17 +133,32 @@ impl Listener {
                 .await
                 .expect("connection semaphore closed unexpectedly");
 
-            let stream = self.accept().await?;
+            let (stream, peer) = self.accept().await?;
 
-            let mut handler = Handler {
-                stream,
-                map_output_uris: self.map_output_uris.clone(),
-                shutdown: Shutdown::new(self.notify_shutdown.subscribe()),
-                _shutdown_complete: self.shutdown_complete_tx.clone(),
-            };
-
+            let map_output_uris = self.map_output_uris.clone();
+            let shutdown = Shutdown::new(self.notify_shutdown.subscribe());
+            let shutdown_complete = self.shutdown_complete_tx.clone();
+            let tls = self.tls.clone();
             tokio::spawn(async move {
-                if let Err(err) = handler.run().await {
+                let result = match tls {
+                    Some(tls) => match tls.accept(&peer.to_string(), stream).await {
+                        Ok(stream) => {
+                            Handler::new(stream, map_output_uris, shutdown, shutdown_complete)
+                                .run()
+                                .await
+                        }
+                        Err(e) => {
+                            e.log_refused("map output server");
+                            Ok(())
+                        }
+                    },
+                    None => {
+                        Handler::new(stream, map_output_uris, shutdown, shutdown_complete)
+                            .run()
+                            .await
+                    }
+                };
+                if let Err(err) = result {
                     log::error!("map output handler error: {err}");
                 }
                 drop(permit);
@@ -146,12 +166,12 @@ impl Listener {
         }
     }
 
-    async fn accept(&mut self) -> std::io::Result<TcpStream> {
+    async fn accept(&mut self) -> std::io::Result<(TcpStream, SocketAddr)> {
         let mut backoff = 1;
 
         loop {
             match self.listener.accept().await {
-                Ok((stream, _)) => return Ok(stream),
+                Ok(accepted) => return Ok(accepted),
                 Err(err) => {
                     if backoff > MAX_BACKOFF_SECS {
                         return Err(err);
@@ -190,15 +210,32 @@ impl Shutdown {
 }
 
 #[derive(Debug)]
-struct Handler {
-    stream: TcpStream,
+struct Handler<S> {
+    stream: S,
     map_output_uris: ServerUris,
     shutdown: Shutdown,
     _shutdown_complete: mpsc::Sender<()>,
 }
 
-impl Handler {
-    async fn run(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+impl<S> Handler<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    fn new(
+        stream: S,
+        map_output_uris: ServerUris,
+        shutdown: Shutdown,
+        shutdown_complete: mpsc::Sender<()>,
+    ) -> Self {
+        Self {
+            stream,
+            map_output_uris,
+            shutdown,
+            _shutdown_complete: shutdown_complete,
+        }
+    }
+
+    async fn run(mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let io = TokioIo::new(&mut self.stream);
         let uris = self.map_output_uris.clone();
 

@@ -25,6 +25,33 @@ fn env_opt<T: std::str::FromStr>(suffix: &str) -> Option<T> {
         .and_then(|s| s.parse().ok())
 }
 
+/// The `ATOMIC_TLS_*` settings, read the same way by every `Config` constructor.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TlsEnv {
+    ca_cert: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    server_name: Option<String>,
+}
+
+impl TlsEnv {
+    fn read() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let get = |suffix: &str| {
+            lookup(&format!("{PREFIX}{suffix}")).filter(|value| !value.trim().is_empty())
+        };
+        Self {
+            ca_cert: get("TLS_CA_CERT").map(PathBuf::from),
+            cert: get("TLS_CERT").map(PathBuf::from),
+            key: get("TLS_KEY").map(PathBuf::from),
+            server_name: get("TLS_SERVER_NAME"),
+        }
+    }
+}
+
 /// Read `ATOMIC_<suffix>` as a flag: `1` or `true` (any case) enable it, anything else
 /// (including unset) leaves it off.
 fn env_flag(suffix: &str) -> bool {
@@ -145,13 +172,28 @@ pub struct Config {
     /// Only used when `heartbeat_interval_secs > 0`.  Default: 2000 ms.
     pub heartbeat_timeout_ms: u64,
     /// Path to the cluster CA certificate (PEM) used for mutual TLS.
-    /// `None` (default) disables TLS — plain TCP is used instead.
-    /// Requires the `tls` feature flag.
+    ///
+    /// The three `tls_*` paths are one setting: all set enables mutual TLS on every
+    /// connection of this process (task port, signal port, shuffle HTTP, map-output tracker,
+    /// worker registration, and every connection this process dials); all unset leaves the
+    /// cluster plaintext; a partial set is rejected by [`Config::validate`]. Every
+    /// constructor ([`Config::local`], [`Config::distributed_driver`], [`Config::worker`],
+    /// [`Config::from_env`]) reads `ATOMIC_TLS_CA_CERT`, `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY`
+    /// (an empty value counts as unset). Precedence, highest first: a field assigned after
+    /// construction (or the matching `--tls-*` flag of `atomic-worker`), then the
+    /// environment variable, then off.
     pub tls_ca_cert: Option<std::path::PathBuf>,
-    /// Path to this process's TLS certificate (PEM). Required when `tls_ca_cert` is set.
+    /// Path to this process's TLS certificate chain (PEM). It must be valid for both server
+    /// and client use, because every process both listens and dials.
     pub tls_cert: Option<std::path::PathBuf>,
-    /// Path to this process's TLS private key (PEM). Required when `tls_ca_cert` is set.
+    /// Path to this process's TLS private key (PEM).
     pub tls_key: Option<std::path::PathBuf>,
+    /// Shared DNS name every node certificate carries as a subject alternative name. When
+    /// set, clients verify server certificates against this name instead of the IP address
+    /// or host name they dialled; useful where addresses are not known when certificates
+    /// are issued (Kubernetes pods). Requires the three `tls_*` paths. Env var:
+    /// `ATOMIC_TLS_SERVER_NAME`. `None` (default) verifies the dialled address.
+    pub tls_server_name: Option<String>,
     /// Shared cluster auth token. When set, worker TCP connections must open with a
     /// matching `Auth` frame and shuffle/registration HTTP requests must carry
     /// `Authorization: Bearer <token>`. Must be identical on the driver and every
@@ -217,6 +259,12 @@ pub enum ConfigError {
     #[error("{name} does not exist or is not a file: {path}")]
     TlsFileMissing { name: String, path: String },
 
+    #[error("tls_server_name requires tls_ca_cert, tls_cert, and tls_key")]
+    TlsServerNameWithoutTls,
+
+    #[error(transparent)]
+    Tls(#[from] atomic_data::tls::TlsError),
+
     #[error("{0} must not be 0")]
     ZeroPort(String),
 
@@ -264,11 +312,12 @@ pub(crate) fn allocator_from_env() -> (AllocatorKind, KubeAllocatorConfig) {
 impl Config {
     /// Local-mode driver: all tasks run in-process on the driver.
     pub fn local() -> Self {
+        let tls = TlsEnv::read();
         Config {
             local_ip: Ipv4Addr::LOCALHOST,
             work_dir: std::env::temp_dir(),
             mode: DeploymentMode::Local,
-            shuffle_port: None,
+            shuffle_port: env_opt::<u16>("SHUFFLE_SERVICE_PORT"),
             workers: vec![],
             worker_dns: None,
             worker: None,
@@ -278,9 +327,10 @@ impl Config {
             coalesce_shuffle_threshold_bytes: 0,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_ms: 2000,
-            tls_ca_cert: None,
-            tls_cert: None,
-            tls_key: None,
+            tls_ca_cert: tls.ca_cert,
+            tls_cert: tls.cert,
+            tls_key: tls.key,
+            tls_server_name: tls.server_name,
             auth_token: std::env::var(format!("{PREFIX}AUTH_TOKEN")).ok(),
             register_port: None,
             sort_shuffle_threshold: None,
@@ -296,11 +346,12 @@ impl Config {
 
     /// Distributed-mode driver: dispatches tasks to the given workers.
     pub fn distributed_driver(local_ip: Ipv4Addr, workers: Vec<SocketAddrV4>) -> Self {
+        let tls = TlsEnv::read();
         Config {
             local_ip,
             work_dir: std::env::temp_dir(),
             mode: DeploymentMode::Distributed,
-            shuffle_port: None,
+            shuffle_port: env_opt::<u16>("SHUFFLE_SERVICE_PORT"),
             workers,
             worker_dns: None,
             worker: None,
@@ -310,9 +361,10 @@ impl Config {
             coalesce_shuffle_threshold_bytes: 0,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_ms: 2000,
-            tls_ca_cert: None,
-            tls_cert: None,
-            tls_key: None,
+            tls_ca_cert: tls.ca_cert,
+            tls_cert: tls.cert,
+            tls_key: tls.key,
+            tls_server_name: tls.server_name,
             auth_token: std::env::var(format!("{PREFIX}AUTH_TOKEN")).ok(),
             register_port: None,
             sort_shuffle_threshold: None,
@@ -328,11 +380,12 @@ impl Config {
 
     /// Distributed-mode worker: listens for tasks on the given port.
     pub fn worker(local_ip: Ipv4Addr, port: u16) -> Self {
+        let tls = TlsEnv::read();
         Config {
             local_ip,
             work_dir: std::env::temp_dir(),
             mode: DeploymentMode::Distributed,
-            shuffle_port: None,
+            shuffle_port: env_opt::<u16>("SHUFFLE_SERVICE_PORT"),
             workers: vec![],
             worker_dns: None,
             worker: Some(WorkerConfig::new(port)),
@@ -342,9 +395,10 @@ impl Config {
             coalesce_shuffle_threshold_bytes: 0,
             heartbeat_interval_secs: 0,
             heartbeat_timeout_ms: 2000,
-            tls_ca_cert: None,
-            tls_cert: None,
-            tls_key: None,
+            tls_ca_cert: tls.ca_cert,
+            tls_cert: tls.cert,
+            tls_key: tls.key,
+            tls_server_name: tls.server_name,
             auth_token: std::env::var(format!("{PREFIX}AUTH_TOKEN")).ok(),
             register_port: None,
             sort_shuffle_threshold: None,
@@ -416,16 +470,6 @@ impl Config {
         let heartbeat_interval_secs = env_opt::<u64>("HEARTBEAT_INTERVAL_SECS").unwrap_or(0);
         let heartbeat_timeout_ms = env_opt::<u64>("HEARTBEAT_TIMEOUT_MS").unwrap_or(2000);
 
-        let tls_ca_cert = std::env::var(format!("{PREFIX}TLS_CA_CERT"))
-            .ok()
-            .map(PathBuf::from);
-        let tls_cert = std::env::var(format!("{PREFIX}TLS_CERT"))
-            .ok()
-            .map(PathBuf::from);
-        let tls_key = std::env::var(format!("{PREFIX}TLS_KEY"))
-            .ok()
-            .map(PathBuf::from);
-
         let auth_token = std::env::var(format!("{PREFIX}AUTH_TOKEN")).ok();
 
         let register_port = env_opt::<u16>("REGISTER_PORT");
@@ -445,6 +489,7 @@ impl Config {
             env_opt::<bool>("ALLOW_UNVERSIONED_WORKERS").unwrap_or(false);
         let allow_code_shipping = env_flag("ALLOW_CODE_SHIPPING");
 
+        let tls = TlsEnv::read();
         // In env-var mode, workers come from hosts.conf — resolved by the caller.
         Ok(Config {
             local_ip,
@@ -463,9 +508,10 @@ impl Config {
             coalesce_shuffle_threshold_bytes,
             heartbeat_interval_secs,
             heartbeat_timeout_ms,
-            tls_ca_cert,
-            tls_cert,
-            tls_key,
+            tls_ca_cert: tls.ca_cert,
+            tls_cert: tls.cert,
+            tls_key: tls.key,
+            tls_server_name: tls.server_name,
             auth_token,
             register_port,
             sort_shuffle_threshold,
@@ -477,6 +523,50 @@ impl Config {
             allow_unversioned_workers,
             allow_code_shipping,
         })
+    }
+
+    /// Enable mutual TLS with the given CA certificate, node certificate and key.
+    pub fn with_tls(
+        mut self,
+        ca_cert: impl Into<PathBuf>,
+        cert: impl Into<PathBuf>,
+        key: impl Into<PathBuf>,
+    ) -> Self {
+        self.tls_ca_cert = Some(ca_cert.into());
+        self.tls_cert = Some(cert.into());
+        self.tls_key = Some(key.into());
+        self
+    }
+
+    /// Verify server certificates against `name` instead of the dialled address.
+    pub fn with_tls_server_name(mut self, name: impl Into<String>) -> Self {
+        self.tls_server_name = Some(name.into());
+        self
+    }
+
+    /// The TLS files, when all three paths are set.
+    pub fn tls_files(&self) -> Option<atomic_data::tls::TlsFiles> {
+        Some(atomic_data::tls::TlsFiles {
+            ca_cert: self.tls_ca_cert.clone()?,
+            cert: self.tls_cert.clone()?,
+            key: self.tls_key.clone()?,
+            server_name: self.tls_server_name.clone(),
+        })
+    }
+
+    /// Build this process's TLS identity: `None` when TLS is off.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::Tls`] when a file is unreadable or the key does not match the
+    /// certificate.
+    pub fn tls_context(
+        &self,
+    ) -> Result<Option<std::sync::Arc<atomic_data::tls::TlsContext>>, ConfigError> {
+        self.tls_files()
+            .map(|files| atomic_data::tls::TlsContext::from_files(&files).map(std::sync::Arc::new))
+            .transpose()
+            .map_err(ConfigError::from)
     }
 
     /// Allow or refuse Python and JavaScript steps on this process.
@@ -554,6 +644,13 @@ impl Config {
                 });
             }
         }
+
+        if self.tls_server_name.is_some() && tls_set.is_empty() {
+            return Err(ConfigError::TlsServerNameWithoutTls);
+        }
+        // Load the certificates now so an unreadable or mismatched identity stops the
+        // process at startup rather than at the first connection.
+        self.tls_context()?;
 
         for (name, port) in [
             ("shuffle_port", self.shuffle_port),
@@ -658,6 +755,58 @@ mod config_validate_tests {
         config.tls_cert = Some(PathBuf::from("/nonexistent/cert.pem"));
         config.tls_key = Some(PathBuf::from("/nonexistent/key.pem"));
         assert!(config.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod tls_env_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn lookup(pairs: &[(&str, &str)]) -> TlsEnv {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        TlsEnv::from_lookup(|name| map.get(name).cloned())
+    }
+
+    #[test]
+    fn test_names_read() {
+        let tls = lookup(&[
+            ("ATOMIC_TLS_CA_CERT", "/t/ca.crt"),
+            ("ATOMIC_TLS_CERT", "/t/tls.crt"),
+            ("ATOMIC_TLS_KEY", "/t/tls.key"),
+            ("ATOMIC_TLS_SERVER_NAME", "atomic-node"),
+        ]);
+        assert_eq!(tls.ca_cert, Some(PathBuf::from("/t/ca.crt")));
+        assert_eq!(tls.cert, Some(PathBuf::from("/t/tls.crt")));
+        assert_eq!(tls.key, Some(PathBuf::from("/t/tls.key")));
+        assert_eq!(tls.server_name.as_deref(), Some("atomic-node"));
+    }
+
+    #[test]
+    fn test_empty_is_unset() {
+        let tls = lookup(&[("ATOMIC_TLS_CA_CERT", ""), ("ATOMIC_TLS_KEY", "  ")]);
+        assert_eq!(tls, TlsEnv::default());
+    }
+
+    #[test]
+    fn test_name_needs_tls() {
+        let config = Config::local().with_tls_server_name("atomic-node");
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::TlsServerNameWithoutTls)
+        ));
+    }
+
+    #[test]
+    fn test_bad_pem_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(&junk, "not a pem file").unwrap();
+        let config = Config::local().with_tls(&junk, &junk, &junk);
+        assert!(matches!(config.validate(), Err(ConfigError::Tls(_))));
     }
 }
 

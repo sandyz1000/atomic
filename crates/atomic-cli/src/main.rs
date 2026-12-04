@@ -129,6 +129,9 @@ pub(crate) enum CliError {
     #[error("no local driver binary — run `cargo build` first")]
     NoLocalBinary,
 
+    #[error(transparent)]
+    Stop(#[from] stop::StopError),
+
     // submit-k8s errors live in their own enum so the whole k8s-only group carries a single
     // feature gate (one `#[cfg]` here) instead of one per variant — variants can't be macro-
     // gated (`cfg_k8s!` is item-position only; see atomic-rust-standards).
@@ -254,6 +257,8 @@ pub(crate) struct StopArgs {
     /// Seconds to wait for each worker's signal port to close.
     #[arg(long, default_value_t = 10)]
     pub(crate) wait_secs: u64,
+    #[command(flatten)]
+    pub(crate) tls: stop::TlsArgs,
 }
 
 atomic_data::cfg_k8s! {

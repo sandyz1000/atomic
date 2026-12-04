@@ -12,6 +12,7 @@ use atomic_data::distributed::{
     read_transport_payload, try_encode_transport_frame,
 };
 use atomic_data::error::DataError;
+use atomic_data::tls::TlsContext;
 
 use atomic_data::shuffle::error::NetworkError;
 use crossbeam::channel::{Receiver, Sender, bounded};
@@ -28,13 +29,19 @@ const FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest accepted shutdown-signal message on the signal port.
 const MAX_SIGNAL_LEN: usize = 64 * 1024;
 
+/// How long one connection to the signal port may take to deliver its message, handshake
+/// included. The port is served one connection at a time, so a stalled peer must not hold it.
+const SIGNAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct Executor {
     port: u16,
     max_concurrent_tasks: u16,
     worker_id: Arc<str>,
     backend: ComputeEngine,
-    /// Pre-built TLS acceptor. `None` means plain TCP (default).
-    tls_acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
+    /// Mutual-TLS identity for the task port and the signal port. `None` falls back to the
+    /// process-wide identity ([`atomic_data::env::get_tls`]); with neither, both ports speak
+    /// plaintext.
+    tls: Option<Arc<TlsContext>>,
 }
 
 impl Executor {
@@ -44,22 +51,19 @@ impl Executor {
             max_concurrent_tasks,
             worker_id: Arc::from(format!("worker-{}", port)),
             backend: ComputeEngine::default(),
-            tls_acceptor: None,
+            tls: None,
         }
     }
 
-    /// Configure mutual TLS using cert/key/CA PEM files. When called, all incoming
-    /// connections are upgraded to mTLS before processing.
-    pub fn with_tls(
-        mut self,
-        cert: &std::path::Path,
-        key: &std::path::Path,
-        ca: &std::path::Path,
-    ) -> ComputeResult<Self, std::io::Error> {
-        use crate::tls::make_server_config;
-        let cfg = make_server_config(cert, key, ca)?;
-        self.tls_acceptor = Some(Arc::new(tokio_rustls::TlsAcceptor::from(cfg)));
-        Ok(self)
+    /// Serve the task port and the signal port over mutual TLS with `tls`: every connection
+    /// must present a client certificate signed by the cluster CA.
+    pub fn with_tls(mut self, tls: Arc<TlsContext>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    fn tls(&self) -> Option<Arc<TlsContext>> {
+        self.tls.clone().or_else(atomic_data::env::get_tls)
     }
 
     /// Run `task` and return its result envelope.
@@ -183,12 +187,9 @@ impl Executor {
             tokio::select! {
                 accepted = listener.accept() => {
                     match accepted {
-                        Ok((stream, _peer)) => {
+                        Ok((stream, peer)) => {
                             let exec = Arc::clone(&self);
-                            let Some(stream) = Self::try_spawn_tls(&exec, stream, &mut tasks) else {
-                                continue;
-                            };
-                            tasks.spawn(async move { exec.handle_connection(stream).await });
+                            tasks.spawn(async move { exec.serve_connection(stream, peer).await });
                         }
                         Err(_) => break,
                     }
@@ -293,29 +294,24 @@ impl Executor {
         }
     }
 
-    /// Try to accept `stream` as a TLS connection. Returns `None` when handled (a
-    /// task was spawned), or gives `stream` back so the caller falls through to
-    /// the plain-TCP path.
-    fn try_spawn_tls(
-        exec: &Arc<Self>,
+    /// Secure an accepted connection when TLS is configured, then serve it. A peer that
+    /// fails the handshake (plaintext, no certificate, or a certificate the cluster CA did
+    /// not sign) is dropped before any frame is read.
+    async fn serve_connection(
+        self: Arc<Self>,
         stream: tokio::net::TcpStream,
-        tasks: &mut JoinSet<ComputeResult<Signal>>,
-    ) -> Option<tokio::net::TcpStream> {
-        let Some(acceptor) = &exec.tls_acceptor else {
-            return Some(stream);
-        };
-        let acceptor = acceptor.clone();
-        let exec = Arc::clone(exec);
-        tasks.spawn(async move {
-            match acceptor.accept(stream).await {
-                Ok(tls_stream) => exec.handle_connection(tls_stream).await,
+        peer: SocketAddr,
+    ) -> ComputeResult<Signal> {
+        match self.tls() {
+            Some(tls) => match tls.accept(&peer.to_string(), stream).await {
+                Ok(tls_stream) => self.handle_connection(tls_stream).await,
                 Err(e) => {
-                    log::warn!("TLS handshake failed: {e}");
+                    e.log_refused(&format!("executor @{}", self.port));
                     Ok(Signal::Continue)
                 }
-            }
-        });
-        None
+            },
+            None => self.handle_connection(stream).await,
+        }
     }
 
     fn handle_transport_frame(
@@ -416,7 +412,9 @@ impl Executor {
             .map_err(ComputeError::OutputWrite)
     }
 
-    /// Listens on `port + 10` for graceful or error shutdown signals.
+    /// Listens on `port + 10` for graceful or error shutdown signals. The port is secured
+    /// exactly like the task port: mutual TLS when configured, and a matching cluster token
+    /// when one is set.
     async fn signal_handler(self: Arc<Self>, send_child: Sender<Signal>) -> ComputeResult<Signal> {
         let addr = SocketAddr::from(([0, 0, 0, 0], self.port + 10));
         log::debug!("signal handler port open @ {}", addr.port());
@@ -425,50 +423,14 @@ impl Executor {
             .map_err(NetworkError::TcpListener)?;
         let mut signal: ComputeResult<Signal> = Err(ComputeError::ExecutorShutdown);
         loop {
-            let (mut stream, _peer) = match listener.accept().await {
+            let (stream, peer) = match listener.accept().await {
                 Ok(conn) => conn,
                 Err(_) => break,
             };
-            let mut len_buf = [0u8; 4];
-            if stream.read_exact(&mut len_buf).await.is_err() {
+            let received =
+                tokio::time::timeout(SIGNAL_READ_TIMEOUT, self.read_signal(stream, peer)).await;
+            let Ok(Some(data)) = received else {
                 continue;
-            }
-            let len = u32::from_le_bytes(len_buf) as usize;
-            if len > MAX_SIGNAL_LEN {
-                log::warn!(
-                    "signal handler @{}: dropped a {len} byte message (cap {MAX_SIGNAL_LEN})",
-                    self.port
-                );
-                continue;
-            }
-            let mut buf = vec![0u8; len];
-            if stream.read_exact(&mut buf).await.is_err() {
-                continue;
-            }
-            let data: Signal = match serde_json::from_slice::<SignalEnvelope>(&buf) {
-                Ok(envelope) => {
-                    let token = envelope.token.as_deref().unwrap_or("");
-                    if !atomic_data::env::auth_token_matches(token.as_bytes()) {
-                        log::warn!(
-                            "signal handler @{}: rejected signal with bad token",
-                            self.port
-                        );
-                        continue;
-                    }
-                    envelope.signal
-                }
-                // Bare `Signal` payload: valid only while auth is disabled.
-                Err(_) => match serde_json::from_slice::<Signal>(&buf) {
-                    Ok(s) if atomic_data::env::get_auth_token().is_none() => s,
-                    Ok(_) => {
-                        log::warn!(
-                            "signal handler @{}: rejected unauthenticated signal",
-                            self.port
-                        );
-                        continue;
-                    }
-                    Err(_) => continue,
-                },
             };
             match data {
                 Signal::ShutDownError => {
@@ -492,6 +454,64 @@ impl Executor {
         }
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         signal
+    }
+
+    /// Reads one authenticated signal from `stream`, or `None` when the peer fails the TLS
+    /// handshake, sends a malformed or oversized message, or lacks the cluster token.
+    async fn read_signal(&self, stream: tokio::net::TcpStream, peer: SocketAddr) -> Option<Signal> {
+        match self.tls() {
+            Some(tls) => match tls.accept(&peer.to_string(), stream).await {
+                Ok(tls_stream) => self.read_signal_frame(tls_stream).await,
+                Err(e) => {
+                    e.log_refused(&format!("signal handler @{}", self.port));
+                    None
+                }
+            },
+            None => self.read_signal_frame(stream).await,
+        }
+    }
+
+    async fn read_signal_frame<S>(&self, mut stream: S) -> Option<Signal>
+    where
+        S: AsyncRead + Unpin,
+    {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > MAX_SIGNAL_LEN {
+            log::warn!(
+                "signal handler @{}: dropped a {len} byte message (cap {MAX_SIGNAL_LEN})",
+                self.port
+            );
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await.ok()?;
+        match serde_json::from_slice::<SignalEnvelope>(&buf) {
+            Ok(envelope) => {
+                let token = envelope.token.as_deref().unwrap_or("");
+                if !atomic_data::env::auth_token_matches(token.as_bytes()) {
+                    log::warn!(
+                        "signal handler @{}: rejected signal with bad token",
+                        self.port
+                    );
+                    return None;
+                }
+                Some(envelope.signal)
+            }
+            // Bare `Signal` payload: valid only while auth is disabled.
+            Err(_) => match serde_json::from_slice::<Signal>(&buf) {
+                Ok(signal) if atomic_data::env::get_auth_token().is_none() => Some(signal),
+                Ok(_) => {
+                    log::warn!(
+                        "signal handler @{}: rejected unauthenticated signal",
+                        self.port
+                    );
+                    None
+                }
+                Err(_) => None,
+            },
+        }
     }
 }
 

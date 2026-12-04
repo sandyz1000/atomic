@@ -57,7 +57,7 @@ Main values (see `values.yaml` for all of them):
 | `k8s.namespace` / `k8s.workerImage` / `k8s.readyTimeoutSecs` | release namespace / chart image / `120` | Settings for `allocator: kube` |
 | `autoscaling.enabled` | `false` | Horizontal autoscaling of workers |
 | `auth.enabled` | `true` | Create and inject the auth-token Secret |
-| `tls.enabled` / `tls.secretName` | `false` / empty | Mount a TLS Secret |
+| `tls.enabled` / `tls.secretName` / `tls.serverName` | `false` / empty / empty | Mutual TLS for the driver and every worker; the Secret to mount and the shared certificate name |
 | `networkPolicy.enabled` | `true` | Restrict worker traffic |
 | `podDisruptionBudget.enabled` | `true` | `maxUnavailable: 1` for standing workers |
 | `metrics.enabled` | `true` | Prometheus scrape annotations on worker pods |
@@ -84,12 +84,36 @@ the policy on clusters whose CNI does not enforce `NetworkPolicy`.
 ### TLS
 
 `tls.enabled=true` with `tls.secretName=<secret>` mounts a Secret that holds `ca.crt`,
-`tls.crt` and `tls.key` read-only at `/etc/atomic/tls` and sets `ATOMIC_TLS_CA_CERT`,
-`ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY`. The Secret must exist before install. TLS
-protects the shuffle path. A worker with TLS also wraps its task port in TLS, while the
-driver's dispatch client connects over plain TCP; see
-[Configuration](/guides/configuration/#tls) and `SECURITY.md` for the exact scope
-before enabling it on workers that receive driver tasks.
+`tls.crt` and `tls.key` read-only at `/etc/atomic/tls` in the driver and in every worker,
+and sets `ATOMIC_TLS_CA_CERT`, `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` for both. With
+`allocator: kube` the per-job worker pods get the same Secret. The Secret must exist before
+install. Task dispatch, the capability handshake, the signal port, shuffle, the map-output
+tracker and worker registration all use mutual TLS; see
+[Configuration](/guides/configuration/#tls) for the list and `SECURITY.md` for what is not
+covered (the Prometheus endpoint).
+
+Clients verify the address they dial, and pod IPs are not known when a Secret is issued. A
+Secret shared by all pods therefore needs `tls.serverName`: a DNS name that every
+certificate carries as a subject alternative name, which the chart sets as
+`ATOMIC_TLS_SERVER_NAME` (and `ATOMIC_K8S_TLS_SERVER_NAME` for per-job pods). Without it, each
+pod needs its own certificate naming its IP. Because all pods then share one private key,
+treat the Secret as a credential for the whole cluster and keep it out of other
+namespaces.
+
+```bash
+scripts/gen_test_certs.sh certs atomic-node=DNS:atomic-node
+kubectl create secret generic atomic-tls \
+  --from-file=ca.crt=certs/atomic-node/ca.crt \
+  --from-file=tls.crt=certs/atomic-node/tls.crt \
+  --from-file=tls.key=certs/atomic-node/tls.key
+helm install demo deploy/helm/atomic --set tls.enabled=true \
+  --set tls.secretName=atomic-tls --set tls.serverName=atomic-node
+```
+
+With the token or TLS enabled the startup probe is a connect to the task port: the shuffle
+server's `/health` needs the token and a client certificate, which a kubelet `httpGet`
+cannot present. The certificates from `gen_test_certs.sh` last 30 days; use cert-manager or
+your own PKI for anything longer.
 
 ### Hardening defaults
 

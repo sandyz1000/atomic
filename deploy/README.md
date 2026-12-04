@@ -110,8 +110,10 @@ helm upgrade demo deploy/helm/atomic --set autoscaling.enabled=true
 
 The driver defaults to `driver.kind: Job` (a batch program that exits). Set it to
 `Deployment` for a long-running driver service. Enable mTLS with
-`--set tls.enabled=true --set tls.secretName=atomic-tls` (mTLS is built into the image —
-no feature flag needed).
+`--set tls.enabled=true --set tls.secretName=atomic-tls --set tls.serverName=atomic-node`
+(mTLS is built into the image — no feature flag needed). To try it, make a Secret with
+`scripts/gen_test_certs.sh` as shown in the
+[Kubernetes guide](../docs/src/content/docs/guides/kubernetes.md).
 
 ## Security defaults
 
@@ -123,7 +125,13 @@ no feature flag needed).
   the same token. `atomic stop` reads the token from `ATOMIC_AUTH_TOKEN` too.
 - **mTLS.** `--set tls.enabled=true --set tls.secretName=atomic-tls` mounts a Secret with
   `ca.crt`, `tls.crt` and `tls.key` read-only at `/etc/atomic/tls` in the driver, workers
-  and (with `allocator: kube`) the per-job worker pods.
+  and (with `allocator: kube`) the per-job worker pods, and sets `ATOMIC_TLS_CA_CERT`,
+  `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` for all of them. Task dispatch, the handshake, the
+  signal port, shuffle, the map-output tracker and registration all use mutual TLS; the
+  Prometheus endpoint stays plaintext. Clients verify the address they dial, so pods that
+  share one Secret need `--set tls.serverName=<name>`, a DNS name every certificate carries
+  as a subject alternative name. With the token or TLS on, the startup probe is a connect to
+  the task port, because `/health` needs credentials a kubelet probe cannot send.
 - **Pod hardening.** Pods run as a non-root user with a read-only root filesystem, no
   privilege escalation and all capabilities dropped; `/tmp` is a writable `emptyDir`. Tune
   `podSecurityContext`, `securityContext` and `tmpSizeLimit`.
@@ -134,7 +142,7 @@ no feature flag needed).
 - **Disruption.** A `PodDisruptionBudget` (`maxUnavailable: 1`) protects the standing workers
   during node drains.
 - **Readiness.** A worker is `Ready` once its task port accepts connections, after a startup
-  probe on the shuffle server's `/health`. Per-job worker pods created by `allocator: kube` use
+  probe on the shuffle server's `/health` (a task-port connect when the token or TLS is on). Per-job worker pods created by `allocator: kube` use
   the same task-port readiness check, so the driver never receives an endpoint that is not
   listening yet.
 - **Bootstrap integrity.** `atomic submit-k8s --binary` records the SHA-256 of the staged

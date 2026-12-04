@@ -14,6 +14,9 @@ pub const AUTH_SECRET_ENV: &str = "ATOMIC_K8S_AUTH_SECRET";
 pub const AUTH_SECRET_KEY_ENV: &str = "ATOMIC_K8S_AUTH_SECRET_KEY";
 /// Env var naming the Secret holding `ca.crt` / `tls.crt` / `tls.key`.
 pub const TLS_SECRET_ENV: &str = "ATOMIC_K8S_TLS_SECRET";
+/// Env var holding the shared DNS name the node certificates carry; handed to worker pods
+/// as `ATOMIC_TLS_SERVER_NAME` so they verify peers against it instead of the pod IP.
+pub const TLS_SERVER_NAME_ENV: &str = "ATOMIC_K8S_TLS_SERVER_NAME";
 
 pub const DEFAULT_AUTH_SECRET_KEY: &str = "token";
 
@@ -34,6 +37,9 @@ pub struct WorkerSecurity {
     pub auth_token: Option<SecretKeyRef>,
     /// Secret name; mounted read-only at `/etc/atomic/tls`.
     pub tls_secret: Option<String>,
+    /// Shared DNS name every node certificate carries. Pod IPs are unknown when a Secret
+    /// is issued, so clusters that share one certificate verify this name instead.
+    pub tls_server_name: Option<String>,
 }
 
 impl WorkerSecurity {
@@ -47,6 +53,11 @@ impl WorkerSecurity {
 
     pub fn with_tls_secret(mut self, secret: impl Into<String>) -> Self {
         self.tls_secret = Some(secret.into());
+        self
+    }
+
+    pub fn with_tls_server_name(mut self, name: impl Into<String>) -> Self {
+        self.tls_server_name = Some(name.into());
         self
     }
 
@@ -67,6 +78,7 @@ impl WorkerSecurity {
         Self {
             auth_token,
             tls_secret: non_empty(TLS_SECRET_ENV),
+            tls_server_name: non_empty(TLS_SERVER_NAME_ENV),
         }
     }
 
@@ -96,6 +108,13 @@ impl WorkerSecurity {
                 env.push(EnvVar {
                     name: name.to_string(),
                     value: Some(format!("{TLS_DIR}/{file}")),
+                    value_from: None,
+                });
+            }
+            if let Some(name) = &self.tls_server_name {
+                env.push(EnvVar {
+                    name: "ATOMIC_TLS_SERVER_NAME".to_string(),
+                    value: Some(name.clone()),
                     value_from: None,
                 });
             }
@@ -139,6 +158,9 @@ impl WorkerSecurity {
         }
         if let Some(tls) = &self.tls_secret {
             env.insert(TLS_SECRET_ENV.to_string(), tls.clone());
+            if let Some(name) = &self.tls_server_name {
+                env.insert(TLS_SERVER_NAME_ENV.to_string(), name.clone());
+            }
         }
         env
     }

@@ -10,7 +10,8 @@ use std::{
 use atomic_data::distributed::{
     EngineAction, ShuffleMapPayload, Step, StepKind, WorkerCapabilities, decode_payload,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use atomic_data::tls::TlsContext;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{LibResult, SchedulerError};
 
@@ -19,37 +20,62 @@ use super::DistributedScheduler;
 /// Worker health probe variants.
 ///
 /// `Http` sends `GET /health` to the worker's ShuffleManager port.
-/// `Tcp` attempts a plain TCP connect to the worker's task port.
+/// `Tcp` connects to the worker's task port.
+///
+/// With a TLS identity both complete the TLS handshake, so a probe also proves the worker
+/// presents a certificate this driver trusts; `Http` also sends the cluster token.
 pub(crate) enum WorkerProbe {
     Http { port: u16 },
     Tcp,
 }
 
 impl WorkerProbe {
-    pub(crate) async fn is_alive(&self, endpoint: SocketAddrV4, timeout: Duration) -> bool {
-        match self {
-            WorkerProbe::Http { port } => {
-                let port = *port;
-                let result = tokio::time::timeout(timeout, async move {
-                    let addr = format!("{}:{}", endpoint.ip(), port);
-                    if let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await {
-                        let req = format!("GET /health HTTP/1.0\r\nHost: {addr}\r\n\r\n");
-                        let _ = stream.write_all(req.as_bytes()).await;
-                        let mut buf = [0u8; 16];
-                        matches!(stream.read(&mut buf).await, Ok(n) if n > 0)
-                    } else {
-                        false
-                    }
-                })
-                .await;
-                result.unwrap_or(false)
+    pub(crate) async fn is_alive(
+        &self,
+        endpoint: SocketAddrV4,
+        timeout: Duration,
+        tls: Option<Arc<TlsContext>>,
+    ) -> bool {
+        let port = match self {
+            WorkerProbe::Http { port } => *port,
+            WorkerProbe::Tcp => endpoint.port(),
+        };
+        let http = matches!(self, WorkerProbe::Http { .. });
+        let host = endpoint.ip().to_string();
+        let probe = async move {
+            let tcp = tokio::net::TcpStream::connect((*endpoint.ip(), port))
+                .await
+                .ok()?;
+            match tls {
+                Some(tls) => {
+                    let stream = tls.connect(&host, tcp).await.ok()?;
+                    Some(!http || Self::health_ok(stream, &host, port).await)
+                }
+                None => Some(!http || Self::health_ok(tcp, &host, port).await),
             }
-            WorkerProbe::Tcp => {
-                tokio::time::timeout(timeout, tokio::net::TcpStream::connect(endpoint))
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-            }
+        };
+        tokio::time::timeout(timeout, probe)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
+    /// `GET /health` with the cluster token; alive means an HTTP `200` status line.
+    async fn health_ok<S>(mut stream: S, host: &str, port: u16) -> bool
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut request = format!("GET /health HTTP/1.0\r\nHost: {host}:{port}\r\n");
+        if let Some(token) = atomic_data::env::get_auth_token() {
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
+        request.push_str("\r\n");
+        if stream.write_all(request.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            return false;
+        }
+        let mut status_line = [0_u8; 12];
+        stream.read_exact(&mut status_line).await.is_ok() && &status_line[9..] == b"200"
     }
 }
 
@@ -104,7 +130,7 @@ impl DistributedScheduler {
                         Some(port) => WorkerProbe::Http { port },
                         None => WorkerProbe::Tcp,
                     };
-                    let healthy = probe.is_alive(endpoint, timeout).await;
+                    let healthy = probe.is_alive(endpoint, timeout, sched.tls_context()).await;
 
                     if healthy {
                         sched.worker_failures.remove(&endpoint);
@@ -397,5 +423,108 @@ impl DistributedScheduler {
             StepKind::Engine(EngineAction::ShuffleReduce { reduce_key, .. }) => reduce_key.clone(),
             _ => op.task_name.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/support/pki.rs"]
+mod pki;
+
+#[cfg(test)]
+mod probe_tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use atomic_data::tls::{TlsContext, TlsFiles};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::super::worker_pool::WorkerProbe;
+    use super::pki::LoopbackPki;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn context(files: &TlsFiles) -> Arc<TlsContext> {
+        Arc::new(TlsContext::from_files(files).expect("tls context"))
+    }
+
+    /// Serves one status line per connection; over TLS when `tls` is set.
+    async fn serve(tls: Option<Arc<TlsContext>>) -> SocketAddrV4 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    return;
+                };
+                let tls = tls.clone();
+                tokio::spawn(async move {
+                    const REPLY: &[u8] = b"HTTP/1.0 200 OK\r\n\r\n";
+                    match tls {
+                        Some(tls) => {
+                            if let Ok(mut stream) = tls.accept(&peer.to_string(), stream).await {
+                                let mut buf = [0_u8; 512];
+                                let _ = stream.read(&mut buf).await;
+                                let _ = stream.write_all(REPLY).await;
+                                let _ = stream.shutdown().await;
+                            }
+                        }
+                        None => {
+                            let mut stream = stream;
+                            let mut buf = [0_u8; 512];
+                            let _ = stream.read(&mut buf).await;
+                            let _ = stream.write_all(REPLY).await;
+                        }
+                    }
+                });
+            }
+        });
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    #[tokio::test]
+    async fn test_probe_tls_alive() {
+        let pki = LoopbackPki::new();
+        let addr = serve(Some(context(&pki.node("worker")))).await;
+        let client = context(&pki.node("driver"));
+        assert!(
+            WorkerProbe::Tcp
+                .is_alive(addr, TIMEOUT, Some(client.clone()))
+                .await
+        );
+        let http = WorkerProbe::Http { port: addr.port() };
+        assert!(http.is_alive(addr, TIMEOUT, Some(client)).await);
+    }
+
+    #[tokio::test]
+    async fn test_probe_tls_plain() {
+        let pki = LoopbackPki::new();
+        let client = context(&pki.node("driver"));
+
+        // A TLS driver does not count a plaintext listener as alive.
+        let plain = serve(None).await;
+        assert!(
+            !WorkerProbe::Tcp
+                .is_alive(plain, TIMEOUT, Some(client.clone()))
+                .await
+        );
+        let secured = serve(Some(context(&pki.node("worker")))).await;
+        assert!(
+            WorkerProbe::Tcp
+                .is_alive(secured, TIMEOUT, Some(client))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_probe_foreign_ca() {
+        let pki = LoopbackPki::new();
+        let addr = serve(Some(context(&pki.node("worker")))).await;
+        let other = LoopbackPki::new();
+        let client = context(&other.node("driver"));
+        assert!(!WorkerProbe::Tcp.is_alive(addr, TIMEOUT, Some(client)).await);
     }
 }

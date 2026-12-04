@@ -34,8 +34,9 @@ per-worker HTTP server. The map side runs on workers. The reduce side runs where
 `ShuffledRdd::compute` runs, which is the driver: it pulls the buckets from each map
 worker and merges them in the driver process. There is no direct worker-to-worker
 push, and workers do not run a reduce task. With an auth token configured, the shuffle
-server requires `Authorization: Bearer <token>`; with TLS configured, fetches use
-`https`.
+server requires `Authorization: Bearer <token>`; with TLS configured, the server requires a
+client certificate and fetches use `https`, and a fetch from an `http://` peer is refused.
+The map-output lookup is secured the same way.
 
 A map-output lookup waits up to `ATOMIC_MAP_OUTPUT_WAIT_SECS` (default 30) for a
 registered shuffle to receive locations. A reduce partition that draws from more than

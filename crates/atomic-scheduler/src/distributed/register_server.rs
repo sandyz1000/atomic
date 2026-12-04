@@ -79,11 +79,12 @@ async fn register(
 }
 
 /// Start an HTTP listener that accepts worker self-registration on `POST /register`.
+///
+/// With a TLS identity (the scheduler's own, else the process-wide one) the listener
+/// requires a CA-signed client certificate on every connection and a request without the
+/// cluster token is still refused; without one it serves plaintext.
 pub fn start_register_server(port: u16, scheduler: Arc<DistributedScheduler>) {
     tokio::spawn(async move {
-        use hyper::server::conn::http1;
-        use hyper::service::service_fn;
-
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
         let listener = match tokio::net::TcpListener::bind(addr).await {
             Ok(l) => l,
@@ -93,19 +94,37 @@ pub fn start_register_server(port: u16, scheduler: Arc<DistributedScheduler>) {
             }
         };
 
-        log::info!("worker registration endpoint listening on http://0.0.0.0:{port}/register");
+        let tls = scheduler.tls_context();
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        log::info!("worker registration endpoint listening on {scheme}://0.0.0.0:{port}/register");
 
         loop {
-            let Ok((stream, _peer)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 continue;
             };
-            let io = hyper_util::rt::TokioIo::new(stream);
             let sched = Arc::clone(&scheduler);
+            let tls = tls.clone();
 
             tokio::spawn(async move {
-                let service = service_fn(move |req| register(Arc::clone(&sched), req));
-                let _ = http1::Builder::new().serve_connection(io, service).await;
+                match tls {
+                    Some(tls) => match tls.accept(&peer.to_string(), stream).await {
+                        Ok(stream) => serve(stream, sched).await,
+                        Err(e) => e.log_refused("register server"),
+                    },
+                    None => serve(stream, sched).await,
+                }
             });
         }
     });
+}
+
+async fn serve<S>(stream: S, sched: Arc<DistributedScheduler>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = hyper_util::rt::TokioIo::new(stream);
+    let service = hyper::service::service_fn(move |req| register(Arc::clone(&sched), req));
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(io, service)
+        .await;
 }

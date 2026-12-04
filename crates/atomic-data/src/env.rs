@@ -15,6 +15,7 @@ use parking_lot::RwLock;
 use crate::shuffle::MapOutputTracker;
 use crate::shuffle::cache::ShuffleCache;
 use crate::task::PipelineExecutor;
+use crate::tls::TlsContext;
 
 /// Per-`Context` shuffle infrastructure, set at `init_shuffle` and reset on `Context::drop`
 /// (see [`clear_shuffle_infra`]) so the next `Context` starts clean.
@@ -30,8 +31,6 @@ struct ShuffleEnv {
     /// Reduce-partition count at or above which map-side writes switch from the legacy
     /// per-bucket layout to the consolidated (sort-shuffle) layout. `None` → env-var / 200.
     sort_threshold: Option<usize>,
-    /// Client-side TLS connector used by `ShuffleFetcher` when the server URI is `https://`.
-    tls_connector: Option<Arc<tokio_rustls::TlsConnector>>,
 }
 
 impl ShuffleEnv {
@@ -41,7 +40,6 @@ impl ShuffleEnv {
             server_uri: None,
             tracker: None,
             sort_threshold: None,
-            tls_connector: None,
         }
     }
 }
@@ -54,6 +52,10 @@ struct Env {
     /// Set on driver and workers from `Config::auth_token` (`ATOMIC_AUTH_TOKEN`); process-
     /// lifetime (not reset per `Context`). `None` disables authentication.
     auth_token: Option<String>,
+    /// Mutual-TLS identity of this process. When set, every listener requires TLS and every
+    /// dialer uses it. Set from `Config` by `init_shuffle`; process-lifetime (not reset per
+    /// `Context`). `None` means plaintext.
+    tls: Option<Arc<TlsContext>>,
     /// Base directory for `MemoryAndDisk` / `DiskOnly` partition spill files, set by `Context`
     /// during init. `None` means disk storage levels fall back to `MemoryOnly`.
     rdd_cache_spill_dir: Option<PathBuf>,
@@ -68,6 +70,7 @@ impl Env {
         Self {
             shuffle: ShuffleEnv::empty(),
             auth_token: None,
+            tls: None,
             rdd_cache_spill_dir: None,
             pipeline_executor: None,
         }
@@ -118,18 +121,28 @@ pub fn sort_shuffle_threshold() -> usize {
         .unwrap_or(200)
 }
 
-pub fn get_shuffle_tls_connector() -> Option<Arc<tokio_rustls::TlsConnector>> {
-    ENV.read().shuffle.tls_connector.clone()
-}
-
-pub fn set_shuffle_tls_connector(c: Arc<tokio_rustls::TlsConnector>) {
-    ENV.write().shuffle.tls_connector = Some(c);
-}
-
 /// Reset the shuffle infrastructure. Called from `Context::drop()` so the next `Context`
 /// starts with a clean slate. Process-lifetime state (auth token, spill dir) is untouched.
 pub fn clear_shuffle_infra() {
     ENV.write().shuffle = ShuffleEnv::empty();
+}
+
+// --- TLS ---
+
+/// The process-wide mutual-TLS identity, if one is configured.
+pub fn get_tls() -> Option<Arc<TlsContext>> {
+    ENV.read().tls.clone()
+}
+
+/// Install the process-wide mutual-TLS identity, replacing any earlier one.
+pub fn set_tls(ctx: Arc<TlsContext>) {
+    ENV.write().tls = Some(ctx);
+}
+
+/// Remove the process-wide TLS identity. Only tests need this; a running cluster node
+/// keeps one identity for its lifetime.
+pub fn clear_tls() {
+    ENV.write().tls = None;
 }
 
 // --- Auth ---

@@ -20,6 +20,7 @@ pub mod split;
 pub mod state_store;
 pub mod task;
 pub mod task_context;
+pub mod tls;
 
 pub use task::TaskResult;
 pub use task_context::TaskContext;

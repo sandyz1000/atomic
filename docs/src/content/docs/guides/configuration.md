@@ -35,14 +35,15 @@ let ctx = Context::new_with_config(config)?;
 ```
 
 `AtomicApp::build()` creates the context itself. It reads the flags `--worker`,
-`--driver`, `--port`, `--workers` and `--local-ip`, plus `ATOMIC_AUTH_TOKEN` and the
-`ATOMIC_ALLOCATOR` / `ATOMIC_K8S_*` variables. It does not read the other variables on
+`--driver`, `--port`, `--workers` and `--local-ip`, plus `ATOMIC_AUTH_TOKEN`, the
+`ATOMIC_TLS_*` variables, `ATOMIC_SHUFFLE_SERVICE_PORT` and the `ATOMIC_ALLOCATOR` /
+`ATOMIC_K8S_*` variables. It does not read the other variables on
 this page; a program that needs them builds its `Config` explicitly or with
 `Config::from_env()`.
 
 `Config::validate()` rejects a worker without a port, a distributed driver with no
 workers (unless a DNS target or the Kubernetes allocator supplies them), a partial TLS
-triple, a missing TLS file, a zero port, and `max_task_failures = 0`.
+triple, a missing or malformed TLS file, a zero port, and `max_task_failures = 0`.
 
 ---
 
@@ -142,19 +143,74 @@ threat model.
 
 ## TLS
 
-TLS is always compiled in; there is no feature flag. It activates only when all three
-paths are set; a partial set fails `Config::validate()`.
+TLS is always compiled in; there is no feature flag. The three paths are one setting: set
+all three and every connection of the process is mutual TLS, set none and the process is
+plaintext. A partial set, an unreadable or malformed file, a key that does not match its
+certificate, or a server name without the paths fails `Config::validate()`. `start_worker`,
+`Context::new_with_config` and `atomic-worker` all validate, so a node stops at startup
+instead of running half secured.
 
 | Env var | Config field | Description |
 |---|---|---|
 | `ATOMIC_TLS_CA_CERT` | `tls_ca_cert` | Path to the cluster CA certificate (PEM) |
-| `ATOMIC_TLS_CERT` | `tls_cert` | Path to this process's certificate (PEM) |
-| `ATOMIC_TLS_KEY` | `tls_key` | Path to this process's private key (PEM) |
+| `ATOMIC_TLS_CERT` | `tls_cert` | Path to this process's certificate chain (PEM) |
+| `ATOMIC_TLS_KEY` | `tls_key` | Path to this process's private key (PEM; PKCS#8, PKCS#1 or SEC1) |
+| `ATOMIC_TLS_SERVER_NAME` | `tls_server_name` | Optional DNS name every node certificate carries; see below |
 
-With TLS configured, the shuffle HTTP server requires a client certificate signed by
-the CA, and shuffle fetches use `https`. A worker with TLS configured also wraps its
-task port in TLS. The driver's task-dispatch client connects over plain TCP and does
-not perform a TLS handshake, so the driver-to-worker task path is not encrypted today.
+**Precedence**, highest first: a `Config` field assigned in code (or the matching flag of
+`atomic-worker` and `atomic stop`), then the environment variable, then off. `Config::local()`,
+`Config::distributed_driver()`, `Config::worker()` and `Config::from_env()` all read the
+variables when they build the `Config`, and `AtomicApp::build()` is built on them, so one
+set of variables configures a driver, a worker and the standalone binaries alike. An empty
+variable counts as unset.
+
+### What it covers
+
+With TLS configured, these connections are all mutual TLS, and each side requires the
+other's certificate to chain to the cluster CA:
+
+| Connection | Dialer | Listener |
+|---|---|---|
+| Task dispatch | driver | worker task port |
+| Capability handshake and DNS discovery probe | driver | worker task port |
+| Heartbeat probe | driver | worker task port or shuffle port |
+| Shutdown signal port (task port + 10) | driver on `Context::stop()`, `atomic stop` | worker |
+| Shuffle fetch | any process that reduces | worker shuffle server |
+| Map-output lookup, wherever a `MapOutputTracker` master serves one | any non-master process | tracker server on the master |
+| Worker registration (`POST /register`) | worker | driver |
+
+The cluster token is still required where one is set; it travels inside the TLS
+connection. The Prometheus `/metrics` endpoint is not covered: it is read-only and stays
+plaintext.
+
+### How peers are checked
+
+A server demands a client certificate and rejects one the CA did not sign. A client
+verifies the server's certificate against the CA, its validity dates, and the server's
+identity: the IP address or host name it dialled (a worker at `10.0.0.5:10001` must present a
+certificate with the IP address `10.0.0.5` as a subject alternative name). When
+`ATOMIC_TLS_SERVER_NAME` is set, clients verify that one name instead of the address,
+which suits clusters where addresses are unknown when certificates are issued, such as
+Kubernetes pods sharing a Secret; every node certificate must then carry the name.
+
+Every process both listens and dials, so a certificate must be valid for both server and
+client use (extended key usage `serverAuth` and `clientAuth`). Any certificate the
+CA signs is accepted in any role: there is no separate driver identity. Certificate
+revocation is not checked; rotate by reissuing certificates and restarting the nodes.
+
+### Mismatches fail
+
+Once TLS is configured, nothing falls back to plaintext. A process with TLS refuses an
+`http://` shuffle URI and a peer that does not answer the handshake, and reports which peer
+and why (`does not speak TLS but TLS is configured here`). A process without TLS that reaches
+a TLS-only worker reports `requires TLS but this process has no TLS configuration`, and the
+driver refuses to register that worker. See [Troubleshooting](/guides/troubleshooting/#tls).
+A process without TLS speaks plaintext, so its first frames, including the cluster token,
+leave in clear; it learns that the peer wanted TLS from the reply.
+
+`atomic stop` takes `--tls-ca-cert`, `--tls-cert`, `--tls-key` and `--tls-server-name`
+(or the same variables) and sends the signal over TLS. To make certificates for a test
+cluster, see [Deployment](/guides/deployment/#generate-certificates-for-a-test-cluster).
 
 ---
 
@@ -174,6 +230,7 @@ worker pods per job. See [Kubernetes](/guides/kubernetes/).
 | `ATOMIC_K8S_AUTH_SECRET` | none | none | Secret holding the auth token; becomes `ATOMIC_AUTH_TOKEN` on worker pods through `secretKeyRef` |
 | `ATOMIC_K8S_AUTH_SECRET_KEY` | none | `token` | Key inside that Secret |
 | `ATOMIC_K8S_TLS_SECRET` | none | none | Secret with `ca.crt`, `tls.crt` and `tls.key`, mounted at `/etc/atomic/tls` |
+| `ATOMIC_K8S_TLS_SERVER_NAME` | none | none | Shared name the node certificates carry; becomes `ATOMIC_TLS_SERVER_NAME` on worker pods |
 
 ---
 
@@ -188,7 +245,8 @@ A worker is the same binary started with `--worker --port N`:
 The standalone `atomic-worker` binary accepts `--worker`, `--port` (default `10000`),
 `--local-ip`, and the TLS and token settings as flags or environment variables
 (`--auth-token` / `ATOMIC_AUTH_TOKEN`, `--tls-ca-cert` / `ATOMIC_TLS_CA_CERT`,
-`--tls-cert` / `ATOMIC_TLS_CERT`, `--tls-key` / `ATOMIC_TLS_KEY`). A worker's shutdown
+`--tls-cert` / `ATOMIC_TLS_CERT`, `--tls-key` / `ATOMIC_TLS_KEY`,
+`--tls-server-name` / `ATOMIC_TLS_SERVER_NAME`). A flag beats the variable. A worker's shutdown
 signal port is its task port plus 10.
 
 ```rust

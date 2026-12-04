@@ -52,6 +52,11 @@ struct Cli {
     /// This worker's private key (PEM) for mTLS.
     #[arg(long, env = "ATOMIC_TLS_KEY")]
     tls_key: Option<PathBuf>,
+
+    /// Shared DNS name every node certificate carries; peers are verified against it
+    /// instead of the address they dial.
+    #[arg(long, env = "ATOMIC_TLS_SERVER_NAME")]
+    tls_server_name: Option<String>,
 }
 
 impl Cli {
@@ -60,9 +65,11 @@ impl Cli {
         if self.auth_token.is_some() {
             config.auth_token = self.auth_token;
         }
-        config.tls_ca_cert = self.tls_ca_cert;
-        config.tls_cert = self.tls_cert;
-        config.tls_key = self.tls_key;
+        // A flag beats the `ATOMIC_TLS_*` variables `Config::worker` already read.
+        config.tls_ca_cert = self.tls_ca_cert.or(config.tls_ca_cert);
+        config.tls_cert = self.tls_cert.or(config.tls_cert);
+        config.tls_key = self.tls_key.or(config.tls_key);
+        config.tls_server_name = self.tls_server_name.or(config.tls_server_name);
         config
     }
 }

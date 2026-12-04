@@ -1,5 +1,8 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::tls::TlsContext;
 
 /// Configuration for shuffle operations
 #[derive(Clone, Debug)]
@@ -20,14 +23,9 @@ pub struct ShuffleConfig {
     /// Defaults to `local_dir/shuffle-spill` when `None`.
     pub spill_dir: Option<PathBuf>,
 
-    /// PEM file containing this node's TLS certificate chain.
-    /// When set (together with `tls_key` and `tls_ca`), the shuffle HTTP server
-    /// is wrapped with mutual TLS.
-    pub tls_cert: Option<PathBuf>,
-    /// PEM file containing this node's PKCS#8 private key.
-    pub tls_key: Option<PathBuf>,
-    /// PEM file containing the cluster CA certificate used to verify peer certificates.
-    pub tls_ca: Option<PathBuf>,
+    /// Mutual-TLS identity. When set, the shuffle HTTP server requires a CA-signed client
+    /// certificate and advertises an `https://` URI.
+    pub tls: Option<Arc<TlsContext>>,
 }
 
 impl ShuffleConfig {
@@ -44,9 +42,7 @@ impl ShuffleConfig {
             log_cleanup,
             spill_threshold: None,
             spill_dir: None,
-            tls_cert: None,
-            tls_key: None,
-            tls_ca: None,
+            tls: None,
         }
     }
 
@@ -57,8 +53,14 @@ impl ShuffleConfig {
             .unwrap_or_else(|| self.local_dir.join("shuffle-spill"))
     }
 
-    /// Returns `true` when all three TLS fields are set.
+    /// Serve the shuffle HTTP endpoint over mutual TLS with `tls`.
+    pub fn with_tls(mut self, tls: Option<Arc<TlsContext>>) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// Returns `true` when the shuffle server is wrapped in TLS.
     pub fn tls_enabled(&self) -> bool {
-        self.tls_cert.is_some() && self.tls_key.is_some() && self.tls_ca.is_some()
+        self.tls.is_some()
     }
 }

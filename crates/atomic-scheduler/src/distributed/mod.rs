@@ -18,6 +18,7 @@ use atomic_data::{
     rdd::Rdd,
     task::{ShuffleMapTask, TaskOption},
     task_context::PartitionFn,
+    tls::TlsContext,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -118,6 +119,11 @@ pub struct DistributedScheduler {
     /// Merges worker-reported accumulator deltas into the driver store; `None`
     /// until the compute context installs it.
     pub(crate) accumulator_sink: Arc<std::sync::OnceLock<AccumulatorSink>>,
+
+    /// Mutual-TLS identity used to dial workers and to serve the registration endpoint.
+    /// `None` falls back to the process-wide identity (`atomic_data::env::get_tls`); with
+    /// neither, the scheduler speaks plaintext.
+    pub(crate) tls: Option<Arc<TlsContext>>,
 }
 
 impl DistributedScheduler {
@@ -143,6 +149,7 @@ impl DistributedScheduler {
             job_cancel_tokens: Arc::new(DashMap::new()),
             driver_fingerprint: 0,
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
+            tls: None,
         }
     }
 
@@ -169,6 +176,17 @@ impl DistributedScheduler {
     pub fn with_allow_unversioned_workers(mut self, allow: bool) -> Self {
         self.allow_unversioned_workers = allow;
         self
+    }
+
+    /// Dial workers over mutual TLS with `tls` instead of the process-wide identity.
+    pub fn with_tls(mut self, tls: Arc<TlsContext>) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// The identity this scheduler dials with: its own, else the process-wide one.
+    pub fn tls_context(&self) -> Option<Arc<TlsContext>> {
+        self.tls.clone().or_else(atomic_data::env::get_tls)
     }
 
     /// Run ids of the jobs currently executing on this scheduler.

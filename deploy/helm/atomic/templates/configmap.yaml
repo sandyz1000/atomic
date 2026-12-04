@@ -10,7 +10,7 @@ metadata:
 data:
   WORKER_DNS: {{ include "atomic.workerService" . | quote }}
   WORKER_TASK_PORT: "{{ .Values.worker.taskPort }}"
-  ATOMIC_SHUFFLE_PORT: "{{ .Values.worker.shufflePort }}"
+  ATOMIC_SHUFFLE_SERVICE_PORT: "{{ .Values.worker.shufflePort }}"
   {{- if eq .Values.allocator "kube" }}
   ATOMIC_ALLOCATOR: "kube"
   ATOMIC_K8S_NAMESPACE: {{ .Values.k8s.namespace | default .Release.Namespace | quote }}
@@ -25,6 +25,9 @@ data:
   {{- end }}
   {{- if .Values.tls.enabled }}
   ATOMIC_K8S_TLS_SECRET: {{ required "tls.secretName is required when tls.enabled=true" .Values.tls.secretName | quote }}
+  {{- with .Values.tls.serverName }}
+  ATOMIC_K8S_TLS_SERVER_NAME: {{ . | quote }}
+  {{- end }}
   {{- end }}
   {{- end }}
   {{- if .Values.metrics.enabled }}
@@ -34,4 +37,7 @@ data:
   ATOMIC_TLS_CA_CERT: "/etc/atomic/tls/ca.crt"
   ATOMIC_TLS_CERT: "/etc/atomic/tls/tls.crt"
   ATOMIC_TLS_KEY: "/etc/atomic/tls/tls.key"
+  {{- with .Values.tls.serverName }}
+  ATOMIC_TLS_SERVER_NAME: {{ . | quote }}
+  {{- end }}
   {{- end }}

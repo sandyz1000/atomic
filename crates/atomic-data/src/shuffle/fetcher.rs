@@ -2,6 +2,7 @@ use super::error::ShuffleError;
 use crate::data::Data;
 use crate::distributed::{WireDecode, WireEncode, WireSerde};
 use crate::shuffle::map_output::MapOutputTracker;
+use crate::tls::TlsError;
 use futures::future;
 use http_body_util::{BodyExt, Full};
 use hyper::Uri;
@@ -159,6 +160,9 @@ impl ShuffleFetcher {
                                 Err(e) => {
                                     log::error!("Failed to fetch chunk: {:?}", e);
                                     failure.store(true, atomic::Ordering::Release);
+                                    if matches!(e, ShuffleError::Tls(_)) {
+                                        return Err(e);
+                                    }
                                     // Host unreachable after retries → the map output is
                                     // lost; surface its identity so the scheduler recomputes it.
                                     return Err(ShuffleError::FetchFailed {
@@ -263,6 +267,9 @@ impl ShuffleFetcher {
                                 Err(e) => {
                                     log::error!("Failed to fetch chunk: {:?}", e);
                                     failure.store(true, atomic::Ordering::Release);
+                                    if matches!(e, ShuffleError::Tls(_)) {
+                                        return Err(e);
+                                    }
                                     // Same lineage-recovery contract as `fetch_runs`:
                                     // surface the lost map output so the scheduler
                                     // recomputes it.
@@ -309,11 +316,11 @@ impl ShuffleFetcher {
         }
     }
 
-    /// Of two failures from parallel fetch tasks keep the one that names a lost map output:
-    /// the other tasks only report that they aborted because of it.
+    /// Of two failures from parallel fetch tasks keep the one that names a lost map output
+    /// or a TLS problem: the other tasks only report that they aborted because of it.
     fn prefer_fetch_failed(current: Option<ShuffleError>, new: ShuffleError) -> ShuffleError {
         match current {
-            Some(kept @ ShuffleError::FetchFailed { .. }) => kept,
+            Some(kept @ (ShuffleError::FetchFailed { .. } | ShuffleError::Tls(_))) => kept,
             _ => new,
         }
     }
@@ -374,6 +381,9 @@ impl ShuffleFetcher {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => {
                     *sender = None; // drop a bad connection so the next attempt reconnects
+                    if matches!(&e, ShuffleError::Tls(tls) if tls.is_permanent()) {
+                        return Err(e);
+                    }
                     if attempt + 1 < MAX_FETCH_RETRIES {
                         log::warn!(
                             "shuffle fetch attempt {}/{} failed: {:?}; retrying in {}ms",
@@ -395,12 +405,27 @@ impl ShuffleFetcher {
 
     /// Dial `uri`'s host and complete the HTTP/1.1 handshake, returning a sender that
     /// can issue multiple requests over the one connection (keep-alive).
+    ///
+    /// The URI scheme must agree with this process's TLS setting: `https://` needs a TLS
+    /// identity and, once one is configured, `http://` is refused rather than downgraded.
     async fn open_connection(
         uri: &Uri,
     ) -> LibResult<hyper::client::conn::http1::SendRequest<Body>> {
         let host = uri.host().ok_or(ShuffleError::FailedFetchOp)?;
         let is_https = uri.scheme_str() == Some("https");
         let port = uri.port_u16().unwrap_or(if is_https { 443 } else { 80 });
+        let tls = crate::env::get_tls();
+        let peer = format!("{host}:{port}");
+        match (&tls, is_https) {
+            (Some(_), false) => {
+                return Err(TlsError::DowngradeRefused {
+                    uri: uri.to_string(),
+                }
+                .into());
+            }
+            (None, true) => return Err(TlsError::PeerRequiresTls { peer }.into()),
+            _ => {}
+        }
 
         let stream = tokio::time::timeout(
             Duration::from_secs(CONNECT_TIMEOUT_SECS),
@@ -416,43 +441,18 @@ impl ShuffleFetcher {
             ShuffleError::FailedFetchOp
         })?;
 
-        // When TLS is compiled in and the URI scheme is https, use the global
-        // TLS connector (set by init_shuffle when TLS is configured).
-        let stream = match Self::try_tls_open(is_https, host, stream).await {
-            Ok(result) => return result,
-            Err(stream) => stream,
-        };
-        Self::handshake(TokioIo::new(stream)).await
-    }
-
-    /// Attempt the handshake over TLS when `is_https` and a TLS connector is configured.
-    /// Returns `Err(stream)` (still holding the connection) so the caller falls
-    /// through to plain HTTP; `Ok(result)` if the TLS path was taken.
-    async fn try_tls_open(
-        is_https: bool,
-        host: &str,
-        stream: tokio::net::TcpStream,
-    ) -> Result<LibResult<hyper::client::conn::http1::SendRequest<Body>>, tokio::net::TcpStream>
-    {
-        let Some(connector) = is_https
-            .then(crate::env::get_shuffle_tls_connector)
-            .flatten()
-        else {
-            return Err(stream);
-        };
-        let domain = match rustls::pki_types::ServerName::try_from(host.to_owned()) {
-            Ok(d) => d,
-            Err(_) => return Ok(Err(ShuffleError::FailedFetchOp)),
-        };
-        let tls_stream = match connector.connect(domain, stream).await {
-            Ok(s) => s,
-            Err(_) => return Ok(Err(ShuffleError::FailedFetchOp)),
-        };
-        Ok(Self::handshake(TokioIo::new(tls_stream)).await)
+        match tls {
+            Some(tls) => {
+                let tls_stream = tls.connect(host, stream).await?;
+                Self::handshake(TokioIo::new(tls_stream), &peer).await
+            }
+            None => Self::handshake(TokioIo::new(stream), &peer).await,
+        }
     }
 
     async fn handshake<IO>(
         io: TokioIo<IO>,
+        peer: &str,
     ) -> LibResult<hyper::client::conn::http1::SendRequest<Body>>
     where
         IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -461,7 +461,7 @@ impl ShuffleFetcher {
             .await
             .map_err(|e| {
                 log::error!("http1 handshake failed: {e}");
-                ShuffleError::FailedFetchOp
+                tls_failure(peer, &e)
             })?;
 
         tokio::spawn(async move {
@@ -478,6 +478,7 @@ impl ShuffleFetcher {
         sender: &mut hyper::client::conn::http1::SendRequest<Body>,
         uri: Uri,
     ) -> LibResult<Vec<u8>> {
+        let peer = uri.authority().map(|a| a.to_string()).unwrap_or_default();
         let mut builder = hyper::Request::builder().uri(uri);
         if let Some(token) = crate::env::get_auth_token() {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
@@ -489,7 +490,7 @@ impl ShuffleFetcher {
 
         let response = sender.send_request(request).await.map_err(|e| {
             log::error!("send_request failed: {e}");
-            ShuffleError::FailedFetchOp
+            tls_failure(&peer, &e)
         })?;
 
         // A server that no longer holds the bucket (a worker restarted on the same port
@@ -511,6 +512,12 @@ impl ShuffleFetcher {
 
         Ok(body_bytes.to_vec())
     }
+}
+
+/// A TLS failure hidden in `err`'s source chain (a peer alert, or bytes that are not TLS)
+/// as a typed error; anything else is an ordinary failed fetch.
+fn tls_failure(peer: &str, err: &hyper::Error) -> ShuffleError {
+    crate::tls::classify_chain(peer, err).map_or(ShuffleError::FailedFetchOp, ShuffleError::Tls)
 }
 
 /// A lazily-decoded shuffle run backed by an anonymous temp file. Each pair is

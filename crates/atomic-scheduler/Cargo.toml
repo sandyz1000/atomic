@@ -25,3 +25,5 @@ http-body-util = { workspace = true }
 
 [dev-dependencies]
 atomic-simtest = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
