@@ -8,8 +8,8 @@
 use atomic_compute::rdd::TypedRdd;
 
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::topology::{EdgeDirection, VertexId};
+use atomic_data::distributed::WireSerde;
 
 impl<VD, ED> Graph<VD, ED>
 where
@@ -22,8 +22,7 @@ where
     /// (possibly empty) list of neighbour ids. Vertices with no neighbours in the
     /// chosen direction are absent from the result unless they appear as a source.
     ///
-    /// `Either` and `Both` both collect neighbours across in- and out-edges (the union);
-    /// unlike GraphX this method does not reject `Both`.
+    /// `Either` and `Both` both collect neighbours across in- and out-edges (the union).
     pub fn collect_neighbor_ids(
         &self,
         direction: EdgeDirection,

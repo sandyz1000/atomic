@@ -83,7 +83,8 @@ impl<T: Data + Clone> DStream<T> for WindowedDStream<T> {
         let num_steps = (window_ms / parent_slide_ms).max(1);
         let rdds: Vec<Arc<dyn Rdd<Item = T>>> = (0..num_steps)
             .filter_map(|i| {
-                let t = valid_time_ms.saturating_sub(i * parent_slide_ms);
+                // A step before time zero has no batch; clamping it to 0 would repeat batch 0.
+                let t = valid_time_ms.checked_sub(i * parent_slide_ms)?;
                 self.parent.get_or_compute(t)
             })
             .collect();
@@ -196,7 +197,9 @@ where
     fn full_window(&self, valid_time_ms: u64, parent_slide_ms: u64, num_steps: u64) -> Option<T> {
         let mut reduced: Vec<T> = Vec::new();
         for i in 0..num_steps {
-            let t = valid_time_ms.saturating_sub(i * parent_slide_ms);
+            let Some(t) = valid_time_ms.checked_sub(i * parent_slide_ms) else {
+                break;
+            };
             if let Some(v) = self.batch_reduced(t) {
                 reduced.push(v);
             }

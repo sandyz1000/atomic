@@ -1,6 +1,7 @@
 //! Graph processing on top of the Atomic distributed compute engine.
 
 pub mod algo;
+pub mod error;
 pub mod graph;
 pub mod neighbors;
 pub mod pregel;

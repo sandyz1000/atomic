@@ -201,11 +201,15 @@ fn recovers_from_checkpoint() {
             .unwrap();
     }
 
-    // Second run: restores cnt=2, then merges 3 more → cnt=5.
+    // Second run: restores cnt=2 and the source position (after the first batch), then
+    // merges the second batch's 3 rows → cnt=5.
     let sink = Arc::new(MemorySink::new());
     let source = Arc::new(QueueSource::from_batches(
         schema(),
-        vec![vec![batch(&[100, 200, 300], &["a", "a", "a"], &[1, 1, 1])]],
+        vec![
+            vec![batch(&[100, 200], &["a", "a"], &[10, 20])],
+            vec![batch(&[100, 200, 300], &["a", "a", "a"], &[1, 1, 1])],
+        ],
     ));
     let ssc = streaming_ctx();
     StreamingDataFrame::read_stream(source)

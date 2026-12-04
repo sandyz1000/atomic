@@ -41,10 +41,8 @@ fn session_state_merge(
         Some(b) => decode_payload::<SessionStore>(b).map_err(|e| e.to_string())?,
         None => SessionStore::new(),
     };
-    let events: Vec<SessionEvent> =
-        decode_payload(events).map_err(|e| e.to_string())?;
-    let params: SessionMergeParams =
-        decode_payload(params).map_err(|e| e.to_string())?;
+    let events: Vec<SessionEvent> = decode_payload(events).map_err(|e| e.to_string())?;
+    let params: SessionMergeParams = decode_payload(params).map_err(|e| e.to_string())?;
     let gap = params.gap_ms as i64;
     for (group, t, partial) in events {
         store.absorb(group, t, partial, gap);
@@ -96,11 +94,15 @@ impl DistributedSessionEngine {
 }
 
 impl BatchEngine for DistributedSessionEngine {
+    fn kind(&self) -> &'static str {
+        "distributed session window"
+    }
+
     fn post_commit(&self, epoch: u64) {
         self.inner.post_commit(epoch);
     }
 
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn process(&self, epoch: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let gap_ms = self.inner.spec.gap_ms;
         let mode = self.inner.spec.mode;
         if mode == OutputMode::Complete {

@@ -426,6 +426,9 @@ impl StreamingContext {
     // Lifecycle
 
     /// Enable checkpointing. `dir` is created if it does not exist.
+    ///
+    /// Only batch timing is persisted; `update_state_by_key` and window state restart empty
+    /// (see [`Checkpoint`](crate::checkpoint::Checkpoint)).
     pub fn checkpoint(self: &Arc<Self>, dir: impl Into<PathBuf>) {
         let path = dir.into();
         let state = self.state.lock();

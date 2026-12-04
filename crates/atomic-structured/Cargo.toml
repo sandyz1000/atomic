@@ -3,7 +3,7 @@ name = "atomic-structured"
 version.workspace = true
 edition.workspace = true
 
-# Spark-style micro-batch Structured Streaming: DataFrame/SQL continuous queries
+# Micro-batch structured streaming: DataFrame/SQL continuous queries
 # on top of atomic-streaming's batch loop + atomic-sql (DataFusion). Kept in its
 # own crate so atomic-streaming stays DataFusion-free and edits here don't
 # recompile the DStream engine.

@@ -39,7 +39,6 @@ pub mod checkpoint;
 pub mod context;
 pub mod dstream;
 pub mod errors;
-pub mod rdd;
 pub mod scheduler;
 pub mod streaming_support;
 

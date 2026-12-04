@@ -131,7 +131,11 @@ impl<S: Send + 'static> MapGroupsStateEngine<S> {
 }
 
 impl<S: Send + 'static> BatchEngine for MapGroupsStateEngine<S> {
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn kind(&self) -> &'static str {
+        "map-groups-with-state"
+    }
+
+    fn process(&self, epoch: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let batches = self.source.next_batch(epoch);
         let mut op = self.op.lock();
 

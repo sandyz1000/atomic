@@ -237,8 +237,15 @@ impl StreamSource for KafkaSource {
 /// Two delivery modes:
 /// - [`KafkaSink::new`] — at-least-once: rows are produced then flushed each batch.
 /// - [`KafkaSink::transactional`] — each batch is produced inside one Kafka
-///   transaction (begin → produce → commit), so a batch's rows appear atomically
-///   and a batch retried after a crash does not double-write to the topic.
+///   transaction (begin → produce → commit), so a batch's rows appear atomically to
+///   read-committed consumers. When the source also exposes consumer offsets they commit
+///   inside the same transaction, which makes the source-to-topic path exactly-once.
+///
+/// Kafka cannot overwrite a message by batch id, so unlike [`MemorySink`](crate::sink::MemorySink)
+/// and [`FileSink`](crate::sink::FileSink) this sink is **at-least-once**: a crash after
+/// the produce but before the engine checkpoint replays the batch and produces its rows
+/// again. Consumers that need exactly-once must use the transactional mode with a source
+/// that supports transactional offsets, or deduplicate downstream.
 pub struct KafkaSink {
     topic: String,
     producer: BaseProducer,

@@ -8,8 +8,8 @@
 use atomic_compute::rdd::TypedRdd;
 
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::topology::{Edge, VertexId};
+use atomic_data::distributed::WireSerde;
 
 impl<VD, ED> Graph<VD, ED>
 where
@@ -167,8 +167,8 @@ where
     /// Return the subgraph induced by a vertex predicate and an edge predicate.
     ///
     /// A vertex is kept when `vpred` holds; an edge is kept when `epred` holds **and**
-    /// both of its endpoints survive `vpred` (dangling edges are dropped). Unlike GraphX,
-    /// `epred` inspects the [`Edge`] itself, not a full triplet.
+    /// both of its endpoints survive `vpred` (dangling edges are dropped). `epred` inspects
+    /// the [`Edge`] itself, not a full triplet.
     pub fn subgraph<VP, EP>(&self, vpred: VP, epred: EP) -> Graph<VD, ED>
     where
         VP: Fn(VertexId, &VD) -> bool + Clone + Send + Sync + 'static,

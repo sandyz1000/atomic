@@ -97,16 +97,17 @@ fn sink_writes_parquet() {
         vec![vec![batch(&["a", "b", "c"], &[150, 50, 250])]],
     ));
     let ssc = streaming_ctx(50);
+    let sink = Arc::new(FileSink::new(dir.path()));
 
     let q = StreamingDataFrame::read_stream(source)
         .sql(FILTER_SQL)
         .trigger(Trigger::Once)
-        .format(Arc::new(FileSink::new(dir.path())))
+        .format(sink.clone())
         .start(&ssc)
         .unwrap();
     q.await_termination().unwrap();
 
-    let part = dir.path().join("part-0.parquet");
+    let part = sink.part_path(0);
     assert!(part.exists(), "parquet part file not written");
 
     // Read it back: 2 rows survive the filter (a=150, c=250).

@@ -11,6 +11,9 @@ use atomic_streaming::dstream::OutputOperation;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::async_bridge::QueryRuntime;
+use crate::checkpoint::CheckpointStore;
+use crate::crash_point::CrashInjector;
 use crate::distributed_state::DistributedStateEngine;
 use crate::errors::{StructuredError, StructuredResult};
 use crate::query::{BatchEngine, QueryOutputOp, QueryRunner, StatelessEngine, StreamingQuery};
@@ -33,6 +36,23 @@ fn stable_query_id(checkpoint_dir: &str) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// The query id: stable across restarts when checkpointing (shard state ids, sink part
+/// names and the batch numbering all hang off it), unique per run otherwise so an
+/// un-checkpointed rerun never overwrites an earlier run's output or reuses its shard
+/// state.
+fn query_id_for(checkpoint_dir: Option<&str>) -> u64 {
+    static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+    match checkpoint_dir {
+        Some(dir) => stable_query_id(dir),
+        None => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            nanos.rotate_left(17) ^ NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed)
+        }
+    }
 }
 
 /// A continuous query under construction.
@@ -323,6 +343,7 @@ pub struct StreamWriter {
     sink: Option<Arc<dyn Sink>>,
     checkpoint_dir: Option<PathBuf>,
     query_name: Option<String>,
+    crash: Option<Arc<CrashInjector>>,
 }
 
 impl StreamWriter {
@@ -336,6 +357,7 @@ impl StreamWriter {
             sink: None,
             checkpoint_dir: None,
             query_name: None,
+            crash: None,
         }
     }
 
@@ -374,9 +396,23 @@ impl StreamWriter {
         self
     }
 
-    /// Directory where windowed state + watermark are checkpointed (and restored from).
+    /// Directory where the query checkpoints (and restores from) its batch id, source
+    /// offsets, state and watermark, as one atomic record per batch.
+    ///
+    /// Supported by the stateless, windowed and distributed windowed paths. For the
+    /// session-window, join, deduplication and map-groups-with-state paths `start` fails
+    /// with [`StructuredError::CheckpointUnsupported`] instead of silently losing state
+    /// on restart.
     pub fn checkpoint(mut self, dir: impl Into<PathBuf>) -> Self {
         self.checkpoint_dir = Some(dir.into());
+        self
+    }
+
+    /// Arm a crash point in the batch commit protocol. Test support: the query fails
+    /// with [`StructuredError::InjectedCrash`] when execution reaches the point.
+    #[doc(hidden)]
+    pub fn inject_crash(mut self, crash: Arc<CrashInjector>) -> Self {
+        self.crash = Some(crash);
         self
     }
 
@@ -386,11 +422,14 @@ impl StreamWriter {
             .sink
             .ok_or_else(|| StructuredError::Sink("no sink: call .format(..)".into()))?;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| StructuredError::Source(e.to_string()))?;
+        let runtime = QueryRuntime::new()?;
         let sql_ctx = AtomicSqlContext::with_compute(ssc.sc.clone());
+        let crash = self.crash.clone();
+        let store = || {
+            self.checkpoint_dir
+                .as_ref()
+                .map(|dir| CheckpointStore::new(dir.clone(), crash.clone()))
+        };
 
         let engine: Arc<dyn BatchEngine> = match self.plan {
             Plan::Stateless(query) => {
@@ -401,12 +440,13 @@ impl StreamWriter {
                         self.mode
                     )));
                 }
-                Arc::new(StatelessEngine {
+                Arc::new(StatelessEngine::new(
                     sql_ctx,
                     runtime,
-                    source: self.source.clone(),
+                    self.source.clone(),
                     query,
-                })
+                    store(),
+                )?)
             }
             Plan::Dedup { key_cols, time_col } => {
                 if time_col.is_empty() {
@@ -444,26 +484,22 @@ impl StreamWriter {
                 };
                 match distributed_shards {
                     Some(n) => {
-                        // Distributed state lives in the sharded worker stores, so the
-                        // inner engine's local store is unused (checkpoint = None); the
-                        // checkpoint is driven per-shard by the merge tasks instead.
-                        let windowed =
-                            WindowedEngine::new(sql_ctx, runtime, self.source.clone(), spec, None)?;
+                        // The cells live in the sharded worker stores (checkpointed per
+                        // shard by the merge tasks). The inner engine's own checkpoint
+                        // carries what the driver owns: batch id, source offsets and the
+                        // watermark.
+                        let windowed = WindowedEngine::new(
+                            sql_ctx,
+                            runtime,
+                            self.source.clone(),
+                            spec,
+                            store(),
+                        )?;
                         let ckpt = self
                             .checkpoint_dir
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned());
-                        // The query id must be stable across restarts when checkpointing
-                        // (shard state_ids and their checkpoint files are keyed by it), so
-                        // derive it from the checkpoint dir. Without a checkpoint, a unique
-                        // per-process counter is enough.
-                        let query_id = match &ckpt {
-                            Some(dir) => stable_query_id(dir),
-                            None => {
-                                static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
-                                NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed)
-                            }
-                        };
+                        let query_id = query_id_for(ckpt.as_deref());
                         Arc::new(DistributedStateEngine::new(
                             windowed,
                             ssc.sc.clone(),
@@ -477,7 +513,7 @@ impl StreamWriter {
                         runtime,
                         self.source.clone(),
                         spec,
-                        self.checkpoint_dir,
+                        store(),
                     )?),
                 }
             }
@@ -516,13 +552,7 @@ impl StreamWriter {
                             .checkpoint_dir
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned());
-                        let query_id = match &ckpt {
-                            Some(dir) => stable_query_id(dir),
-                            None => {
-                                static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
-                                NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed)
-                            }
-                        };
+                        let query_id = query_id_for(ckpt.as_deref());
                         let inner = StreamJoinEngine::new(self.source.clone(), right, spec)?;
                         Arc::new(DistributedJoinEngine::new(
                             inner,
@@ -532,11 +562,7 @@ impl StreamWriter {
                             ckpt,
                         ))
                     }
-                    None => Arc::new(StreamJoinEngine::new(
-                        self.source.clone(),
-                        right,
-                        spec,
-                    )?),
+                    None => Arc::new(StreamJoinEngine::new(self.source.clone(), right, spec)?),
                 }
             }
             Plan::Session {
@@ -561,13 +587,7 @@ impl StreamWriter {
                             .checkpoint_dir
                             .as_ref()
                             .map(|p| p.to_string_lossy().into_owned());
-                        let query_id = match &ckpt {
-                            Some(dir) => stable_query_id(dir),
-                            None => {
-                                static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
-                                NEXT_QUERY_ID.fetch_add(1, Ordering::Relaxed)
-                            }
-                        };
+                        let query_id = query_id_for(ckpt.as_deref());
                         let inner = SessionEngine::new(self.source.clone(), spec)?;
                         Arc::new(DistributedSessionEngine::new(
                             inner,
@@ -577,15 +597,22 @@ impl StreamWriter {
                             ckpt,
                         ))
                     }
-                    None => Arc::new(SessionEngine::new(
-                        self.source.clone(),
-                        spec,
-                    )?),
+                    None => Arc::new(SessionEngine::new(self.source.clone(), spec)?),
                 }
             }
         };
 
-        let runner = QueryRunner::new(engine, sink);
+        if self.checkpoint_dir.is_some() && !engine.supports_checkpoint() {
+            return Err(StructuredError::CheckpointUnsupported(
+                engine.kind().to_string(),
+            ));
+        }
+        let ckpt_str = self
+            .checkpoint_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let query_id = format!("{:016x}", query_id_for(ckpt_str.as_deref()));
+        let runner = QueryRunner::new(engine, sink, &query_id, self.crash.clone());
         self.source.start();
         let name = self.query_name;
 

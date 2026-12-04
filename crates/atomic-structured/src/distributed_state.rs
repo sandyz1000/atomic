@@ -49,6 +49,11 @@ pub(crate) fn mode_code(mode: OutputMode) -> u8 {
 /// `StateMergePayload.params`).
 #[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 struct WindowedMergeParams {
+    /// Id of the batch being merged. A shard that already applied this id replays its
+    /// recorded emission instead of merging the partials a second time.
+    batch_id: u64,
+    /// Whether closed windows are dropped from state after emission (Update mode).
+    evict_closed: bool,
     /// Post-batch watermark; `None` until the first event time is observed.
     watermark_ms: Option<u64>,
     window_size_ms: u64,
@@ -133,15 +138,46 @@ where
     Ok(emitted)
 }
 
+/// What a shard persists: its cells plus the last batch it applied and that batch's
+/// emission, so a retried batch is answered without being merged twice.
+#[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+struct ShardState {
+    last_batch_id: Option<u64>,
+    /// Emission of `last_batch_id` for Append/Update; empty for Complete, which is
+    /// recomputed from the store.
+    last_emitted: Vec<u8>,
+    store: Vec<u8>,
+}
+
+fn all_cells(store: &StateStore) -> Vec<(StateKey, Vec<AggState>)> {
+    store.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 /// The registered windowed state-merge: merge this batch's partials into the
-/// shard's state, then emit per output mode.
+/// shard's state, then emit per output mode. Idempotent per `batch_id`.
 fn windowed_state_merge(
     prev: Option<&[u8]>,
     partials: &[u8],
     params: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut store = match prev {
-        Some(b) => StateStore::decode(b).map_err(|e| e.to_string())?,
+    let params: WindowedMergeParams = decode_payload(params).map_err(|e| e.to_string())?;
+    let shard: Option<ShardState> = match prev {
+        Some(b) => Some(decode_payload(b).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if let (Some(s), Some(bytes)) = (&shard, prev)
+        && s.last_batch_id == Some(params.batch_id)
+    {
+        let emitted_bytes = if params.mode == MODE_COMPLETE {
+            let store = StateStore::decode(&s.store).map_err(|e| e.to_string())?;
+            all_cells(&store).encode_wire().map_err(|e| e.to_string())?
+        } else {
+            s.last_emitted.clone()
+        };
+        return Ok((bytes.to_vec(), emitted_bytes));
+    }
+    let mut store = match &shard {
+        Some(s) => StateStore::decode(&s.store).map_err(|e| e.to_string())?,
         None => StateStore::new(),
     };
     let cells: Vec<(StateKey, Vec<AggState>)> =
@@ -151,21 +187,38 @@ fn windowed_state_merge(
         store.merge(k, v);
     }
 
-    let params: WindowedMergeParams = decode_payload(params).map_err(|e| e.to_string())?;
     let emitted: Vec<(StateKey, Vec<AggState>)> = match params.mode {
-        MODE_UPDATE => touched
-            .iter()
-            .filter_map(|k| store.get(k).map(|v| (k.clone(), v.clone())))
-            .collect(),
+        MODE_UPDATE => {
+            let rows = touched
+                .iter()
+                .filter_map(|k| store.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            if params.evict_closed
+                && let Some(w) = params.watermark_ms
+            {
+                store.evict_final(w, params.window_size_ms);
+            }
+            rows
+        }
         MODE_APPEND => match params.watermark_ms {
             Some(w) => store.evict_final(w, params.window_size_ms),
             None => vec![],
         },
-        _ => store.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        _ => all_cells(&store),
     };
 
-    let new_state = store.encode().map_err(|e| e.to_string())?;
     let emitted_bytes = emitted.encode_wire().map_err(|e| e.to_string())?;
+    let new_state = ShardState {
+        last_batch_id: Some(params.batch_id),
+        last_emitted: if params.mode == MODE_COMPLETE {
+            Vec::new()
+        } else {
+            emitted_bytes.clone()
+        },
+        store: store.encode().map_err(|e| e.to_string())?,
+    }
+    .encode_wire()
+    .map_err(|e| e.to_string())?;
     Ok((new_state, emitted_bytes))
 }
 
@@ -199,15 +252,36 @@ impl DistributedStateEngine {
 }
 
 impl BatchEngine for DistributedStateEngine {
-    fn post_commit(&self, epoch: u64) {
-        self.inner.post_commit(epoch);
+    fn kind(&self) -> &'static str {
+        "distributed windowed aggregation"
     }
 
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn supports_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn committed_batch_id(&self) -> Option<u64> {
+        self.inner.committed_id()
+    }
+
+    fn commit(&self, batch_id: u64) -> StructuredResult<()> {
+        self.inner.commit_staged(batch_id)
+    }
+
+    fn abort(&self) {
+        self.inner.abort_staged();
+    }
+
+    fn post_commit(&self, time_ms: u64) {
+        self.inner.post_commit(time_ms);
+    }
+
+    fn process(&self, time_ms: u64, batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let spec = self.inner.spec();
         let window_size_ms = spec.window_size_ms;
         let mode = spec.mode;
-        let bp = self.inner.compute_partials(epoch)?;
+        let evict_closed = spec.watermark_delay_ms.is_some();
+        let bp = self.inner.compute_partials(time_ms)?;
 
         if !bp.had_data && mode == OutputMode::Update {
             return Ok(vec![]);
@@ -221,6 +295,8 @@ impl BatchEngine for DistributedStateEngine {
         }
 
         let params = WindowedMergeParams {
+            batch_id,
+            evict_closed,
             watermark_ms: bp.wm_after,
             window_size_ms,
             mode: mode_code(mode),
@@ -235,6 +311,9 @@ impl BatchEngine for DistributedStateEngine {
             by_shard,
         )?;
 
-        self.inner.emit_batch(&emitted)
+        let out = self.inner.emit_batch(&emitted)?;
+        // The cells live on the shards; the driver stages only the watermark.
+        self.inner.stage(StateStore::new(), bp.wm_after);
+        Ok(out)
     }
 }

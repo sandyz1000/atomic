@@ -37,8 +37,8 @@ fn print_by_vertex<V: std::fmt::Display>(map: &HashMap<VertexId, V>) {
     }
 }
 
-fn main() {
-    let ctx = Context::local().expect("failed to build local context");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = Context::local()?;
 
     // Build a directed graph from an edge list; vertex attribute is `()`.
     let edges = vec![edge(1, 2), edge(2, 3), edge(3, 1), edge(3, 4), edge(5, 6)];
@@ -46,13 +46,13 @@ fn main() {
 
     println!(
         "Graph: {} vertices, {} edges\n",
-        g.num_vertices(),
-        g.num_edges()
+        g.num_vertices()?,
+        g.num_edges()?
     );
 
     // --- PageRank: 20 iterations, reset probability 0.15 ---
     println!("=== PageRank (20 iters, reset=0.15) ===");
-    let ranks = page_rank::run(&g, 20, 0.15);
+    let ranks = page_rank::run(&g, 20, 0.15)?;
     let mut ranked: Vec<_> = ranks.iter().collect();
     ranked.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap().then(a.0.cmp(b.0)));
     for (vid, rank) in ranked {
@@ -61,11 +61,12 @@ fn main() {
 
     // --- Connected Components: vertices in the same component share a label ---
     println!("\n=== Connected Components (component id = min vertex id) ===");
-    let components = connected_component::run(&g, 20);
+    let components = connected_component::run(&g, 20)?;
     print_by_vertex(&components);
 
     // --- Triangle Count: the 1→2→3→1 cycle forms one triangle ---
     println!("\n=== Triangle Count (per vertex) ===");
-    let triangles = triangle_count::run(&g);
+    let triangles = triangle_count::run(&g)?;
     print_by_vertex(&triangles);
+    Ok(())
 }

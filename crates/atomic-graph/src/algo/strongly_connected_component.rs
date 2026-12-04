@@ -18,10 +18,11 @@ use std::collections::{HashMap, HashSet};
 
 use atomic_compute::task;
 
+use crate::error::GraphResult;
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::pregel;
 use crate::topology::{Edge, EdgeTriplet, VertexId, VertexMap};
+use atomic_data::distributed::WireSerde;
 
 // Backward-pass pair shapes (VD = (color, reach), A = bool). The forward-pass and
 // vertex/label shapes are registered in the crate root.
@@ -96,7 +97,7 @@ fn unit_edges(pairs: &[(VertexId, VertexId)]) -> Vec<Edge<()>> {
 /// Each vertex is labeled with the representative (lowest id) of its SCC. The
 /// `_num_iter` parameter is accepted for API compatibility; the algorithm runs its
 /// own driver-coordinated rounds to completion.
-pub fn run<VD, ED>(graph: &Graph<VD, ED>, _num_iter: usize) -> VertexMap<VertexId>
+pub fn run<VD, ED>(graph: &Graph<VD, ED>, _num_iter: usize) -> GraphResult<VertexMap<VertexId>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -104,12 +105,12 @@ where
     let ctx = graph.context().clone();
 
     let mut active_v: Vec<VertexId> = graph
-        .collect_vertices()
+        .collect_vertices()?
         .into_iter()
         .map(|(v, _)| v)
         .collect();
     let mut active_e: Vec<(VertexId, VertexId)> = graph
-        .collect_edges()
+        .collect_edges()?
         .into_iter()
         .filter(|e| e.src != e.dst)
         .map(|e| (e.src, e.dst))
@@ -133,9 +134,9 @@ where
             ScFwdSend,
             ScFwdMerge,
             ScFwdVprog,
-        );
+        )?;
         let color_map: HashMap<VertexId, VertexId> =
-            colored.collect_vertices().into_iter().collect();
+            colored.collect_vertices()?.into_iter().collect();
 
         // 2. Backward reachability to each color's root, within the color.
         let reach_graph: Graph<(VertexId, bool), ()> = Graph::from_vertices_edges(
@@ -155,11 +156,11 @@ where
             ScBackSend,
             ScBackMerge,
             ScBackVprog,
-        );
+        )?;
 
         // 3. Finalize reached vertices; the rest go to the next round.
         let mut next_v: Vec<VertexId> = Vec::new();
-        for (vid, (color, reach)) in reached.collect_vertices() {
+        for (vid, (color, reach)) in reached.collect_vertices()? {
             if reach {
                 result.insert(vid, color);
             } else {
@@ -181,7 +182,7 @@ where
         active_v = next_v;
     }
 
-    result
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -197,7 +198,7 @@ mod tests {
     fn cycle_one_scc() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 2), edge(2, 0)], ());
-        let labels = run(&g, 0);
+        let labels = run(&g, 0).unwrap();
         let l0 = labels[&0];
         assert_eq!(labels[&1], l0);
         assert_eq!(labels[&2], l0);
@@ -207,7 +208,7 @@ mod tests {
     fn dag_singleton_sccs() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 2)], ());
-        let labels = run(&g, 0);
+        let labels = run(&g, 0).unwrap();
         let unique: HashSet<_> = labels.values().copied().collect();
         assert_eq!(unique.len(), 3, "three singleton SCCs expected: {labels:?}");
     }
@@ -228,7 +229,7 @@ mod tests {
             ],
             (),
         );
-        let labels = run(&g, 0);
+        let labels = run(&g, 0).unwrap();
         assert_eq!(labels[&0], labels[&1]);
         assert_eq!(labels[&1], labels[&2]);
         assert_eq!(labels[&3], labels[&4]);
@@ -239,7 +240,7 @@ mod tests {
     fn self_loop_scc() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_vertices_edges(ctx, vec![(0, ())], vec![edge(0, 0)]);
-        let labels = run(&g, 0);
+        let labels = run(&g, 0).unwrap();
         assert!(labels.contains_key(&0));
     }
 }

@@ -1,6 +1,6 @@
 # atomic-streaming
 
-Spark Streaming–style micro-batch streaming for the Atomic distributed compute
+Micro-batch streaming for the Atomic distributed compute
 framework.
 
 `atomic-streaming` runs a batch loop on top of `atomic-compute`: every
@@ -86,7 +86,7 @@ ssc.foreach_rdd(stream, |rdd, batch_time_ms| {
 
 ### `KafkaDirectDStream` — driver-controlled offset consumption (`kafka` feature)
 
-Spark's "Direct" model: the driver polls Kafka for high-water marks each batch, computes per-partition offset ranges, and dispatches one-shot consume tasks to workers via the normal `TaskEnvelope` pipeline. No long-running background receiver threads; the driver owns exactly which offsets each batch reads.
+The direct, pull-based model: the driver polls Kafka for high-water marks each batch, computes per-partition offset ranges, and dispatches one-shot consume tasks to workers via the normal `TaskEnvelope` pipeline. No long-running background receiver threads; the driver owns exactly which offsets each batch reads.
 
 **Advantages over `KafkaInputDStream`:**
 

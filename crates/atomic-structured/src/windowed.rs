@@ -2,24 +2,36 @@
 //!
 //! Tumbling event-time windows on an epoch-millisecond column, computed each batch
 //! as a partial aggregate via DataFusion SQL, merged into a keyed [`StateStore`],
-//! and emitted per [`OutputMode`] under a [`WatermarkTracker`]. State + watermark
-//! are checkpointed to `{dir}/state.bin` after each batch.
+//! and emitted per [`OutputMode`] under a [`WatermarkTracker`].
+//!
+//! A batch's state changes are *staged* by `process` and only become the live state, and
+//! the durable checkpoint (state, watermark, batch id and source offsets in one atomic
+//! file), when the runner calls `commit` after the sink accepted the output.
+//!
+//! State growth: `Append` and `Update` evict a window once the watermark passes its end.
+//! `Complete` must re-emit every window each batch, so its state is bounded only by the
+//! number of distinct windows and groups the stream produces.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use atomic_sql::context::AtomicSqlContext;
 use datafusion::arrow::array::{
-    Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, UInt64Array,
+    Array, ArrayRef, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+    LargeStringArray, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use datafusion::arrow::compute::take as arrow_take;
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use parking_lot::Mutex;
 
 use atomic_data::distributed::{WireEncode, decode_payload};
 
 use crate::OutputMode;
+use crate::async_bridge::{QueryRuntime, block_on_query};
+use crate::batch_commit::BatchCommit;
+use crate::checkpoint::CheckpointStore;
 use crate::errors::{StructuredError, StructuredResult};
 use crate::query::BatchEngine;
 use crate::source::StreamSource;
@@ -39,79 +51,96 @@ pub(crate) struct WindowedSpec {
     pub mode: OutputMode,
 }
 
-/// Persisted snapshot: the state store plus the watermark.
+/// Persisted engine state: the state store plus the watermark.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Snapshot {
     store: Vec<u8>,
     watermark_ms: Option<u64>,
 }
 
+/// State changes of the batch in flight, applied on `commit` and dropped on `abort`.
+struct Staged {
+    store: StateStore,
+    watermark_ms: Option<u64>,
+}
+
 pub(crate) struct WindowedEngine {
     sql_ctx: AtomicSqlContext,
-    runtime: tokio::runtime::Runtime,
+    runtime: QueryRuntime,
     source: Arc<dyn StreamSource>,
     spec: WindowedSpec,
     state: Mutex<StateStore>,
     watermark: Mutex<WatermarkTracker>,
-    checkpoint_dir: Option<PathBuf>,
+    staged: Mutex<Option<Staged>>,
+    commit: BatchCommit,
 }
 
 impl WindowedEngine {
     pub(crate) fn new(
         sql_ctx: AtomicSqlContext,
-        runtime: tokio::runtime::Runtime,
+        runtime: QueryRuntime,
         source: Arc<dyn StreamSource>,
         spec: WindowedSpec,
-        checkpoint_dir: Option<PathBuf>,
+        store: Option<CheckpointStore>,
     ) -> StructuredResult<Self> {
-        let watermark = WatermarkTracker::new(spec.watermark_delay_ms.unwrap_or(0));
-        let mut engine = WindowedEngine {
+        let mut watermark = WatermarkTracker::new(spec.watermark_delay_ms.unwrap_or(0));
+        let (commit, restored) = BatchCommit::open(store, source.clone())?;
+        let mut state = StateStore::new();
+        if let Some(bytes) = restored.filter(|b| !b.is_empty()) {
+            let snap: Snapshot =
+                decode_payload(&bytes).map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
+            state = StateStore::decode(&snap.store)?;
+            watermark.restore(snap.watermark_ms);
+        }
+        Ok(WindowedEngine {
             sql_ctx,
             runtime,
             source,
             spec,
-            state: Mutex::new(StateStore::new()),
+            state: Mutex::new(state),
             watermark: Mutex::new(watermark),
-            checkpoint_dir,
-        };
-        engine.maybe_restore()?;
-        Ok(engine)
+            staged: Mutex::new(None),
+            commit,
+        })
     }
 
-    /// Reload state + watermark from the checkpoint dir if one exists.
-    fn maybe_restore(&mut self) -> StructuredResult<()> {
-        let Some(dir) = &self.checkpoint_dir else {
-            return Ok(());
-        };
-        let path = dir.join("state.bin");
-        if !path.exists() {
-            return Ok(());
+    /// Record the batch's post-merge state and watermark so `commit` can promote them.
+    pub(crate) fn stage(&self, store: StateStore, watermark_ms: Option<u64>) {
+        *self.staged.lock() = Some(Staged {
+            store,
+            watermark_ms,
+        });
+    }
+
+    fn encode_snapshot(store: &StateStore, watermark_ms: Option<u64>) -> StructuredResult<Vec<u8>> {
+        Snapshot {
+            store: store.encode()?,
+            watermark_ms,
         }
-        let bytes = std::fs::read(&path).map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
-        let snap: Snapshot =
-            decode_payload(&bytes).map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
-        *self.state.get_mut() = StateStore::decode(&snap.store)?;
-        self.watermark.get_mut().restore(snap.watermark_ms);
+        .encode_wire()
+        .map_err(|e| StructuredError::Checkpoint(e.to_string()))
+    }
+
+    pub(crate) fn commit_staged(&self, batch_id: u64) -> StructuredResult<()> {
+        let staged = self.staged.lock().take();
+        self.commit.commit(batch_id, || match &staged {
+            Some(s) => Self::encode_snapshot(&s.store, s.watermark_ms),
+            None => Self::encode_snapshot(&self.state.lock(), self.watermark.lock().current()),
+        })?;
+        if let Some(s) = staged {
+            *self.state.lock() = s.store;
+            self.watermark.lock().restore(s.watermark_ms);
+        }
         Ok(())
     }
 
-    fn persist(&self) -> StructuredResult<()> {
-        let Some(dir) = &self.checkpoint_dir else {
-            return Ok(());
-        };
-        std::fs::create_dir_all(dir).map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
-        let snap = Snapshot {
-            store: self.state.lock().encode()?,
-            watermark_ms: self.watermark.lock().current(),
-        };
-        let bytes = snap
-            .encode_wire()
-            .map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
-        let tmp = dir.join("state.bin.tmp");
-        std::fs::write(&tmp, &bytes).map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
-        std::fs::rename(&tmp, dir.join("state.bin"))
-            .map_err(|e| StructuredError::Checkpoint(e.to_string()))?;
-        Ok(())
+    pub(crate) fn abort_staged(&self) {
+        *self.staged.lock() = None;
+        self.commit.abort();
+    }
+
+    pub(crate) fn committed_id(&self) -> Option<u64> {
+        self.commit.committed_batch_id()
     }
 
     /// The per-batch partial-aggregate SQL built from the spec.
@@ -200,49 +229,111 @@ impl WindowedEngine {
     }
 }
 
-// ── Arrow read helpers ────────────────────────────────────────────────────────
+fn prim<A: Array + 'static, T>(
+    arr: &dyn Array,
+    row: usize,
+    value: impl Fn(&A, usize) -> T,
+) -> Option<T> {
+    arr.as_any().downcast_ref::<A>().map(|a| value(a, row))
+}
 
+/// The stored integer of an integer or timestamp column, in the column's own unit.
+fn read_native_i64(arr: &dyn Array, row: usize) -> Option<i64> {
+    match arr.data_type() {
+        DataType::Int8 => prim(arr, row, |a: &Int8Array, r| i64::from(a.value(r))),
+        DataType::Int16 => prim(arr, row, |a: &Int16Array, r| i64::from(a.value(r))),
+        DataType::Int32 => prim(arr, row, |a: &Int32Array, r| i64::from(a.value(r))),
+        DataType::Int64 => prim(arr, row, |a: &Int64Array, r| a.value(r)),
+        DataType::UInt8 => prim(arr, row, |a: &UInt8Array, r| i64::from(a.value(r))),
+        DataType::UInt16 => prim(arr, row, |a: &UInt16Array, r| i64::from(a.value(r))),
+        DataType::UInt32 => prim(arr, row, |a: &UInt32Array, r| i64::from(a.value(r))),
+        DataType::UInt64 => prim(arr, row, |a: &UInt64Array, r| {
+            i64::try_from(a.value(r)).ok()
+        })
+        .flatten(),
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            prim(arr, row, |a: &TimestampSecondArray, r| a.value(r))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            prim(arr, row, |a: &TimestampMillisecondArray, r| a.value(r))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            prim(arr, row, |a: &TimestampMicrosecondArray, r| a.value(r))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            prim(arr, row, |a: &TimestampNanosecondArray, r| a.value(r))
+        }
+        _ => None,
+    }
+}
+
+/// An integer value or an event time in epoch milliseconds. Timestamp columns of any unit
+/// are converted to milliseconds; `None` for NULLs and non-integer columns.
 pub(crate) fn read_i64(arr: &dyn Array, row: usize) -> Option<i64> {
     if arr.is_null(row) {
         return None;
     }
-    if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
-        Some(a.value(row))
-    } else {
-        arr.as_any()
-            .downcast_ref::<Int32Array>()
-            .map(|a| a.value(row) as i64)
-    }
+    let raw = read_native_i64(arr, row)?;
+    Some(match arr.data_type() {
+        DataType::Timestamp(TimeUnit::Second, _) => raw.saturating_mul(1000),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => raw.div_euclid(1_000),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => raw.div_euclid(1_000_000),
+        _ => raw,
+    })
 }
 
-fn read_f64(arr: &dyn Array, row: usize) -> Option<f64> {
+/// An integer column value widened to `i128` so sums of `i64`/`u64` inputs cannot overflow.
+fn read_int(arr: &dyn Array, row: usize) -> Option<i128> {
     if arr.is_null(row) {
         return None;
     }
-    if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
-        Some(a.value(row))
-    } else if let Some(a) = arr.as_any().downcast_ref::<Float32Array>() {
-        Some(a.value(row) as f64)
-    } else if let Some(a) = arr.as_any().downcast_ref::<Int64Array>() {
-        Some(a.value(row) as f64)
-    } else {
-        arr.as_any()
-            .downcast_ref::<Int32Array>()
-            .map(|a| a.value(row) as f64)
+    if let DataType::UInt64 = arr.data_type() {
+        return prim(arr, row, |a: &UInt64Array, r| i128::from(a.value(r)));
+    }
+    read_native_i64(arr, row).map(i128::from)
+}
+
+pub(crate) fn read_f64(arr: &dyn Array, row: usize) -> Option<f64> {
+    if arr.is_null(row) {
+        return None;
+    }
+    match arr.data_type() {
+        DataType::Float64 => prim(arr, row, |a: &Float64Array, r| a.value(r)),
+        DataType::Float32 => prim(arr, row, |a: &Float32Array, r| f64::from(a.value(r))),
+        _ => read_int(arr, row).map(|v| v as f64),
     }
 }
 
-pub(crate) fn read_group(arr: &dyn Array, row: usize) -> GroupVal {
+/// One row's contribution to a SUM: exact `i128` for integer columns, `f64` for floats.
+pub(crate) fn sum_partial(arr: &dyn Array, row: usize) -> AggState {
+    match arr.data_type() {
+        DataType::Float32 | DataType::Float64 => AggState::Sum(read_f64(arr, row).unwrap_or(0.0)),
+        _ => AggState::SumInt(read_int(arr, row).unwrap_or(0)),
+    }
+}
+
+/// A grouping-key value. Strings and integer or timestamp columns are supported; any other
+/// column type is an error, since collapsing it to NULL would merge unrelated groups.
+pub(crate) fn read_group(arr: &dyn Array, row: usize) -> StructuredResult<GroupVal> {
     if arr.is_null(row) {
-        return GroupVal::Null;
+        return Ok(GroupVal::Null);
     }
-    if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-        GroupVal::Str(a.value(row).to_string())
-    } else if let Some(v) = read_i64(arr, row) {
-        GroupVal::Int(v)
-    } else {
-        GroupVal::Null
+    let unsupported = || {
+        StructuredError::Unsupported(format!(
+            "grouping on a column of type {:?} (supported: strings, integers, timestamps)",
+            arr.data_type()
+        ))
+    };
+    match arr.data_type() {
+        DataType::Utf8 => prim(arr, row, |a: &StringArray, r| {
+            GroupVal::Str(a.value(r).to_string())
+        }),
+        DataType::LargeUtf8 => prim(arr, row, |a: &LargeStringArray, r| {
+            GroupVal::Str(a.value(r).to_string())
+        }),
+        _ => read_native_i64(arr, row).map(GroupVal::Int),
     }
+    .ok_or_else(unsupported)
 }
 
 /// All window starts (multiples of `slide`) that cover event time `t_ms` in a window of `size_ms`.
@@ -277,6 +368,38 @@ fn batch_max_ms(batches: &[RecordBatch], col: &str) -> Option<u64> {
     max
 }
 
+/// Rewrite `col` as `Int64` epoch milliseconds in every batch so the window SQL, the
+/// sliding expansion and the watermark all see one representation, whatever integer or
+/// timestamp type the source uses.
+fn normalize_time_column(
+    batches: Vec<RecordBatch>,
+    col: &str,
+) -> StructuredResult<Vec<RecordBatch>> {
+    batches
+        .into_iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            let Ok(idx) = schema.index_of(col) else {
+                return Ok(batch);
+            };
+            let arr = batch.column(idx);
+            if *arr.data_type() == DataType::Int64 {
+                return Ok(batch);
+            }
+            let ms: Int64Array = (0..batch.num_rows())
+                .map(|row| read_i64(arr.as_ref(), row))
+                .collect();
+            let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
+            cols[idx] = Arc::new(ms);
+            let mut fields: Vec<Field> =
+                schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+            fields[idx] = Field::new(col, DataType::Int64, true);
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
+                .map_err(|e| StructuredError::Sql(format!("time column normalize: {e}")))
+        })
+        .collect()
+}
+
 impl WindowedEngine {
     /// Read one partial-result row into `(StateKey, Vec<AggState>)`.
     fn read_partial_row(
@@ -291,28 +414,21 @@ impl WindowedEngine {
         let ngroups = self.spec.group_cols.len();
         let mut group = Vec::with_capacity(ngroups);
         for g in 0..ngroups {
-            group.push(read_group(batch.column(1 + g).as_ref(), row));
+            group.push(read_group(batch.column(1 + g).as_ref(), row)?);
         }
 
         // Aggregate columns begin right after window_start + group columns.
         let mut col = 1 + ngroups;
         let mut states = Vec::with_capacity(self.spec.aggs.len());
         for agg in &self.spec.aggs {
+            let arr = batch.column(col);
             let st = match agg.kind {
-                AggKind::Count => {
-                    AggState::Count(read_i64(batch.column(col).as_ref(), row).unwrap_or(0))
-                }
-                AggKind::Sum => {
-                    AggState::Sum(read_f64(batch.column(col).as_ref(), row).unwrap_or(0.0))
-                }
-                AggKind::Min => {
-                    AggState::Min(read_f64(batch.column(col).as_ref(), row).unwrap_or(f64::MAX))
-                }
-                AggKind::Max => {
-                    AggState::Max(read_f64(batch.column(col).as_ref(), row).unwrap_or(f64::MIN))
-                }
+                AggKind::Count => AggState::Count(read_i64(arr.as_ref(), row).unwrap_or(0)),
+                AggKind::Sum => sum_partial(arr.as_ref(), row),
+                AggKind::Min => AggState::Min(read_f64(arr.as_ref(), row)),
+                AggKind::Max => AggState::Max(read_f64(arr.as_ref(), row)),
                 AggKind::Avg => AggState::Avg {
-                    sum: read_f64(batch.column(col).as_ref(), row).unwrap_or(0.0),
+                    sum: read_f64(arr.as_ref(), row).unwrap_or(0.0),
                     count: read_i64(batch.column(col + 1).as_ref(), row).unwrap_or(0),
                 },
             };
@@ -350,12 +466,12 @@ impl WindowedEngine {
             fields.push(Field::new(name, dt, true));
         }
         for agg in &s.aggs {
-            let dt = if agg.kind == AggKind::Count {
-                DataType::Int64
+            if agg.kind == AggKind::Count {
+                fields.push(Field::new(&agg.output_col, DataType::Int64, false));
             } else {
-                DataType::Float64
-            };
-            fields.push(Field::new(&agg.output_col, dt, false));
+                // Min, Max and Avg are NULL for a group that saw only NULL inputs.
+                fields.push(Field::new(&agg.output_col, DataType::Float64, true));
+            }
         }
         let schema = Arc::new(Schema::new(fields));
 
@@ -400,7 +516,8 @@ impl WindowedEngine {
                     .collect();
                 columns.push(Arc::new(Int64Array::from(vals)));
             } else {
-                let vals: Vec<f64> = cells.iter().map(|(_, st)| st[ai].output_value()).collect();
+                let vals: Vec<Option<f64>> =
+                    cells.iter().map(|(_, st)| st[ai].output_opt()).collect();
                 columns.push(Arc::new(Float64Array::from(vals)));
             }
         }
@@ -418,11 +535,12 @@ impl WindowedEngine {
 
     /// Driver-side per-batch work shared by the local and distributed engines: read
     /// the source batch, compute per-window partials via SQL, drop windows already
-    /// finalized (late), and advance the watermark. The caller applies these
-    /// partials to a state store (local `Mutex<StateStore>` for [`WindowedEngine`];
-    /// sharded worker stores for `DistributedStateEngine`) and emits.
-    pub(crate) fn compute_partials(&self, epoch: u64) -> StructuredResult<BatchPartials> {
-        let batches = self.source.next_batch(epoch);
+    /// finalized (late), and compute the post-batch watermark. Nothing is mutated except
+    /// the source position; the caller stages the new watermark (and, for the local
+    /// engine, the merged state store) and applies them on commit.
+    pub(crate) fn compute_partials(&self, time_ms: u64) -> StructuredResult<BatchPartials> {
+        let batches = self.source.next_batch(time_ms);
+        self.commit.stage_offsets();
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
         let wm_before = self.watermark.lock().current();
         if total_rows == 0 {
@@ -433,6 +551,7 @@ impl WindowedEngine {
             });
         }
 
+        let batches = normalize_time_column(batches, &self.spec.time_col)?;
         let batch_max = batch_max_ms(&batches, &self.spec.time_col);
         let is_sliding = self
             .spec
@@ -449,7 +568,7 @@ impl WindowedEngine {
             .register_batches("input", sql_batches)
             .map_err(|e| StructuredError::Sql(e.to_string()))?;
         let sql = self.partial_sql();
-        let partials = self.runtime.block_on(async {
+        let partials = block_on_query(&self.runtime, async {
             let df = self
                 .sql_ctx
                 .sql(&sql)
@@ -474,13 +593,13 @@ impl WindowedEngine {
             }
         }
 
+        let mut tracker = self.watermark.lock().clone();
         if let Some(m) = batch_max {
-            self.watermark.lock().observe_max(m);
+            tracker.observe_max(m);
         }
-        let wm_after = self.watermark.lock().current();
         Ok(BatchPartials {
             cells,
-            wm_after,
+            wm_after: tracker.current(),
             had_data: true,
         })
     }
@@ -498,13 +617,33 @@ pub(crate) struct BatchPartials {
 }
 
 impl BatchEngine for WindowedEngine {
-    fn post_commit(&self, epoch: u64) {
-        self.source.post_batch_commit(epoch);
+    fn kind(&self) -> &'static str {
+        "windowed aggregation"
     }
 
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn supports_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn committed_batch_id(&self) -> Option<u64> {
+        self.committed_id()
+    }
+
+    fn commit(&self, batch_id: u64) -> StructuredResult<()> {
+        self.commit_staged(batch_id)
+    }
+
+    fn abort(&self) {
+        self.abort_staged();
+    }
+
+    fn post_commit(&self, time_ms: u64) {
+        self.source.post_batch_commit(time_ms);
+    }
+
+    fn process(&self, time_ms: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let size = self.spec.window_size_ms;
-        let bp = self.compute_partials(epoch)?;
+        let bp = self.compute_partials(time_ms)?;
 
         if !bp.had_data {
             // No new data: only Complete mode re-emits the whole store.
@@ -520,39 +659,39 @@ impl BatchEngine for WindowedEngine {
             return Ok(vec![]);
         }
 
-        // Merge this batch's partials into the local store; track touched keys.
+        // Merge this batch's partials into a copy of the store; the live store only
+        // changes on commit.
+        let mut next = self.state.lock().clone();
         let mut touched: Vec<StateKey> = Vec::with_capacity(bp.cells.len());
-        {
-            let mut store = self.state.lock();
-            for (key, partial) in &bp.cells {
-                store.merge(key.clone(), partial.clone());
-                touched.push(key.clone());
-            }
+        for (key, partial) in &bp.cells {
+            next.merge(key.clone(), partial.clone());
+            touched.push(key.clone());
         }
 
-        // Emit per output mode.
         let emitted = match self.spec.mode {
             OutputMode::Update => {
-                let store = self.state.lock();
-                touched
+                let rows = touched
                     .iter()
-                    .filter_map(|k| store.get(k).map(|v| (k.clone(), v.clone())))
-                    .collect::<Vec<_>>()
+                    .filter_map(|k| next.get(k).map(|v| (k.clone(), v.clone())))
+                    .collect::<Vec<_>>();
+                // Windows the watermark has passed are final: later rows for them are
+                // dropped as late, so their state is no longer needed once emitted.
+                if self.spec.watermark_delay_ms.is_some()
+                    && let Some(w) = bp.wm_after
+                {
+                    next.evict_final(w, size);
+                }
+                rows
             }
             OutputMode::Append => match bp.wm_after {
-                Some(w) => self.state.lock().evict_final(w, size),
+                Some(w) => next.evict_final(w, size),
                 None => vec![],
             },
-            OutputMode::Complete => self
-                .state
-                .lock()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<Vec<_>>(),
+            OutputMode::Complete => next.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         };
 
         let out = self.emit_batch(&emitted)?;
-        self.persist()?;
+        self.stage(next, bp.wm_after);
         Ok(out)
     }
 }

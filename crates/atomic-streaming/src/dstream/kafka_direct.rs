@@ -300,6 +300,7 @@ impl InputStreamBase for DirectKafkaInputDStream {}
 /// In distributed mode, `extract_staged_pipeline()` returns the pre-built
 /// `KafkaConsume` op chain so `Context::collect_rdd` dispatches it to workers.
 /// In local mode, `compute(part)` fetches directly from Kafka.
+#[derive(Clone)]
 pub struct DirectKafkaBatchRdd {
     id: usize,
     brokers: String,
@@ -359,11 +360,11 @@ impl Rdd for DirectKafkaBatchRdd {
     type Item = String;
 
     fn get_rdd(&self) -> Arc<dyn Rdd<Item = Self::Item>> {
-        unimplemented!("DirectKafkaBatchRdd is not cloneable as Arc; use collect_rdd")
+        Arc::new(self.clone())
     }
 
     fn get_rdd_base(&self) -> Arc<dyn RddBase> {
-        unimplemented!("DirectKafkaBatchRdd: use get_rdd_id directly")
+        Arc::new(self.clone())
     }
 
     fn compute(

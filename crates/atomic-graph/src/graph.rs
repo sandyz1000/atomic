@@ -13,12 +13,14 @@ use atomic_compute::context::Context;
 use atomic_compute::rdd::TypedRdd;
 use atomic_data::distributed::WireSerde;
 
+use crate::error::GraphResult;
 use crate::topology::{Edge, EdgeTriplet, VertexId};
 
 /// A directed graph with vertex data `VD` and edge data `ED`, backed by RDDs.
 ///
 /// Transformation methods return a new [`Graph`]; the underlying RDDs are lazy, so
 /// no computation runs until an action (`collect_vertices`, an algorithm, …) fires.
+/// Actions return [`GraphResult`]: a failed job is an error, never an empty result.
 #[derive(Clone)]
 pub struct Graph<VD, ED> {
     ctx: Arc<Context>,
@@ -80,49 +82,67 @@ where
     }
 
     /// Number of vertices.
-    pub fn num_vertices(&self) -> u64 {
-        self.vertices.count().unwrap_or(0)
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Job`](crate::error::GraphError::Job) if the count job fails.
+    pub fn num_vertices(&self) -> GraphResult<u64> {
+        Ok(self.vertices.count()?)
     }
 
     /// Number of edges.
-    pub fn num_edges(&self) -> u64 {
-        self.edges.count().unwrap_or(0)
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Job`](crate::error::GraphError::Job) if the count job fails.
+    pub fn num_edges(&self) -> GraphResult<u64> {
+        Ok(self.edges.count()?)
     }
 
     /// Materialize the vertex set to the driver.
-    pub fn collect_vertices(&self) -> Vec<(VertexId, VD)> {
-        self.vertices.collect().unwrap_or_default()
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Job`](crate::error::GraphError::Job) if the collect job fails.
+    pub fn collect_vertices(&self) -> GraphResult<Vec<(VertexId, VD)>> {
+        Ok(self.vertices.collect()?)
     }
 
     /// Materialize the edge set to the driver.
-    pub fn collect_edges(&self) -> Vec<Edge<ED>> {
-        self.edges.collect().unwrap_or_default()
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Job`](crate::error::GraphError::Job) if the collect job fails.
+    pub fn collect_edges(&self) -> GraphResult<Vec<Edge<ED>>> {
+        Ok(self.edges.collect()?)
     }
 
     /// Return a randomly chosen vertex id, or `None` if the graph is empty.
     ///
     /// Samples one id uniformly. Only the ids cross the wire — vertex attributes are
     /// projected away before the driver-side sample.
-    pub fn pick_random_vertex(&self) -> Option<VertexId> {
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Job`](crate::error::GraphError::Job) if the sampling job fails.
+    pub fn pick_random_vertex(&self) -> GraphResult<Option<VertexId>> {
         let ids = self.vertices.clone().map_partitions(|iter| {
             Box::new(iter.map(|(vid, _)| vid)) as Box<dyn Iterator<Item = VertexId>>
         });
-        ids.take_sample(false, 1, rand::random::<u64>())
-            .ok()?
+        Ok(ids
+            .take_sample(false, 1, rand::random::<u64>())?
             .into_iter()
-            .next()
+            .next())
     }
 
     /// Return the edge attribute for `(src, dst)` if the edge exists.
     ///
     /// In local mode this filters the edge RDD on the driver; in distributed mode
     /// it dispatches the filter to workers.
-    pub fn find(&self, src: VertexId, dst: VertexId) -> Option<ED> {
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Job`](crate::error::GraphError::Job) if the lookup job fails.
+    pub fn find(&self, src: VertexId, dst: VertexId) -> GraphResult<Option<ED>> {
         let filtered = self.edges.clone().map_partitions(move |iter| {
             Box::new(iter.filter(move |e| e.src == src && e.dst == dst))
                 as Box<dyn Iterator<Item = Edge<ED>>>
         });
-        filtered.take(1).ok()?.into_iter().next().map(|e| e.attr)
+        Ok(filtered.take(1)?.into_iter().next().map(|e| e.attr))
     }
 
     /// Map each edge's attribute using the full edge triplet (source vertex + edge +
@@ -192,8 +212,7 @@ where
     ///
     /// Two shuffle joins attach the source and destination vertex attributes to
     /// each edge. This is the input a message-sending task consumes.
-    pub fn triplets(&self) -> TypedRdd<EdgeTriplet<VD, ED>>
-    {
+    pub fn triplets(&self) -> TypedRdd<EdgeTriplet<VD, ED>> {
         // edges keyed by src: (src, (dst, edge_attr))
         let by_src: TypedRdd<(VertexId, (VertexId, ED))> = self
             .edges
@@ -260,17 +279,17 @@ mod tests {
 
     #[test]
     fn test_find_hit() {
-        assert_eq!(sample().find(1, 2), Some(7));
+        assert_eq!(sample().find(1, 2).unwrap(), Some(7));
     }
 
     #[test]
     fn test_find_miss() {
-        assert_eq!(sample().find(2, 0), None);
+        assert_eq!(sample().find(2, 0).unwrap(), None);
     }
 
     #[test]
     fn test_pick_vertex() {
-        let vid = sample().pick_random_vertex().unwrap();
+        let vid = sample().pick_random_vertex().unwrap().unwrap();
         assert!([0, 1, 2].contains(&vid));
     }
 
@@ -278,14 +297,14 @@ mod tests {
     fn test_pick_empty() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_vertices_edges(ctx, vec![], vec![]);
-        assert_eq!(g.pick_random_vertex(), None);
+        assert_eq!(g.pick_random_vertex().unwrap(), None);
     }
 
     #[test]
     fn test_map_triplets() {
         // New edge attr = src_label + dst_label + weight.
         let g = sample().map_triplets(|t| t.src_attr + t.dst_attr + t.attr);
-        let mut edges = g.collect_edges();
+        let mut edges = g.collect_edges().unwrap();
         edges.sort_by_key(|e| e.src);
         assert_eq!(edges[0].attr, 100 + 200 + 5);
         assert_eq!(edges[1].attr, 200 + 300 + 7);
