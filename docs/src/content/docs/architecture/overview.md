@@ -19,8 +19,11 @@ moves through them.
 | `atomic-structured` | Continuous SQL/DataFrame queries with windows, joins, watermarks |
 | `atomic-graph` | Graph processing: `Graph<VD, ED>`, Pregel, built-in algorithms |
 | `atomic-py` / `atomic-js` | Python and Node.js bindings |
-| `atomic-cli` | Cross-compilation and binary distribution |
-| `atomic-k8s` | Kubernetes per-job worker allocation |
+| `atomic-worker` | Standalone worker binary with embedded Python and V8 |
+| `atomic-cli` | Cross-compilation, binary distribution, `submit-k8s` |
+| `atomic-k8s` | Kubernetes per-job worker allocation and driver `Job` spec |
+| `atomic-bootstrap` | Fetch-and-exec init container for `atomic submit-k8s --binary` |
+| `atomic-simtest` | Dev-only simulation harness for fault and differential tests |
 
 ## Execution flow
 
@@ -79,12 +82,17 @@ one registry entry.
 
 - **Local** (`Config::local()`) — every partition runs on a thread pool in the
   current process.
-- **Distributed** (`Config::builder().workers(...)`) — partitions are dispatched
-  as `TaskEnvelope`s over TCP to remote workers. Each worker runs the same
-  binary with `--worker --port N`.
+- **Distributed** (`Config::distributed_driver(local_ip, workers)`) — partitions
+  are dispatched as `TaskEnvelope`s over TCP to remote workers. Each worker runs
+  the same binary with `--worker --port N`.
+
+Distributed mode does not move every step to workers. Source data, the reduce side
+of shuffles, closure transforms, SQL, and parts of streaming and graph jobs run on the
+driver. The [Execution Matrix](/architecture/execution-matrix/) lists them per API.
 
 ## Related pages
 
 - [Execution Model](/architecture/execution-model/) — tasks, staged pipelines, version safety
+- [Execution Matrix](/architecture/execution-matrix/) — what runs on workers and what runs on the driver
 - [Shuffle](/architecture/shuffle/) — how data moves between stages
 - [The RDD API](/concepts/rdd-api/) — the transformation and action surface

@@ -1,6 +1,6 @@
 //! Pair-RDD joins — `join`, outer joins, and `cogroup`.
 //!
-//! Mirrors Spark's pair-RDD join examples. These joins are **shuffle-based**:
+//! These joins are **shuffle-based**:
 //! both sides are partitioned by key hash into two shuffle stages, so they run
 //! in local *and* distributed mode without collecting either dataset to the
 //! driver.

@@ -20,7 +20,8 @@ shuffle boundary into a map stage and a reduce stage.
 ```text
 1. Driver detects a ShuffleDependency in the RDD DAG.
 2. Driver encodes each parent partition as rkyv-encoded (K, V) bytes.
-3. Driver sends one ShuffleMap task per input partition to the workers.
+3. Driver sends one ShuffleMap task per input partition to the workers, after any
+   staged steps that precede the shuffle.
 4. Worker: decode (K, V) → partition by key → write buckets to the shuffle cache.
 5. Worker returns its shuffle server address in the task result.
 6. Driver registers the addresses with the MapOutputTracker.
@@ -29,8 +30,17 @@ shuffle boundary into a map stage and a reduce stage.
 ```
 
 Shuffle data is stored in the worker's in-memory shuffle cache and served by a
-per-worker HTTP server. The reduce side pulls buckets from each map worker;
-there is no direct worker-to-worker push.
+per-worker HTTP server. The map side runs on workers. The reduce side runs where
+`ShuffledRdd::compute` runs, which is the driver: it pulls the buckets from each map
+worker and merges them in the driver process. There is no direct worker-to-worker
+push, and workers do not run a reduce task. With an auth token configured, the shuffle
+server requires `Authorization: Bearer <token>`; with TLS configured, fetches use
+`https`.
+
+A map-output lookup waits up to `ATOMIC_MAP_OUTPUT_WAIT_SECS` (default 30) for a
+registered shuffle to receive locations. A reduce partition that draws from more than
+`ATOMIC_REDUCE_SPILL_THRESHOLD_RUNS` (default 64) map outputs reads them as
+disk-spilled lazy runs.
 
 ## Shuffle types
 
@@ -69,8 +79,11 @@ and `ShuffledRdd` uses it when computing the reduce stage.
 ## Fault recovery
 
 A reduce task that cannot fetch a bucket from a dead worker surfaces a
-`FetchFailed` error. The scheduler invalidates that map output, marks the
-producing map stage failed, and recomputes only the lost partition. When a
-heartbeat detects a worker death, the scheduler proactively unregisters every
+`FetchFailed` error for that map id. The scheduler invalidates that map output, marks the
+producing map stage failed, and recomputes only the lost partition on a live worker.
+When a heartbeat detects a worker death, the scheduler proactively unregisters every
 map output that worker held, so the next reduce attempt recomputes from lineage
-rather than retrying a dead address.
+rather than retrying a dead address. Each map partition has one failure budget,
+`max_task_failures`, shared by task retries and stage resubmits. A partition that spends
+it fails the stage with `MaxTaskFailures`. If no live worker can recompute a lost
+partition, the job fails with `JobAborted`.

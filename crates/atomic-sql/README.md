@@ -5,10 +5,10 @@ SQL query layer for the Atomic distributed compute framework.
 **DataFusion** handles SQL parsing and query optimization.  
 **atomic-compute** handles parallel data materialization across partitions.
 
-This mirrors the Spark SQL → Spark Core relationship: DataFusion's optimizer
-produces a physical plan, and atomic-compute's scheduler executes the leaf
-scan nodes in parallel (local threads in local mode, remote workers in
-distributed mode).
+DataFusion's optimizer produces a physical plan, and every operator of that plan runs on
+the driver. The leaf scan of an RDD-backed table reads its partitions through
+atomic-compute's driver scheduler. Parquet, CSV and JSON files are read by DataFusion on
+the driver. See the execution matrix in the documentation for what runs where.
 
 ---
 

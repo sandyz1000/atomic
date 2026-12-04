@@ -1,0 +1,149 @@
+---
+title: Troubleshooting
+description: Causes and fixes for common distributed-mode failures.
+---
+
+Set `RUST_LOG=info` (or `debug`) on the driver and the workers to see the log lines
+quoted below.
+
+## Worker rejected: registry fingerprint mismatch
+
+Symptom. The driver logs `refusing worker <addr> (id=...): registry fingerprint mismatch:
+driver=0x..., worker=0x...; redeploy the worker with the driver's binary`, and a job
+fails with `worker <addr> rejected: ...` or `NoCompatibleWorker` when no worker is
+accepted.
+
+Cause. The worker runs a different task registry than the driver. Changing a `#[task]`
+body, signature, or name changes the registry fingerprint, and so does building from a
+different release. The scheduler refuses the worker before it sends any task.
+
+Fix. Rebuild the binary, run `atomic ship` to every worker, and restart them. In
+Kubernetes, use one image for the driver and workers. Check that both sides were built
+from the same commit with the same cargo features.
+
+## Worker rejected: no registry fingerprint
+
+Symptom. `no registry fingerprint advertised (old binary?); allow_unversioned_workers is
+off`.
+
+Cause. The worker reports fingerprint 0, which means a binary without version
+information. The driver refuses it by default.
+
+Fix. Redeploy the worker with a current build. To accept such workers anyway, set
+`allow_unversioned_workers` in `Config` or `ATOMIC_ALLOW_UNVERSIONED_WORKERS=true` where
+the environment is read (see [Configuration](/guides/configuration/#reliability)). Do
+this only on a trusted network, because the driver cannot check which code the worker
+runs.
+
+## Worker authentication failures
+
+Symptom. A task submission fails with an I/O error such as an unexpected end of file or a
+connection reset, and the worker logs `rejected unauthenticated connection`. For
+shuffle and registration endpoints the log says `rejected unauthenticated request`, and
+for the shutdown port `rejected unauthenticated signal` or `rejected signal with bad
+token`. `atomic stop` reports a worker as "still listens".
+
+Cause. A worker with `ATOMIC_AUTH_TOKEN` set requires the first frame of every
+connection to be an `Auth` frame with a matching token, and drops anything else without
+a response. The driver's token is missing or different.
+
+Fix. Set the same `ATOMIC_AUTH_TOKEN` on the driver, every worker, and `atomic stop`.
+Use `ATOMIC_AUTH_TOKEN` in the environment rather than `--auth-token`, because flags show
+in `ps`. In Kubernetes, check that every pod reads the token from the same Secret.
+
+## Frame size limit
+
+Symptom. An error such as `frame payload of N bytes exceeds the M byte limit`, or a
+worker answering with an `Error` frame about an over-size frame.
+
+Cause. Every transport frame is capped at 64 MiB by default. A partition whose encoded
+bytes, or a result, is larger than the cap cannot be framed.
+
+Fix. Use more partitions so each is smaller, or raise the cap with `ATOMIC_MAX_FRAME_LEN`
+(bytes) on the driver and every worker. The setting is read once per process, and values
+above `u32::MAX` are capped.
+
+## Job timeout
+
+Symptom. `job <id> exceeded its <duration> deadline` (`JobTimeout`).
+
+Cause. `job_timeout` / `ATOMIC_JOB_TIMEOUT_SECS` bounds one job's wall-clock time,
+including queueing, dispatch retries and stage resubmits. Tasks already started on a worker
+keep running there and their results are discarded.
+
+Fix. Raise the budget, or set it to `0` to disable it. If jobs run long because workers are
+at capacity, add workers or reduce partitions.
+
+## Max task failures
+
+Symptom. `max task failures reached: ...` (`MaxTaskFailures`).
+
+Cause. One `(stage, partition)` failed `max_task_failures` times (default 4). Task
+retries and stage resubmits share this budget. Typical causes are a task that panics or
+returns an error on specific data, a worker that keeps dying, and an out-of-memory kill.
+
+Fix. Read the worker logs for the underlying error: a panic is reported as a `FatalFailure`
+result with the panic text. Fix the data or the task. Raise `ATOMIC_MAX_TASK_FAILURES`
+only when the failures are transient.
+
+## Job aborted: lost shuffle output
+
+Symptom. `job aborted: ...` (`JobAborted`) after a worker died.
+
+Cause. A map output was lost with its worker and no live worker could recompute it.
+
+Fix. Check that at least one worker is alive and registered, and see why the worker
+died. Enable `ATOMIC_HEARTBEAT_INTERVAL_SECS` so the driver removes dead workers
+promptly.
+
+## Shuffle fetch waits and times out
+
+Symptom. A reduce task fails with a gateway timeout from the map-output server.
+
+Cause. The shuffle is registered, but no map output arrived within
+`ATOMIC_MAP_OUTPUT_WAIT_SECS` (default 30).
+
+Fix. Check that the map stage's workers are alive. Raise the variable if map stages
+legitimately take longer than the wait.
+
+## TLS on the task port
+
+Symptom. The worker logs `TLS handshake failed`, or the driver cannot complete a task
+exchange with a worker that has TLS configured.
+
+Cause. A worker with `ATOMIC_TLS_*` set wraps its task port in TLS, and the driver's
+task client connects over plain TCP.
+
+Fix. Do not set `ATOMIC_TLS_*` on workers that receive driver tasks until the driver
+dispatch path supports TLS. Shuffle HTTP is the part TLS protects today; see
+[Configuration](/guides/configuration/#tls).
+
+## Reproduce a simulated failure
+
+`atomic-simtest` runs the engine against scripted faults: fake workers that fail, hang,
+or close mid-response, a proxy that drops or corrupts frames, and generated pipelines
+checked against a sequential oracle. Every random choice comes from one seed. A failing
+randomized test prints a line such as:
+
+```text
+ATOMIC_SIM_SEED=1234567890
+```
+
+Replay the same fault schedule with that value:
+
+```bash
+ATOMIC_SIM_SEED=1234567890 cargo test -p atomic-simtest
+ATOMIC_SIM_SEED=1234567890 cargo test -p atomic-engine --test test_pipeline_diff
+```
+
+`ATOMIC_SIM_CASES` sets the number of generated pipelines. The real-process tests need
+the `integration` binary:
+
+```bash
+cargo build -p atomic-engine --bin integration
+cargo test -p atomic-simtest -- --ignored
+```
+
+`ATOMIC_INTEGRATION_BIN` overrides where the harness looks for it. A malformed
+`ATOMIC_SIM_SEED` panics instead of being ignored, so a replay never silently runs a
+different schedule.

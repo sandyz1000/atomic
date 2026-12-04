@@ -13,9 +13,9 @@ export default defineConfig({
         light: './src/assets/logo-light.svg',
         dark: './src/assets/logo-dark.svg',
       },
-      social: {
-        github: 'https://github.com/sandyz1000/atomic',
-      },
+      social: [
+        { icon: 'github', label: 'GitHub', href: 'https://github.com/sandyz1000/atomic' },
+      ],
       editLink: {
         baseUrl: 'https://github.com/sandyz1000/atomic/edit/main/docs/src/content/docs/',
       },
@@ -48,10 +48,13 @@ export default defineConfig({
             { label: 'Getting Started', link: '/guides/getting-started/' },
             { label: 'SQL and DataFrames', link: '/guides/sql/' },
             { label: 'Streaming', link: '/guides/streaming/' },
+            { label: 'Structured Streaming', link: '/guides/structured-streaming/' },
             { label: 'Graph Processing', link: '/guides/graph/' },
-            { label: 'Distributed Subagents', link: '/guides/agent-step/' },
+            { label: 'pi-atomic MCP Server', link: '/guides/pi-atomic/' },
             { label: 'Configuration', link: '/guides/configuration/' },
             { label: 'Deployment', link: '/guides/deployment/' },
+            { label: 'Kubernetes', link: '/guides/kubernetes/' },
+            { label: 'Troubleshooting', link: '/guides/troubleshooting/' },
           ],
         },
         {
@@ -63,6 +66,7 @@ export default defineConfig({
           items: [
             { label: 'Overview', link: '/architecture/overview/' },
             { label: 'Execution Model', link: '/architecture/execution-model/' },
+            { label: 'Execution Matrix', link: '/architecture/execution-matrix/' },
             { label: 'Shuffle', link: '/architecture/shuffle/' },
           ],
         },

@@ -75,7 +75,24 @@ parallelize_typed(data, n)
 
 When an action fires, the whole op chain is sent as one `TaskEnvelope` per
 partition. The action methods (`collect`, `count`, `take`, `reduce_task`,
-`fold_task`, and the rest) check for a staged pipeline and dispatch it.
+`fold_task`, and the rest) check for a staged pipeline and dispatch it with
+`Context::dispatch_pipeline`.
+
+A staged plan is also an RDD node. A transform that cannot run on workers, such as a
+closure `map`, reads the plan's result on the driver, so the next `_task` transform
+starts a new plan. The source partitions of a plan are encoded on the driver when an
+action fires.
+
+## Failure handling
+
+A worker that panics inside a task fails that task only: the panic is caught and
+reported as a `FatalFailure` result, and the worker keeps serving. A malformed frame is
+answered with an `Error` frame and ends only its connection.
+
+The driver counts failures per `(stage, partition)`. Task retries and stage resubmits
+draw on one budget, `max_task_failures` (default 4); a partition that spends it fails
+the job with `MaxTaskFailures`. `job_timeout` bounds a whole job and fails it with
+`JobTimeout`. See [Configuration](/guides/configuration/#reliability).
 
 ## Binary version safety
 
@@ -99,12 +116,21 @@ worker advertises  = 0xdeadbeef...  → proceed
 worker advertises  = 0xbadcafe0...  → log error: fingerprint mismatch, redeploy workers
 ```
 
-The check runs at registration, before any task is dispatched, so a mismatched
-worker fails early rather than silently diverging.
+The check runs at registration, before any task is dispatched. The scheduler
+refuses a worker whose fingerprint differs (`WorkerRejected`) and never sends it a
+task. A worker that advertises fingerprint 0, meaning a binary with no version
+information, is refused as well unless `allow_unversioned_workers` is set. Tasks
+registered by hand (`register_*!`) and built-in tasks contribute a hash derived from
+the crate version and the op name, so binaries from different releases disagree.
+
+Two entries that share a task name but are different functions make the binary panic
+at startup, instead of dispatching the wrong code.
 
 ## Cross-language tasks
 
-Python and JavaScript tasks travel with the job and need no recompilation:
+Python and JavaScript tasks travel with the job and need no recompilation. They are
+arbitrary code execution on the worker by design; see
+[`SECURITY.md`](https://github.com/sandyz1000/atomic/blob/main/SECURITY.md):
 
 - Python functions are serialized with `cloudpickle` and run on the worker's
   embedded PyO3 runtime.

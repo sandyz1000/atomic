@@ -42,7 +42,8 @@ let result = ctx
 ## Actions
 
 Actions run the DAG and return to the driver. In distributed mode they dispatch
-the staged pipeline and aggregate the results.
+the staged pipeline and aggregate the results on the driver. Source data is produced
+and encoded on the driver. See the [Execution Matrix](/architecture/execution-matrix/).
 
 | Action | Returns |
 |---|---|
@@ -67,7 +68,9 @@ RDDs of `(K, V)` pairs support keyed operations. The keyed reductions and joins
 are shuffle-based: they redistribute data by key across two stages rather than
 collecting the full dataset to the driver. The reductions take a registered task,
 like the narrow transforms — there is no closure form, so a job runs identically
-in local and distributed mode.
+in local and distributed mode. In distributed mode the map side of a shuffle runs on
+workers and the reduce side runs on the driver; see the
+[Execution Matrix](/architecture/execution-matrix/).
 
 | Method | Trait | Description |
 |---|---|---|

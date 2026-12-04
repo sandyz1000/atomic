@@ -142,7 +142,9 @@ Configure the driver to connect to workers:
 import os
 os.environ["ATOMIC_DEPLOYMENT_MODE"] = "distributed"
 os.environ["ATOMIC_LOCAL_IP"] = "10.0.0.100"  # driver's IP
-os.environ["ATOMIC_WORKERS"] = "10.0.0.101:10001,10.0.0.102:10001"
+# Workers are read from ~/hosts.conf:
+#   master = "10.0.0.100:10000"
+#   slaves = ["atomic@10.0.0.101:10001", "atomic@10.0.0.102:10001"]
 
 import atomic_compute
 ctx = atomic_compute.Context()
@@ -154,13 +156,13 @@ Or in Rust:
 use std::net::{Ipv4Addr, SocketAddrV4};
 use atomic_compute::env::Config;
 
-let config = Config::builder()
-    .local_ip("10.0.0.100".parse()?)
-    .workers(vec![
+let config = Config::distributed_driver(
+    "10.0.0.100".parse()?,
+    vec![
         "10.0.0.101:10001".parse()?,
         "10.0.0.102:10001".parse()?,
-    ])
-    .build();
+    ],
+);
 let ctx = Context::new_with_config(config)?;
 ```
 
@@ -203,10 +205,10 @@ result = g.run_pregel(
 
 ## 8. S3 I/O
 
-Text file RDDs support `s3://` URIs when the crate is built with the `s3` feature.
+Text file RDDs support `s3://` URIs. S3 support is always compiled in; credentials come from the standard AWS environment variables or an instance role.
 
 ```python
-# Python (build with: maturin develop --features s3)
+# Python
 import atomic_compute
 ctx = atomic_compute.Context()
 
@@ -218,7 +220,7 @@ rdd.map(str.upper).save_as_text_file("s3://my-bucket/output/")
 ```
 
 ```typescript
-// TypeScript (build with: napi build --features s3)
+// TypeScript
 const rdd = ctx.textFile('s3://my-bucket/data/logs/');
 rdd.map((line: string) => line.toUpperCase()).saveAsTextFile('s3://my-bucket/output/');
 ```

@@ -151,31 +151,31 @@ impl DataFrame {
     }
 
     /// Set intersection with another DataFrame, deduplicated (distinct rows in both). Mirrors
-    /// Spark `intersect`. DataFusion's plain `intersect` keeps duplicates, so this uses
+    /// Distinct set intersection. DataFusion's plain `intersect` keeps duplicates, so this uses
     /// `intersect_distinct`.
     pub fn intersect(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.intersect_distinct(other.inner)?))
     }
 
-    /// Duplicate-preserving intersection (`INTERSECT ALL`). Mirrors Spark `intersectAll`.
+    /// Duplicate-preserving intersection (`INTERSECT ALL`).
     ///
     /// Multiplicity follows DataFusion's `INTERSECT ALL`, which keeps every left-side row that has
-    /// a match rather than Spark's exact `min(m, n)` per row — the two agree when the right side
+    /// a match rather than an exact `min(m, n)` per row — the two agree when the right side
     /// has no duplicates.
     pub fn intersect_all(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.intersect(other.inner)?))
     }
 
     /// Set difference, deduplicated: distinct rows in `self` not present in `other`. Mirrors
-    /// Spark `except`. DataFusion's plain `except` keeps duplicates, so this uses
+    /// Distinct set difference. DataFusion's plain `except` keeps duplicates, so this uses
     /// `except_distinct`.
     pub fn except(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.except_distinct(other.inner)?))
     }
 
-    /// Duplicate-preserving difference (`EXCEPT ALL`). Mirrors Spark `exceptAll`.
+    /// Duplicate-preserving difference (`EXCEPT ALL`).
     ///
-    /// Multiplicity follows DataFusion's `EXCEPT ALL` rather than Spark's exact `max(m - n, 0)`
+    /// Multiplicity follows DataFusion's `EXCEPT ALL` rather than an exact `max(m - n, 0)`
     /// per row; the two agree when neither side has duplicates.
     pub fn except_all(self, other: DataFrame) -> Result<Self> {
         Ok(Self::new(self.inner.except(other.inner)?))
@@ -503,8 +503,8 @@ impl DataFrame {
     /// Values of `column` that occur in at least `support` (a fraction in `0.0..=1.0`) of the
     /// rows, returned as `(value, count)` rows ordered by descending count.
     ///
-    /// Unlike Spark's `stat.freqItems`, which returns a single row of per-column arrays and
-    /// uses an approximate sketch, this is an exact count over one column.
+    /// Unlike an approximate-sketch statistic that returns one row of per-column arrays,
+    /// this is an exact count over one column.
     pub async fn freq_items(&self, column: &str, support: f64) -> Result<Self> {
         use datafusion::functions_aggregate::expr_fn::count;
         let total = self.inner.clone().count().await? as f64;
@@ -556,7 +556,7 @@ impl DataFrame {
         Ok(())
     }
 
-    /// Rename all columns at once (Spark `toDF`), returning a new DataFrame.
+    /// Rename all columns at once, returning a new DataFrame.
     pub fn to_df(self, col_names: &[&str]) -> Result<Self> {
         let existing: Vec<String> = self
             .inner

@@ -1,6 +1,6 @@
 //! RDD persistence — `cache`, `persist`, `unpersist`, and `checkpoint`.
 //!
-//! Mirrors Spark's caching example. A global counter inside the mapped task
+//! A global counter inside the mapped task
 //! lets us *observe* recomputation: each element computed bumps the counter, so
 //! we can prove that a cached RDD is computed once and reused on later actions.
 //!

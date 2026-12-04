@@ -1,6 +1,6 @@
 # TypeScript / JavaScript Examples
 
-Spark-like jobs written in TypeScript using the `@atomic-compute/js` native Node.js module,
+Distributed jobs written in TypeScript using the `@atomic-compute/js` native Node.js module,
 backed by the Atomic Rust engine via napi-rs.
 
 ## Prerequisites

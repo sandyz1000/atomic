@@ -2,10 +2,14 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.x     | :white_check_mark: |
-| < 1.0   | :x:                |
+Atomic is pre-1.0. The workspace version is `0.1.0`, and the first beta is `0.1.0-beta.1`.
+Security fixes land on `main` and ship in the latest `0.1.x` release or beta; earlier
+pre-releases do not receive backports.
+
+| Version | Supported |
+| ------- | --------- |
+| latest `0.1.x` (including `0.1.0-beta.*`) | Yes |
+| anything older | No |
 
 ## Reporting a Vulnerability
 
@@ -38,9 +42,98 @@ The following are **out of scope** for the security program:
 - Theoretical vulnerabilities without a practical attack path
 - Denial of service from running untrusted user-provided RDD tasks (workers execute arbitrary user code by design; isolate worker machines accordingly)
 
+## Threat Model
+
+This section states what the code does today. A deployment is only as strong as the weakest
+setting below, so read it with the operator checklist that follows.
+
+### Trust boundaries
+
+- **Driver to worker (TCP task port).** A worker executes whatever task envelope a peer sends
+  to its task port. The only access control is the shared cluster auth token. Without
+  `ATOMIC_AUTH_TOKEN`, any process that can reach the port can run registered Rust tasks and,
+  on a worker with the embedded runtimes (`atomic-worker`), arbitrary Python and JavaScript.
+- **Worker to worker (shuffle HTTP) and worker to driver (registration HTTP).** These
+  endpoints require `Authorization: Bearer <token>` when a token is configured.
+- **Shutdown signal port (task port + 10).** A signal must carry the token when one is
+  configured; a missing or wrong token is dropped.
+- **Operator to worker host (SSH/SFTP).** `atomic ship` verifies the host key against
+  `~/.ssh/known_hosts` and rejects unknown hosts.
+
+### Code execution
+
+- **Rust tasks** are dispatched by string ID against a registry linked into the binary. A
+  worker cannot run a function it was not built with, and the registry fingerprint check
+  refuses workers built from a different registry.
+- **Python and JavaScript tasks are arbitrary code execution by design.** The function
+  travels in the task envelope (Python through `cloudpickle`/`pickle`, JavaScript as source
+  text) and runs on the worker with the worker process's privileges. Only workers built with
+  the `python` or `js` runtime feature (the `atomic-worker` binary enables both) accept these
+  tasks.
+- **JavaScript** runs in a V8 isolate created by `deno_core` with default options. No Deno
+  extensions are registered, so the isolate exposes no filesystem or network operations.
+  Isolate state, including `globalThis`, persists across tasks on the same worker thread.
+- **Python** runs in the worker process's embedded interpreter. The interpreter is not
+  sandboxed, and CPython cannot be fully contained from inside the process: a Python task can
+  read the worker's files, open network connections, and read the worker's environment,
+  which holds `ATOMIC_AUTH_TOKEN` when the token is supplied that way. The `ATOMIC_*` and AWS
+  credential variables are visible to it.
+- The baseline has no `ATOMIC_ALLOW_CODE_SHIPPING` switch and no sandbox module. The auth
+  token is the only gate on Python and JavaScript execution, so treat the token as a
+  credential that grants code execution on every worker.
+
+### Transport
+
+- **Frame size.** Every transport frame carries a length that readers check against a cap
+  before allocating: 64 MiB by default, configurable with `ATOMIC_MAX_FRAME_LEN`. The first
+  frame of a connection to a worker with a token must be an `Auth` frame of at most 4 KiB;
+  anything else is dropped before its payload is read. A frame header must arrive within 30
+  seconds. A malformed frame is answered with an `Error` frame and ends only that connection.
+- **Token comparison** is constant time.
+- **Wire decoding.** Envelopes are `rkyv` with validation, carry a schema version, and are
+  rejected on a version mismatch. `fuzz/` holds targets for the frame and envelope decoders.
+- **TLS.** The shuffle HTTP server and its fetch client speak TLS when `ATOMIC_TLS_CA_CERT`,
+  `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` are set, and the server requires a client certificate
+  signed by the CA. A worker with the same settings also wraps its task port in TLS, but the
+  driver's task-dispatch client connects over plain TCP and does not perform a TLS handshake
+  today. Tasks therefore travel unencrypted from the driver, and the token is sent in clear
+  on that connection; isolate the driver-to-worker network (see below).
+- **Without a token** every endpoint above accepts any peer that can reach it. Run without a
+  token only on a network where every peer is trusted.
+
+### Supply chain
+
+- `atomic ship` uploads to `<path>.tmp`, verifies the SHA-256 on the remote host, and only
+  then renames. `--sha256` pins the expected hash, the hash of the shipped binary is recorded
+  in `.atomic/cluster.toml`, and `atomic submit` without `--workers` refuses a rebuilt binary
+  whose hash differs from the recorded one.
+- `atomic submit-k8s --binary` records the binary's SHA-256 in the Job. `atomic-bootstrap`
+  requires `ATOMIC_FETCH_SHA256` and writes nothing unless the downloaded bytes match.
+- CI runs `cargo deny check licenses bans advisories`.
+
+### Recommended hardened deployment
+
+- Run workers as containers as a non-root user with a read-only root filesystem, no
+  privilege escalation and all capabilities dropped. The Helm chart in `deploy/helm/atomic`
+  and the images built from `deploy/Dockerfile` and `deploy/Dockerfile.worker` do this by
+  default.
+- Set `ATOMIC_AUTH_TOKEN` from a Kubernetes `Secret` (`auth.enabled=true`, the chart default).
+  Never put the token in a ConfigMap, a command line, or an image.
+- Keep the `NetworkPolicy` the chart installs (`networkPolicy.enabled=true`): workers accept
+  connections only from the driver and from other workers, and open connections only to other
+  workers. Use a CNI that enforces `NetworkPolicy`.
+- Do not expose the task port, the signal port, or the shuffle port outside the cluster
+  network.
+- Use the generic `atomic-worker` image (Python and V8) only for jobs whose submitters you
+  trust with code execution. Use the driver's own image, which has no embedded runtimes unless
+  the application enables them, for Rust-only jobs.
+- Expose `pi-atomic` over HTTP only on loopback, or behind a bearer token of at least 16
+  characters with an explicit Host allow-list (see the `pi-atomic` guide).
+
 ## Security Considerations for Operators
 
 - **Worker isolation**: Workers execute arbitrary Rust `#[task]` functions linked into the binary at compile time and Python/JavaScript tasks at runtime. Run workers on isolated machines or containers with appropriate resource limits.
-- **TLS**: Enable mTLS for worker communication in production by setting the `Config::tls_*` fields or `ATOMIC_TLS_*` env vars (mTLS support is built in — no feature flag needed).
+- **Auth token**: Set `ATOMIC_AUTH_TOKEN` identically on the driver and every worker.
+- **TLS**: Set `Config::tls_*` or the `ATOMIC_TLS_*` env vars to protect the shuffle path. TLS is always compiled in; there is no feature flag. See the threat model above for what TLS covers today.
 - **S3 credentials**: Use IAM instance roles or environment variables; never embed credentials in source code.
 - **SSH key management**: `atomic ship` reads SSH private keys from the default agent or key path; ensure key permissions are `0600`.

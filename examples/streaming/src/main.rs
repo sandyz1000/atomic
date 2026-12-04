@@ -1,6 +1,6 @@
 //! Micro-batch streaming word count — `atomic-streaming` example.
 //!
-//! Mirrors Spark Streaming's `NetworkWordCount`, but driven by a
+//! A network-style word count driven by a
 //! `queue_stream` instead of a live TCP socket so the run is deterministic and
 //! CI-friendly. Each queued RDD is one "batch" of input lines; the DStream
 //! pipeline tokenizes, pairs, and the output operation aggregates per batch.

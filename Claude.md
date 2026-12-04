@@ -27,22 +27,28 @@ on structure, naming, and readability.
 ## Development Commands
 
 ```bash
-# Build (mTLS and S3 are built in — no feature flags needed)
+# Build. mTLS and S3 are always compiled in; there are no `tls` or `s3` features.
+# Optional features: `kafka` (atomic-streaming, atomic-structured, atomic-compute), `k8s`
+# (atomic-compute, atomic-cli), `avro` (atomic-sql, atomic-py, atomic-js), and
+# `python`/`js`/`embedded-runtime` (atomic-compute; atomic-worker enables both).
 cargo build
 cargo build --release
 
 # Test (excludes atomic-py and atomic-worker by design)
 cargo test --workspace --exclude atomic-py --exclude atomic-worker
-cargo test -p atomic -- test_reduce_by_key_basic     # one test by name
-cargo test -p atomic -- test_distributed             # distributed integration test
+cargo test -p atomic-engine -- test_reduce_key_sum    # one test by name (root package)
+cargo test -p atomic-simtest                             # simulation harness self-tests
 
 # Distributed tests requiring a pre-built binary
-cargo build --release -p atomic
-cargo test -p atomic -- --test-threads=1 --ignored
+cargo build --release -p atomic-engine
+cargo test -p atomic-engine -- --test-threads=1 --ignored
 
-# Examples
-cargo run --example task_wordcount
-cargo run --example pi
+# Examples (each is its own package)
+cargo run -p task_wordcount
+cargo run -p pi
+
+# Fuzz targets (nightly, not a workspace member)
+cd fuzz && cargo fuzz run parse_transport_header
 
 # Python bindings (requires maturin)
 cd crates/atomic-py && pip install maturin && maturin develop --release && pytest tests/
@@ -59,7 +65,8 @@ atomic ship --workers user@host1,user@host2
 # CI locally (mirrors GitHub Actions)
 cargo test --workspace --exclude atomic-py --exclude atomic-worker -- --test-threads=4
 cargo fmt --all -- --check
-cargo clippy --workspace --exclude atomic-py --exclude atomic-worker -- -D warnings
+cargo clippy --workspace --exclude atomic-py --exclude atomic-worker --all-targets -- -D warnings
+scripts/check_no_forbidden_terms.sh
 ```
 
 ## Project Goal
@@ -81,8 +88,6 @@ ID instead of shipping serialized closures. Distributed wire payloads use rkyv.
 - `atomic-structured`: continuous SQL/DataFrame queries — windows, stream-stream joins,
   watermarks, mergeable-aggregate state store, sinks. Built on `atomic-sql`.
 - `atomic-graph`: graph processing — `Graph<VD,ED>`, Pregel engine, built-in algorithms.
-- `atomic-nlq`: natural-language query layer — agentic `WorkflowPlan` loop + LLM-native
-  DataFusion nodes + vector index. Uses OpenAI.
 - `atomic-py` / `atomic-js`: Python (PyO3/maturin) and Node.js (NAPI) bindings; mirror `TypedRdd`.
 - `atomic-worker`: standalone worker binary with embedded PyO3 + V8.
 - `atomic-cli`: cross-compilation, secure binary distribution to workers, and ad-hoc
@@ -92,7 +97,16 @@ ID instead of shipping serialized closures. Distributed wire payloads use rkyv.
 - `atomic-bootstrap`: tiny fetch-and-exec binary, published as a generic container
   image, that lets `atomic submit-k8s --binary` stage a driver binary to S3 and run it
   with no per-job image build.
-- `atomic-utils`, `atomic-tests`: shared utilities and the integration suite.
+- `atomic-runtime-macros`: the `#[task]` and `task_fn!` proc-macros and the `register_*!` macros.
+- `atomic-utils`: shared sampling and random-number helpers.
+- `atomic-simtest`: dev-only simulation harness (scripted fake workers, a fault-injecting TCP
+  proxy, a sequential oracle, `proptest` pipeline generation). Dev-dependencies only; never
+  linked into a shipped binary.
+- Root package `atomic-engine`: the `integration` binary (`integration/`) and the test suites in
+  `tests/`.
+- `fuzz/`: `cargo-fuzz` targets for the transport frame and envelope decoders. Not a workspace
+  member (nightly).
+- `packages/pi-atomic`: MCP server that exposes SQL and registered tasks as tools.
 
 ## RDD API Convention
 
@@ -146,6 +160,9 @@ binary: `./my_app --worker --port 10001`.
 - **Shuffle** — `reduce_by_key` / `group_by_key` are lazy (`ShuffleDependency` + `ShuffledRdd`).
   The scheduler splits the DAG at shuffle boundaries. Map output lives in `DashMapShuffleCache`,
   served over HTTP by `ShuffleManager`; `ShuffleFetcher` pulls on the reduce side.
+- **SQL plan fragments** — once SQL stages are dispatched to workers, a plan fragment is
+  `datafusion-proto` protobuf carried as opaque bytes inside the rkyv `TaskEnvelope`. This is the
+  only non-rkyv wire payload besides the Python/JS JSON payloads.
 
 ## Distributed Contract
 
@@ -169,16 +186,17 @@ op_id, so a stale worker fails loudly at dispatch instead of running old code.
 - Keep the Rust, Python, and JS RDD APIs in parity — they are co-equal surfaces over one engine.
 - No new raw-closure driver ops. `Context::run_job`/`run_job_with_partitions`/
   `run_job_with_context` (backed by `atomic-scheduler::LocalScheduler`, which is what
-  `Context::driver_scheduler` always is, even in distributed mode) accept a bare Rust
-  closure instead of a `#[task]`/`task_fn!`-wrapped value. This predates the task model and
-  is legacy, kept only because the built-in RDD actions (`.collect()`, `.reduce()`,
-  `.count()`, `.max()`/`.min()`, `.top()`/`.take()`, `.for_each()`, the join helpers) still
-  use it and haven't been migrated (tracked as the scheduler unification effort). It works
-  today only because `LocalScheduler` never ships the closure off the driver process
-  (`NativeScheduler::supports_closure_tasks() == true`; `DistributedScheduler`'s is
-  `false` and refuses this path outright). Do not add new call sites through this path —
-  wrap new driver-facing ops in `#[task]`/`task_fn!` even when they only ever run
-  in-process.
+  `Context::driver_scheduler` always is, even in distributed mode) accept a bare Rust closure
+  instead of a `#[task]`/`task_fn!`-wrapped value. The typed RDD actions (`collect`, `count`,
+  `take`, `reduce`, `max`/`min`, `top`, `for_each`, `_task` actions) no longer use it: they
+  go through `Context::dispatch_pipeline`, and a closure passed to `reduce` or `for_each` runs
+  on the driver over partitions fetched from the workers. `atomic-sql` (`RddScanExec`,
+  `register_rdd`) and `atomic-streaming` (`update_state_by_key`, windowed and Kafka DStreams)
+  still call `run_job*` on the driver scheduler. It works only because `LocalScheduler` never
+  ships the closure off the driver process (`supports_closure_tasks() == true` for
+  `LocalScheduler`; `DistributedScheduler`'s is `false` and refuses this path). Do not add new
+  call sites through this path; wrap new driver-facing ops in `#[task]`/`task_fn!` even when
+  they only ever run in-process.
 
 ## Two Execution Models
 
@@ -196,13 +214,16 @@ rewritten as a Rust `#[task]` without changing the driver script.
 
 ## Where to Find More
 
-- **Architecture** — `docs/src/content/docs/architecture/` (overview, execution model, shuffle).
-- **Per-feature guides** — `docs/src/content/docs/guides/` (SQL, streaming, graph, NLQ,
-  configuration, deployment) and `concepts/rdd-api.md`.
+- **Architecture** — `docs/src/content/docs/architecture/` (overview, execution model, execution
+  matrix, shuffle).
+- **Per-feature guides** — `docs/src/content/docs/guides/` (SQL, streaming, structured streaming,
+  graph, configuration, deployment, Kubernetes, `pi-atomic`, troubleshooting) and
+  `concepts/rdd-api.md`.
+- **What runs where** — `docs/src/content/docs/architecture/execution-matrix.md`.
 - **Implementation history and per-change detail** — `CHANGELOG.md`.
 - **SQL** — `atomic-sql` wraps DataFusion (`AtomicSqlContext`, `RddTableProvider`); Arrow
   `RecordBatch` is the row format. No custom optimizer rules or physical operators are added.
 - **Graph** — built-in algorithms: PageRank, ShortestPath (Pregel), StronglyConnectedComponent
-  (Tarjan), LabelPropagation, TriangleCount, ConnectedComponent.
+  (color propagation), LabelPropagation, TriangleCount, ConnectedComponent.
 - **Docs site** — `cd docs && npm install && npm run dev`. JS API reference is generated by
   TypeDoc from `crates/atomic-js/index.d.ts`.

@@ -22,16 +22,26 @@ let df = ctx.sql("SELECT customer_id, SUM(amount) FROM orders GROUP BY 1").await
 df.show().await?;
 ```
 
-Parquet, CSV, and JSON readers are built in.
+Parquet, CSV, and JSON readers are built in. Avro needs the `avro` cargo feature.
+
+## Where SQL runs
+
+DataFusion plans the query and runs every operator on the driver: scan, filter,
+projection, aggregation, join and sort. Worker count does not change SQL speed or the
+size of data a query can handle; both are bounded by the driver machine. Parquet, CSV
+and JSON files are read by DataFusion's file sources on the driver, and Python SQL
+UDFs run on the driver. See the [Execution Matrix](/architecture/execution-matrix/).
 
 ## RDD-backed tables
 
-Register a `TypedRdd<RecordBatch>` as a table with `with_compute`. Each RDD
-partition is materialized in parallel by the scheduler; DataFusion then applies
-filter, projection, aggregation, and join on the returned batches.
+Register a `TypedRdd<RecordBatch>` as a table with `with_compute`. When a query runs,
+`RddScanExec` reads one RDD partition per DataFusion partition by calling
+`Context::run_job_with_partitions` on the driver scheduler. DataFusion then applies
+filter, projection, aggregation, and join to the returned batches. The table provider
+reads whole partitions: it does not push filters or limits into the RDD.
 
 ```rust
-let sc = Arc::new(Context::new_with_config(Config::local())?);
+let sc = Context::local()?;
 let rdd = sc.parallelize_typed(batches, num_partitions);
 
 let ctx = AtomicSqlContext::with_compute(Arc::clone(&sc));
@@ -40,14 +50,14 @@ let df = ctx.sql("SELECT user_id, COUNT(*) FROM events GROUP BY 1").await?;
 df.show().await?;
 ```
 
-The data flows from the RDD through a table provider into the DataFusion
-physical plan, where each partition runs as a scan leaf on the scheduler:
+The data flows from the RDD through a table provider into the DataFusion physical
+plan, where each partition is a scan leaf:
 
 ```text
 TypedRdd<RecordBatch>  ──register_rdd()──►  table provider
-DataFusion physical plan (leaf = RDD scan)
-  ├─ execute(partition = 0) ── scheduler ──► thread / worker
-  └─ execute(partition = 1) ── scheduler ──► thread / worker
+DataFusion physical plan (leaf = RddScanExec)
+  ├─ execute(partition = 0) ── driver scheduler ──► RDD compute in the driver process
+  └─ execute(partition = 1) ── driver scheduler ──► RDD compute in the driver process
 DataFusion: Filter / Project / Aggregate / Join  →  DataFrame.collect()
 ```
 

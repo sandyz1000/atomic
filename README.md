@@ -73,10 +73,11 @@ Switch to distributed mode by changing one `Config` line — the job code is
 unchanged:
 
 ```rust
-let config = Config::builder()
-    .local_ip("10.0.0.100".parse()?)
-    .workers(vec!["10.0.0.101:10001".parse()?, "10.0.0.102:10001".parse()?])
-    .build();
+let config = Config::distributed_driver(
+    "10.0.0.100".parse()?,
+    vec!["10.0.0.101:10001".parse()?, "10.0.0.102:10001".parse()?],
+);
+let ctx = Context::new_with_config(config)?;
 ```
 
 ### Python
@@ -122,7 +123,7 @@ rewritten as a Rust `#[task]` later without changing the program's shape.
 | Streaming (`StreamingContext`) | yes | yes | yes |
 | Graph (`Graph`, built-in algorithms) | yes | yes | yes |
 | Broadcast variables / accumulators | yes | yes | yes |
-| S3 `text_file` / `save_as_text_file` | yes | `s3` feature | `s3` feature |
+| S3 `text_file` / `save_as_text_file` | yes | yes | yes |
 | Pregel custom vertex programs | yes | `run_pregel` | `runPregelF64` |
 
 ## Capabilities
@@ -131,7 +132,8 @@ rewritten as a Rust `#[task]` later without changing the program's shape.
   `group_by_key`, joins, `cogroup`, distributed `sort_by_key`, custom
   partitioners, `cache` / `persist` / `checkpoint`.
 - **SQL** — `atomic-sql` on Apache DataFusion: SQL parser, optimizer, Arrow
-  columnar execution, Parquet/CSV/JSON, RDD-backed table providers.
+  columnar execution, Parquet/CSV/JSON, RDD-backed table providers. DataFusion plans
+  and runs every operator on the driver.
 - **Streaming** — micro-batch `StreamingContext`, and `atomic-structured` for
   continuous SQL with tumbling/sliding/session windows, stream-stream joins,
   watermarks, and exactly-once Kafka.
@@ -139,9 +141,12 @@ rewritten as a Rust `#[task]` later without changing the program's shape.
   strongly connected components (Tarjan), label propagation, triangle count,
   connected components.
 - **Deployment** — static musl binary, SSH/SFTP distribution, Kubernetes Helm
-  chart with per-job worker allocation, mutual TLS, Prometheus metrics.
+  chart with per-job worker allocation, TLS for the shuffle service, a shared
+  auth token, Prometheus metrics.
 
-See the [documentation](docs/src/content/docs/) for full guides.
+See the [documentation](docs/src/content/docs/) for full guides, and the
+[execution matrix](docs/src/content/docs/architecture/execution-matrix.md) for
+what runs on workers and what runs on the driver.
 
 ## Architecture
 
@@ -149,7 +154,7 @@ See the [documentation](docs/src/content/docs/) for full guides.
 Driver (Python / TypeScript / Rust)
   Context → TypedRdd → StagedPipeline → TaskEnvelope
        AtomicSqlContext → DataFusion LogicalPlan
-                         │  TCP (optional mTLS)
+                         │  TCP
         ┌────────────────┼────────────────┐
    ┌────▼────┐      ┌────▼────┐       ┌────▼────┐
    │ Worker  │      │ Worker  │       │ Worker  │
@@ -182,8 +187,10 @@ See [docs/.../architecture/](docs/src/content/docs/architecture/) for detail.
 | `atomic-py` / `atomic-js` | Python and Node.js bindings |
 | `atomic-worker` | Worker binary with embedded PyO3 + V8 |
 | `atomic-cli` | Cross-compilation + SSH/SFTP binary distribution |
-| `atomic-k8s` | Kubernetes per-job worker allocation |
+| `atomic-k8s` | Kubernetes per-job worker allocation and driver `Job` spec |
+| `atomic-bootstrap` | Fetch-and-exec init container for `atomic submit-k8s --binary` |
 | `atomic-runtime-macros` | `#[task]` and `task_fn!` proc-macros |
+| `atomic-simtest` | Dev-only simulation harness: fake workers, fault-injecting proxy, differential tests |
 
 ## Deployment
 
@@ -243,8 +250,8 @@ Workers for each job are created with exactly the resources that job requested
 ### Submit a one-off job
 
 `helm install`/`helm upgrade` is for standing deployments. For a single ad-hoc run —
-the `spark-submit` equivalent — `atomic submit-k8s` (requires `atomic-cli --features
-k8s`) creates one `Job`, runs it, and exits. No Helm release needed for the run itself,
+`atomic submit-k8s` (requires `atomic-cli --features k8s`) creates one `Job`, runs
+it, and exits. No Helm release needed for the run itself,
 but the target namespace needs the RBAC from `helm install ... --set allocator=kube`
 (or `--set driver.enabled=false` to install just the RBAC/ServiceAccount).
 
@@ -278,18 +285,27 @@ atomic submit-k8s --image myregistry/my-app:0.1 \
 Follow the run with `kubectl logs -f job/<name> -n <namespace> -c driver` — printed
 after submission.
 
-### Advanced: mutual TLS, S3
+### Advanced: TLS, auth token, S3
+
+TLS, the auth token, and S3 are always compiled in; there are no `tls` or `s3`
+build features. Configure them at runtime:
 
 ```bash
-# TLS between driver and workers
-atomic build --target x86_64-unknown-linux-musl --features tls
+# Shared cluster token: identical on the driver and every worker.
+export ATOMIC_AUTH_TOKEN=...
 
-# S3 as checkpoint / text_file source
-atomic build --target x86_64-unknown-linux-musl --features s3
+# TLS material (PEM). Set all three together.
+export ATOMIC_TLS_CA_CERT=/etc/atomic/ca.pem
+export ATOMIC_TLS_CERT=/etc/atomic/node.pem
+export ATOMIC_TLS_KEY=/etc/atomic/node-key.pem
+
+# S3 as checkpoint / text_file source: standard AWS credentials.
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_DEFAULT_REGION=us-east-1
 ```
 
-See the [deployment guide](docs/src/content/docs/guides/deployment.md) for
-TLS certificate setup, S3 credentials, and Helm values reference.
+See the [configuration reference](docs/src/content/docs/guides/configuration.md),
+the [deployment guide](docs/src/content/docs/guides/deployment.md), and
+[`SECURITY.md`](SECURITY.md) for what each setting protects.
 
 ## Documentation
 
@@ -303,6 +319,8 @@ cd docs && npm install && npm run dev
 - [The RDD API](docs/src/content/docs/concepts/rdd-api.md)
 - [Architecture](docs/src/content/docs/architecture/overview.md)
 - [Configuration](docs/src/content/docs/guides/configuration.md)
+- [Execution matrix](docs/src/content/docs/architecture/execution-matrix.md)
+- [Troubleshooting](docs/src/content/docs/guides/troubleshooting.md)
 - [Roadmap](docs/src/content/docs/roadmap.md)
 
 ## Status
@@ -313,9 +331,13 @@ dispatch, shuffle, streaming, structured streaming, graph, and SQL.
 - **Ready** — local-mode jobs, SQL analytics, graph algorithms, Python/JS
   prototyping, static binary and Kubernetes deployment.
 - **Early adopter** — distributed mode on real workloads. The core is solid
-  (shuffle joins, fault recovery, distributed cache with locality, speculation,
-  sharded structured-streaming state, exactly-once Kafka). Kafka, structured
-  streaming, and K8s integration tests run behind the `--ignored` CI job.
+  (shuffle joins, fault recovery, distributed cache with locality, sharded
+  structured-streaming state, transactional Kafka sink). CI runs the workspace tests,
+  the `--ignored` tests of the root package (real worker processes over TCP, fault
+  injection, differential pipeline checks), the Python and Node.js binding tests, and the
+  `pi-atomic` build. The Kafka tests (`--features kafka`, need a broker) and the Kubernetes
+  allocation test (`--features k8s`, needs a cluster) are `#[ignore]`d and CI does not
+  run them.
 - **Not yet** — Kubernetes CRD operator, Delta/Iceberg table formats,
   broadcast/sort-merge join and skew handling for very large shuffles.
 

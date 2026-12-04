@@ -1,7 +1,7 @@
 {
   "name": "atomic-ts-demo",
   "version": "0.1.0",
-  "description": "Spark-like TypeScript/JavaScript demos using the Atomic compute engine (napi-rs)",
+  "description": "TypeScript/JavaScript demos using the Atomic compute engine (napi-rs)",
   "private": true,
   "scripts": {
     "build:native": "cargo build --release -p atomic-js --manifest-path ../../Cargo.toml && node -e \"const{platform}=require('os'),{copyFileSync}=require('fs'),{resolve}=require('path');const ext=platform()==='win32'?'.dll':platform()==='darwin'?'.dylib':'.so';const d=resolve(__dirname,'../../target/release');copyFileSync(d+'/libatomic_js'+ext,d+'/atomic_js.node');console.log('atomic_js.node ready')\"",

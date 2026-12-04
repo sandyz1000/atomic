@@ -7,6 +7,154 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased] — Beta Hardening
+
+### Security
+
+- Workers read no more than a 4 KiB `Auth` frame from a peer before the token is checked,
+  and drop a connection whose first frame is anything else. The shutdown signal port,
+  the shuffle server and the worker-registration endpoint require the same token. Token
+  comparison is constant time.
+- Every transport frame length is checked against a cap before allocation: 64 MiB by
+  default, `ATOMIC_MAX_FRAME_LEN` to change it. A frame header must arrive within 30
+  seconds. A malformed frame is answered with an `Error` frame and ends only that
+  connection.
+- The registry fingerprint check now refuses a mismatched worker at registration, and a
+  worker with fingerprint 0 unless `allow_unversioned_workers` / `ATOMIC_ALLOW_UNVERSIONED_WORKERS`
+  is set. Hand-registered and built-in tasks contribute a version-derived hash, and two
+  different functions registered under one task name panic at startup.
+- The map-output server limits request size and header time, and answers `504` instead of
+  holding a connection when a registered shuffle never receives locations
+  (`ATOMIC_MAP_OUTPUT_WAIT_SECS`).
+- `atomic ship --sha256` pins the binary hash; `atomic submit` without `--workers` refuses
+  a rebuilt binary whose hash differs from `.atomic/cluster.toml`. `atomic-bootstrap`
+  requires `ATOMIC_FETCH_SHA256` and installs nothing on a mismatch.
+- `atomic stop` sends the auth token with the shutdown signal.
+- `atomic-k8s` reads the auth token from a Secret (`ATOMIC_K8S_AUTH_SECRET`) and mounts an
+  optional TLS Secret into driver and worker pods. The Helm chart creates the token
+  Secret, runs pods as non-root with a read-only root filesystem and no capabilities, and
+  adds a `NetworkPolicy` and a `PodDisruptionBudget`. The default image is a distroless
+  non-root image.
+- `SECURITY.md` has a threat model and the beta version policy.
+
+### Correctness
+
+- Wire schema 2: ids and counts on the wire are fixed 64-bit integers (`WireUsize`);
+  schema 1 truncated values above `u32::MAX`. A decoder rejects an envelope with another
+  schema version.
+- A `_task` pipeline is an RDD node (`StagedRdd`), so any transform composes after
+  `map_task`, `filter_task`, `flat_map_task` and `map_partitions_task`. A transform that
+  cannot run on workers reads the plan's result on the driver.
+- A failure raised while a transform builds its RDD (for example `sort_by_key` sampling)
+  surfaces from the first action as a `DataError` (`FailedRdd`).
+- Partitioners report a wrong key type or undecodable range bounds as an error that fails
+  the task, instead of misrouting rows.
+- Accumulator `add` calls in one task each contribute their delta. `Broadcast::try_value`
+  and `try_add` return errors where `value` and `add` panic.
+- `TaskAction::Collect` applies the task function like `Map`.
+- A windowed DStream that reaches back past the first batch no longer repeats batch 0.
+- Graph algorithms return `GraphResult`; a failed job stops the algorithm with `GraphError`
+  instead of reading as "no messages, converged". Python and Node.js raise it as an
+  exception.
+- `DirectKafkaBatchRdd` implements `get_rdd` and `get_rdd_base` instead of
+  `unimplemented!()`.
+
+### Reliability
+
+- A task that panics fails that task only; the worker keeps its shuffle outputs and cache.
+- `Config.max_task_failures` (`ATOMIC_MAX_TASK_FAILURES`, default 4) is one failure budget
+  per `(stage, partition)`, shared by task retries and stage resubmits. A partition that
+  spends it fails the job with `MaxTaskFailures`.
+- `Config.job_timeout` (`ATOMIC_JOB_TIMEOUT_SECS`) bounds one job and fails it with
+  `JobTimeout`. `Context::cancel_job` ends a job with `Cancelled` and drops its queued
+  and in-flight dispatches.
+- Task dispatch and scheduler timers run on a dedicated runtime, so a round trip does not
+  need the caller's runtime to be driven.
+- Lost map outputs are tracked per map id, so a lost output is recomputed on a live worker;
+  a loss that cannot be recovered fails the job with `JobAborted`.
+- The environment lock in `atomic-data` no longer poisons.
+- `atomic-utils` samplers have fallible constructors (`try_new`) and reject NaN and
+  out-of-range fractions at construction.
+
+### Streaming
+
+- `atomic-structured` commits each batch through one protocol: stage state, write the sink
+  under the batch id, then write `commit.bin` (batch id, source offsets, state) by
+  temporary file, sync and rename. A damaged record is `StructuredError::Checkpoint`.
+- `MemorySink` and `FileSink` replace output by batch id, so a replayed batch is written
+  once. `KafkaSink` is at-least-once; `KafkaSink::transactional` with `KafkaSource`
+  commits offsets and output in one transaction.
+- Stateless, windowed and distributed windowed queries support checkpoints. The session,
+  join, deduplication and map-groups queries return `StructuredError::CheckpointUnsupported`
+  when a checkpoint directory is set.
+- The distributed windowed engine's shards apply a batch id at most once and persist their
+  state to `shard-<id>.bin`.
+- Sources report and restore their position: `QueueSource`, `RateSource` and
+  `FileStreamSource`.
+- `StreamingContext` checkpoints record batch timing only; the type documentation says so.
+
+### Deploy
+
+- `deploy/Dockerfile` builds with Rust 1.90 and runs as a non-root user; the new
+  `deploy/Dockerfile.worker` builds the generic worker image with Python and V8. Both
+  have `.dockerignore` files.
+- The Helm chart gains an auth-token Secret, `networkPolicy`, `podDisruptionBudget`,
+  TLS Secret mounting, `podSecurityContext` and `securityContext`, readiness checks on
+  allocated pods, and `driver.args` defaults for `worker.enabled=false`.
+- `atomic submit-k8s` takes `--auth-secret`, `--auth-secret-key` and `--tls-secret`, and
+  pins the default bootstrap image to the CLI version.
+- `atomic stop` shuts workers down through their signal port.
+- `atomic submit --bin` selects the binary when the output directory holds several.
+
+### MCP
+
+- `pi-atomic` configuration is validated at startup (`config.ts`): data roots, HTTP host,
+  token, allowed hosts and origins, limits.
+- SQL is read-only: a statement check in the server plus `sqlReadOnly` and `queryReadOnly`
+  in `@atomic-compute/js`, which enforce DataFusion read-only options, a row cap and a
+  timeout.
+- File access is confined to data roots (`realpath`, symlinks, URLs and globs refused).
+- The HTTP transport binds to loopback by default, checks Host and Origin, supports a
+  bearer token, limits sessions, and refuses a non-loopback bind without a token and a
+  Host allow-list.
+- Tasks run in a child process with a timeout; handles have a TTL and a byte budget.
+- `ATOMIC_MCP_CLUSTER` configures distributed execution.
+- Relational tasks `atomic_reduce_by_key` and `atomic_join`.
+
+### Testing
+
+- New crate `atomic-simtest` (dev-only): scripted fake workers, a fault-injecting TCP
+  proxy, a shuffle stub, a sequential oracle, `proptest` pipeline generation,
+  `LocalCluster` with kill, freeze and restart, and `ATOMIC_SIM_SEED` replay.
+- New root tests for frame limits and auth, scheduler faults, shuffle fetch faults and
+  recovery, task panics, wire mutation, registry integrity and duplicates, staged
+  composition and errors, failed jobs, and differential pipelines against the oracle.
+- `fuzz/` holds `cargo-fuzz` targets for the transport header, frame reader, and the
+  task, result and capability envelopes.
+- `atomic-runtime-macros` has expansion tests and `trybuild` compile-fail tests.
+- `atomic-structured` has crash-recovery tests with injected crash points.
+- `pi-atomic` has vitest suites for config, data roots, handles, HTTP, security, wire
+  tasks, tool contracts, and the native engine.
+- CI runs on push and pull request, with separate format, clippy, Python, Node.js,
+  `pi-atomic`, distributed and forbidden-term jobs.
+
+### Removed
+
+- Workspace dependencies that nothing used (`tracing`, `rmp-serde`, `rayon`, `petgraph`,
+  `bit-set`, `anyhow`, `regex`, `parquet`, and others) and the `atomic-streaming` `rdd`
+  module.
+- Documentation of speculative execution, `Config::builder()`, and the `tls` and `s3`
+  build features, none of which the code provides.
+- References to other engines in READMEs, manifests, examples and this changelog.
+
+### Documentation
+
+- New pages: Execution Matrix, Structured Streaming, Kubernetes, `pi-atomic`,
+  Troubleshooting. The configuration reference lists every environment variable and
+  `Config` field. SQL, graph and streaming pages state what runs on the driver.
+
+---
+
 ## [Unreleased] — Dead-Code Audit Cleanup, Distributed `mapWithState`
 
 ### Removed: `atomic-nlq` crate
@@ -36,7 +184,7 @@ no longer ships.
 - A task can declare `handleArgs` to consume a handle produced by an earlier tool —
   `atomic_sql` or another task — so chained results stay server-side and only the handle
   crosses the model's context.
-- Query-inspection tools mirroring `pyspark-mcp`, so an agent can read a query's analyzed,
+- Query-inspection tools so an agent can read a query's analyzed,
   optimized, and physical plans, its result schema, and its source tables without running
   it: `atomic_explain`, `atomic_plan_tables`, `atomic_estimate_size`, `atomic_query_schema`,
   `atomic_list_tables`, `atomic_table_schema`, `atomic_read_head`, `atomic_version`.
@@ -44,8 +192,7 @@ no longer ships.
 - Size estimates come from `physical_plan_with_stats`, which reports row counts for Parquet
   and nothing for CSV/JSON, and DataFusion's `ANALYZE TABLE` is parsed but unimplemented —
   so `atomic_estimate_size` returns `rows`/`bytes` as `number | null`, `null` meaning
-  unavailable rather than zero, mirroring the sentinel `pyspark-mcp`'s own size-estimation
-  tool returns (`-1.0`, `"missing"`) when its regex over `EXPLAIN COST` doesn't match.
+  unavailable rather than zero.
 - ​Catalog and database introspection do not map: Atomic's SQL context is a flat table
   namespace, and DataFusion's `information_schema` is disabled in its `SessionConfig`, so
   `SHOW TABLES` fails too.
@@ -85,7 +232,7 @@ audit, plus the `atomic-py::socket_text_stream` stub fix:
   `atomic-streaming` Receiver/BlockGenerator/WriteAheadLog/`ReceiverTracker` framework
   (superseded by `DistributedSource`'s driver-authoritative re-plan recovery),
   `EventLoop`/`RecurringTimer`/`RateEstimator` stubs, and the unused `LiveListenerBus`
-  Spark-style job-event bus in `atomic-scheduler`.
+  job-event bus in `atomic-scheduler`.
 - Replaced the hand-rolled `AtomicTableProvider`/`AtomicScanExec` (atomic-sql) with
   DataFusion's own `MemTable`. `variance()`/`stdev()` (atomic-compute) now delegate to
   `stats()`'s single-pass accumulator instead of running a separate distributed pass.
@@ -127,7 +274,7 @@ them on completion.
 
 ### New crate: `atomic-structured`
 
-Spark Structured Streaming–style continuous SQL/DataFrame queries on the micro-batch
+Continuous SQL/DataFrame queries on the micro-batch
 loop. Three delivery phases:
 
 - **4a (stateless)** — per-batch SQL transform over an `input` table. Zero state
@@ -402,11 +549,11 @@ A distributed `.cache()` / `.persist()` now actually pins partition bytes on wor
 
 ---
 
-## [Unreleased] — RDD Spark Behavioral Parity
+## [Unreleased] — RDD Behavioral Fixes
 
-### RDD API — Spark Parity
+### RDD API
 
-Five unintentional divergences from Spark's RDD semantics have been closed. The core
+Five unintentional divergences from the documented RDD semantics have been closed. The core
 transformation/action API (~85-90% of real-world usage) was already semantically correct; these
 fixes address the remaining behavioral gaps.
 

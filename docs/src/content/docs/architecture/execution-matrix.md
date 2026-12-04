@@ -1,0 +1,132 @@
+---
+title: Execution Matrix
+description: Which parts of each API run on workers and which run on the driver.
+---
+
+A distributed job does not run entirely on workers. This page states, for each API,
+what runs where in distributed mode. In local mode every row runs in the driver
+process: `LocalScheduler` executes tasks on a thread pool.
+
+"Driver" means the process that owns the `Context`. "Workers" means the processes
+started with `--worker` (or the `atomic-worker` binary) that receive `TaskEnvelope`s.
+
+## Summary
+
+| API | Runs on workers | Runs on the driver |
+|---|---|---|
+| RDD `_task` transforms (`map_task`, `filter_task`, `flat_map_task`, `map_partitions_task`) | The registered task steps, one `TaskEnvelope` per partition | Producing and encoding the source partitions; decoding results |
+| Closure transforms (`map`, `filter`, `map_partitions`, ...) | Nothing | The closure, inside RDD `compute` |
+| Shuffle ops (`reduce_by_key`, `group_by_key`, `aggregate_by_key_task`, `join`, `cogroup`, `sort_by_key`) | Map side: the preceding steps, then partitioning and writing buckets to the worker's shuffle cache | Reduce side: fetching buckets over HTTP and merging them with the aggregator |
+| Actions with a task (`reduce_task`, `fold_task`, `for_each_task`, builtin `max`/`min`) | The per-partition reduction | Combining per-partition results |
+| Actions without a task (`collect`, `count`, `take`, `first`, `top`, closure `reduce`, `for_each`) | The preceding `_task` steps | Receiving every partition's bytes; counting, taking and closure bodies |
+| SQL (`atomic-sql`) | Nothing | Planning, every DataFusion operator, file reads, `RddScanExec` |
+| DStream (`atomic-streaming`) | `DistributedSource` reads (file splits, Kafka offsets); `map_with_state` shard merges | The batch loop, closure transforms, windows, `update_state_by_key`, output operations |
+| Structured streaming (`atomic-structured`) | State merges when `.distributed(n)` is set; `KafkaDirectSource` reads when given a distributed context | Source reads, per-batch SQL, window and join engines (without `.distributed`), sinks, checkpoints |
+| Graph (`atomic-graph`) | Per-edge `send` tasks and vertex programs | Message collection each superstep, reduce side of the message shuffle, triangle count and component bookkeeping |
+| Python and JavaScript | The shipped function, on the embedded runtime, per partition | Source data, pair-op merges, SQL, graph loop |
+
+The sections below give the detail and the code each row rests on.
+
+## RDD `_task` transforms
+
+In distributed mode `map_task`, `filter_task`, `flat_map_task` and
+`map_partitions_task` append a step to a staged plan. An action sends the whole chain
+to workers as one `TaskEnvelope` per partition (`Context::dispatch_pipeline`).
+
+The source of a plan is produced on the driver. `parallelize_typed` data, `text_file`
+and S3 reads, and the output of any transform that is not a `_task` are computed in
+the driver process and encoded to bytes before dispatch. Workers never read the input
+files of a batch job.
+
+## Closure transforms
+
+A closure cannot be shipped, so `map`, `filter` and the other closure variants run
+inside `compute` on the driver. A `_task` transform applied after one starts a new
+plan whose source is computed on the driver, which ends the pipeline that ran on
+workers.
+
+## Shuffle operations
+
+The driver runs each pending shuffle-map stage first: it dispatches the steps that
+precede the shuffle plus a `ShuffleMap` step to workers. Each worker partitions its
+output by key and keeps the buckets in its shuffle cache. The driver's
+`MapOutputTracker` records which worker holds which bucket.
+
+The reduce side is `ShuffledRdd::compute`. It runs in the process that computes the
+reduce partition, which is the driver: `ShuffleFetcher` pulls the buckets from each
+worker over HTTP and merges them with the aggregator, including a registered merge
+task's `call` for `reduce_by_key_task`. A `_task` transform after the shuffle then
+runs on workers over the partitions the driver encoded from that merged output.
+
+`sort_by_key` samples keys with a job, builds a range partitioner, shuffles, and sorts
+each partition after the merge. See [Shuffle](/architecture/shuffle/).
+
+## Actions
+
+- `collect`, `collect_partitions`, `take`, `first`, `top`, `take_ordered` and `count`
+  dispatch the staged steps and then bring partition results to the driver. `count`
+  receives each partition and sums lengths on the driver; it does not count on workers.
+- `reduce_task` and `fold_task` reduce each partition on workers; the driver combines
+  one value per partition.
+- `max` and `min` use a built-in worker task for primitive element types and reduce
+  one value per partition. Other element types reduce on the driver.
+- `reduce` and `for_each` take closures. Each partition is fetched to the driver and the
+  closure runs there. `for_each_task` runs the registered task on workers.
+- `run_approximate_job` works on the local scheduler only.
+
+## SQL
+
+`AtomicSqlContext` wraps a DataFusion `SessionContext`. DataFusion plans the query and
+runs every operator (scan, filter, aggregate, join, sort) on the driver. An RDD-backed
+table is read one partition at a time by `RddScanExec`, which calls
+`Context::run_job_with_partitions` on the driver scheduler. `RddTableProvider::scan`
+ignores filters and limits. Parquet, CSV and JSON files are read by DataFusion's file
+sources on the driver. Python SQL UDFs are driver-local.
+
+SQL speed and size are bounded by one machine regardless of worker count.
+
+## DStream
+
+The batch loop runs on a driver thread. Each batch builds RDDs and runs the registered
+output operations on the driver. Closure transforms, windowed operations,
+`update_state_by_key` and the receiver-style inputs (`SocketInputDStream`,
+`KafkaInputDStream`) run on the driver.
+
+Two parts use workers: a `DistributedSource` (`DistributedFileSource`,
+`direct_kafka_stream`) dispatches one read task per partition, and `map_with_state`
+shards per-key state across workers with `MergeState` tasks. A `StreamingContext`
+checkpoint records batch timing only; DStream operator state restarts empty.
+
+## Structured streaming
+
+Each micro-batch runs on the driver: the source is read, the SQL (DataFusion) runs, and
+the sink is written. The engines for windows, sessions and stream-stream joins keep
+their state on the driver by default. `.distributed(n)` shards windowed, session and
+join state across `n` workers: the driver computes per-batch partials and routes them
+by key hash, and a registered state-merge task applies them on the worker that holds
+the shard. The driver still reads sources, plans the SQL and writes the sink.
+`KafkaDirectSource` dispatches `KafkaConsume` tasks to workers when it is given a
+distributed `Context`; every other source reads on the driver. See
+[Structured streaming](/guides/structured-streaming/).
+
+## Graph
+
+The per-edge `send` function and the vertex program are registered tasks and run on
+workers. Each superstep then collects the merged messages to the driver
+(`collect`), re-parallelizes them, joins them with the vertices (a shuffle whose
+reduce side runs on the driver), and collects the new vertex set to the driver. The
+message merge is a `reduce_by_key_task`, so its reduce side runs on the driver.
+
+`map_vertices`, `map_edges` and `triplets` are closure transforms on the driver.
+Triangle count collects every vertex and edge to the driver and builds the neighbor
+sets there before the per-edge task runs. Strongly connected components collects the
+vertex and edge lists to the driver and drives its rounds from there. PageRank
+computes out-degrees on the driver before the supersteps.
+
+## Python and JavaScript
+
+A shipped function (`cloudpickle` bytes or JavaScript source) runs on the worker's
+embedded runtime, one task per partition. Source data is encoded on the driver as JSON.
+Pair operations such as `group_by_key` run a partial per partition on workers and
+merge the partial results on the driver. SQL and graph jobs follow the Rust rows
+above, because the bindings call the same crates.

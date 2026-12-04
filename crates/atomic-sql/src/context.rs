@@ -286,7 +286,6 @@ impl AtomicSqlContext {
     }
 
     /// Read a registered table by name, returning a lazy [`DataFrame`].
-    /// Analogous to Spark's `spark.table(name)`.
     pub async fn table(&self, name: &str) -> Result<DataFrame> {
         let df = self.session.table(name).await?;
         Ok(DataFrame::new(df))
@@ -321,7 +320,6 @@ impl AtomicSqlContext {
     }
 
     /// Directly read a data source by path, returning a lazy [`DataFrame`].
-    /// Analogous to `spark.read.format(fmt).load(path)`.
     pub async fn read(&self, format: DataFormat, path: &str) -> Result<DataFrame> {
         let name = format!("__read_{}", path.replace(['/', '.', '-'], "_"));
         match format {

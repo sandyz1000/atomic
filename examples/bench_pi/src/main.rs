@@ -2,9 +2,8 @@
 ///
 /// Same algorithm as the canonical `pi` example (xorshift PRNG, count points
 /// inside the unit circle), scaled up and instrumented with wall-clock timing
-/// so it can be compared against an equivalent PySpark job. See
-/// `benchmarks/spark/pi_benchmark.py` for the Spark side and
-/// `benchmarks/README.md` for methodology.
+/// so it can be compared against an equivalent job in another engine. See
+/// `benchmarks/README.md` for the comparison scripts and methodology.
 ///
 /// ```bash
 /// cargo run --release -p bench_pi

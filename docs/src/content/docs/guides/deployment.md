@@ -22,7 +22,7 @@ atomic build
 atomic build --target aarch64-unknown-linux-musl
 ```
 
-`atomic build` uses [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) (auto-installed if absent) to produce a statically-linked musl binary. The result is in `target/<target>/release/`.
+`atomic build` uses [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) (install it with `cargo install --locked cargo-zigbuild`; `atomic build` prints the instruction and stops if it is missing) to produce a statically-linked musl binary. The result is in `target/<target>/release/`.
 
 ---
 
@@ -55,8 +55,8 @@ Workers are started by running the same binary with `--worker`:
 # Foreground worker on port 10001
 ./my_app --worker --port 10001 --local-ip 10.0.0.101
 
-# With environment variables
-ATOMIC_DEPLOYMENT_MODE=worker ATOMIC_WORKER_PORT=10001 ./my_app
+# The standalone worker binary (embedded Python and V8)
+ATOMIC_AUTH_TOKEN=... atomic-worker --port 10001 --local-ip 10.0.0.101
 ```
 
 Typical systemd unit:
@@ -85,7 +85,9 @@ In your Python or Rust driver, specify the worker addresses:
 import os
 os.environ["ATOMIC_DEPLOYMENT_MODE"] = "distributed"
 os.environ["ATOMIC_LOCAL_IP"] = "10.0.0.100"
-os.environ["ATOMIC_WORKERS"] = "10.0.0.101:10001,10.0.0.102:10001"
+# Workers are read from ~/hosts.conf:
+#   master = "10.0.0.100:10000"
+#   slaves = ["atomic@10.0.0.101:10001", "atomic@10.0.0.102:10001"]
 
 import atomic_compute
 ctx = atomic_compute.Context()
@@ -95,13 +97,13 @@ ctx = atomic_compute.Context()
 ```rust
 use atomic_compute::env::Config;
 
-let config = Config::builder()
-    .local_ip("10.0.0.100".parse()?)
-    .workers(vec![
+let config = Config::distributed_driver(
+    "10.0.0.100".parse()?,
+    vec![
         "10.0.0.101:10001".parse()?,
         "10.0.0.102:10001".parse()?,
-    ])
-    .build();
+    ],
+);
 let ctx = Context::new_with_config(config)?;
 ```
 
@@ -109,7 +111,7 @@ let ctx = Context::new_with_config(config)?;
 
 ## 5. S3 object store
 
-Requires the `s3` feature (`atomic build --features s3`).
+S3 support is always compiled in; there is no build feature.
 
 Set standard AWS credentials:
 
@@ -133,9 +135,16 @@ ctx.text_file("s3://my-bucket/data/input/")?.save_as_text_file("s3://my-bucket/d
 
 ---
 
-## 6. mTLS for worker communication
+## 6. TLS and the auth token
 
-mTLS support is built in — enable it by configuring certs (below); no feature flag needed.
+TLS is always compiled in; enable it by configuring certs (below). TLS currently protects
+the shuffle HTTP path. A worker with TLS configured also wraps its task port in TLS, but
+the driver connects to that port over plain TCP; read the TLS section of
+[Configuration](/guides/configuration/#tls) before enabling it on workers.
+
+Set `ATOMIC_AUTH_TOKEN` to the same value on the driver, every worker, and `atomic stop`.
+Without it, any peer that can reach a worker can run tasks. See
+[`SECURITY.md`](https://github.com/sandyz1000/atomic/blob/main/SECURITY.md).
 
 Generate certificates with your preferred CA (example using `cfssl`):
 
@@ -157,11 +166,14 @@ export ATOMIC_TLS_KEY=/etc/atomic/worker-key.pem
 Or in Rust:
 
 ```rust
-let config = Config::builder()
-    .local_ip("10.0.0.100".parse()?)
-    .workers(vec!["10.0.0.101:10001".parse()?])
-    .build();
-// Set tls_ca_cert, tls_cert, tls_key fields or use ATOMIC_TLS_* env vars
+let mut config = Config::distributed_driver(
+    "10.0.0.100".parse()?,
+    vec!["10.0.0.101:10001".parse()?],
+);
+config.tls_ca_cert = Some("/etc/atomic/ca.pem".into());
+config.tls_cert = Some("/etc/atomic/worker.pem".into());
+config.tls_key = Some("/etc/atomic/worker-key.pem".into());
+config.validate()?;
 ```
 
 ---
@@ -187,10 +199,14 @@ ctx.stop()
 
 This sends a graceful-shutdown signal to every registered worker and clears the driver's shuffle infrastructure. Workers finish their current task before exiting.
 
-In Rust, per-job cancellation is also available via the `Context` API:
+In Rust, `Context::cancel_job(run_id)` cancels a running job. The job ends with the
+`Cancelled` error, and its queued and in-flight dispatches are dropped; a task a worker
+has already started keeps running there and its result is discarded.
 
-```rust
-// Rust only — not available in Python or TypeScript bindings
-let job_id = ctx.submit_job(...)?;
-ctx.cancel_job(job_id)?;
-```
+---
+
+## 9. Related pages
+
+- [Kubernetes](/guides/kubernetes/) — Helm chart, per-job workers, `atomic submit-k8s`
+- [Configuration](/guides/configuration/) — every environment variable
+- [Troubleshooting](/guides/troubleshooting/) — fingerprint mismatch, auth, frame limits, timeouts
