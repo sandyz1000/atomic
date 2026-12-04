@@ -33,7 +33,7 @@ const EXCLUDED: &[&str] = &[
     "inner",
     "into_rdd",
     "map_rdd",
-    "stage_op",
+    "failed_rdd",
     "resolve_pipeline",
     "dispatch_with_step",
     "collect_with",
