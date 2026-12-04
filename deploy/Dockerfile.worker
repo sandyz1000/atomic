@@ -1,0 +1,45 @@
+# Atomic — generic worker image: the `atomic-worker` binary with embedded Python and V8.
+#
+# Use this image for workers that run dynamically shipped Python (cloudpickle) or
+# JavaScript tasks. Rust `#[task]` code needs the driver's own image instead
+# (deploy/Dockerfile), because compile-time dispatch links the tasks into the binary.
+#
+#   docker build -f deploy/Dockerfile.worker -t myrepo/atomic-worker:0.1 .
+#
+# The binary links libpython dynamically, so the runtime stage installs the same Debian
+# release's python3 that the build stage compiled against. V8 is linked statically.
+# The build context is the repository root; deploy/Dockerfile.worker.dockerignore keeps
+# target/, .git, .venv and node_modules out of it.
+
+# Build stage. Edition 2024 needs Rust 1.85 or newer.
+FROM rust:1.90-bookworm AS build
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config libssl-dev cmake clang python3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+RUN cargo build --release --locked -p atomic-worker \
+    && cp target/release/atomic-worker /atomic-worker
+
+# Runtime stage: same Debian release as the build stage so libpython matches.
+FROM debian:bookworm-slim
+
+# python3-cloudpickle is what Python tasks are shipped with.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libpython3.11 python3 python3-cloudpickle \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin atomic
+
+COPY --from=build /atomic-worker /usr/local/bin/atomic-worker
+
+USER 10001:10001
+
+# Worker task port (TCP; the shutdown signal port is task port + 10) and the shuffle/health
+# + metrics HTTP port. Match these to values.yaml in the Helm chart.
+EXPOSE 10001 10011 9090
+
+ENTRYPOINT ["/usr/local/bin/atomic-worker"]
+CMD ["--worker", "--port", "10001"]

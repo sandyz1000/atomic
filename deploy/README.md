@@ -9,8 +9,13 @@ backend Atomic integrates with; it just orchestrates the pods.
 ## Layout
 
 - `Dockerfile` — multi-stage build of the single binary (override `--build-arg BIN=<pkg>`).
+  Runs as a non-root user on a distroless base.
+- `Dockerfile.worker` — the generic `atomic-worker` image with embedded Python (cloudpickle)
+  and V8, for workers that run dynamically shipped Python/JavaScript tasks. Point the chart at
+  it with `--set worker.image.repository=myrepo/atomic-worker`.
 - `helm/atomic/` — Helm chart: worker `StatefulSet` + headless `Service`, driver
-  `Job`/`Deployment`, `ConfigMap`, optional `HorizontalPodAutoscaler`, optional mTLS.
+  `Job`/`Deployment`, `ConfigMap`, auth-token `Secret`, `PodDisruptionBudget`,
+  `NetworkPolicy`, optional `HorizontalPodAutoscaler`, optional mTLS.
 
 ## How discovery works
 
@@ -35,7 +40,8 @@ worker pods per job via the Kubernetes API, sized to the job's `ResourceProfile`
 job's task placement to exactly those pods, and deletes them when the job finishes.
 
 ```bash
-# Image must be built with the `k8s` feature (adds kube-rs).
+# The default image build already enables the `k8s` feature (adds kube-rs); a build with
+# `--build-arg FEATURES=` leaves it out.
 helm install demo deploy/helm/atomic \
   --set image.repository=myrepo/atomic --set image.tag=0.1.0 \
   --set allocator=kube --set worker.enabled=false
@@ -59,7 +65,7 @@ ctx.with_workers(
 `helm install`/`helm upgrade` is for standing deployments — running one job still
 means editing `driver.args` and re-releasing. `atomic submit-k8s` (`atomic-cli` built
 with `--features k8s`) instead creates a single `batch/v1 Job` for one run and exits;
-the `spark-submit` equivalent. It needs the same RBAC as `allocator: kube` above —
+submit-and-exit, with no release to manage. It needs the same RBAC as `allocator: kube` above —
 either a full `helm install --set allocator=kube`, or just the RBAC/ServiceAccount via
 `--set driver.enabled=false`.
 
@@ -106,3 +112,33 @@ The driver defaults to `driver.kind: Job` (a batch program that exits). Set it t
 `Deployment` for a long-running driver service. Enable mTLS with
 `--set tls.enabled=true --set tls.secretName=atomic-tls` (mTLS is built into the image —
 no feature flag needed).
+
+## Security defaults
+
+- **Auth token.** The chart creates a `Secret` holding `ATOMIC_AUTH_TOKEN` and injects it into
+  the driver and workers with `secretKeyRef`; it never appears in a ConfigMap or pod spec. A
+  token is generated on first install and reused on upgrade. Under `helm template` or GitOps
+  renderers, which cannot look the Secret up, set `auth.token` or `auth.existingSecret`. With
+  `allocator: kube` the Secret name is passed to the driver so the per-job worker pods get
+  the same token. `atomic stop` reads the token from `ATOMIC_AUTH_TOKEN` too.
+- **mTLS.** `--set tls.enabled=true --set tls.secretName=atomic-tls` mounts a Secret with
+  `ca.crt`, `tls.crt` and `tls.key` read-only at `/etc/atomic/tls` in the driver, workers
+  and (with `allocator: kube`) the per-job worker pods.
+- **Pod hardening.** Pods run as a non-root user with a read-only root filesystem, no
+  privilege escalation and all capabilities dropped; `/tmp` is a writable `emptyDir`. Tune
+  `podSecurityContext`, `securityContext` and `tmpSizeLimit`.
+- **NetworkPolicy.** Workers accept connections only from the driver and from other workers,
+  and may open connections only to other workers (shuffle). Set `networkPolicy.allowDns=true`
+  if your workers resolve names, `networkPolicy.metricsFrom` to admit a Prometheus, and
+  `networkPolicy.enabled=false` on clusters whose CNI does not enforce policies.
+- **Disruption.** A `PodDisruptionBudget` (`maxUnavailable: 1`) protects the standing workers
+  during node drains.
+- **Readiness.** A worker is `Ready` once its task port accepts connections, after a startup
+  probe on the shuffle server's `/health`. Per-job worker pods created by `allocator: kube` use
+  the same task-port readiness check, so the driver never receives an endpoint that is not
+  listening yet.
+- **Bootstrap integrity.** `atomic submit-k8s --binary` records the SHA-256 of the staged
+  binary in the Job; the bootstrap init container refuses to install anything that hashes
+  differently. The bootstrap image defaults to the tag matching the CLI version, never
+  `:latest`; override it with `--bootstrap-image`. `--auth-secret` and `--tls-secret` wire the
+  same Secrets into a submitted driver and its dynamic workers.

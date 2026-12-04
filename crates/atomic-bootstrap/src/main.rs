@@ -5,15 +5,31 @@
 //! initContainer — the main container then execs `ATOMIC_FETCH_DEST` directly, so this
 //! binary never runs the fetched program itself.
 //!
-//!   ATOMIC_FETCH_URL=s3://bucket/prefix/app ATOMIC_FETCH_DEST=/atomic/app atomic-bootstrap
+//! `ATOMIC_FETCH_SHA256` (hex) is mandatory: the download is hashed and nothing is written
+//! unless it matches, so a tampered or swapped S3 object is never executed.
+//!
+//!   ATOMIC_FETCH_URL=s3://bucket/prefix/app ATOMIC_FETCH_DEST=/atomic/app \
+//!   ATOMIC_FETCH_SHA256=<64 hex chars> atomic-bootstrap
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::Client;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, thiserror::Error)]
 enum BootstrapError {
     #[error("{0} is not set")]
     MissingEnv(&'static str),
+
+    #[error("ATOMIC_FETCH_SHA256 must be 64 hex characters, got: {0}")]
+    InvalidSha256(String),
+
+    #[error("refusing to install s3://{bucket}/{key}: SHA-256 is {got}, expected {expected}")]
+    Sha256Mismatch {
+        bucket: String,
+        key: String,
+        expected: String,
+        got: String,
+    },
 
     #[error("ATOMIC_FETCH_URL must be an s3://bucket/key URI, got: {0}")]
     UnsupportedScheme(String),
@@ -71,6 +87,29 @@ impl S3Uri {
     }
 }
 
+/// Normalise the expected hash from the job spec: exactly 64 hex characters, lower-cased.
+fn parse_expected_sha256(raw: &str) -> Result<String, BootstrapError> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(trimmed.to_ascii_lowercase())
+    } else {
+        Err(BootstrapError::InvalidSha256(raw.to_string()))
+    }
+}
+
+fn verify_sha256(uri: &S3Uri, bytes: &[u8], expected: &str) -> Result<(), BootstrapError> {
+    let got = hex::encode(Sha256::digest(bytes));
+    if got == expected {
+        return Ok(());
+    }
+    Err(BootstrapError::Sha256Mismatch {
+        bucket: uri.bucket.clone(),
+        key: uri.key.clone(),
+        expected: expected.to_string(),
+        got,
+    })
+}
+
 fn require_env(key: &'static str) -> Result<String, BootstrapError> {
     std::env::var(key).map_err(|_| BootstrapError::MissingEnv(key))
 }
@@ -86,6 +125,7 @@ async fn main() {
 async fn run() -> Result<(), BootstrapError> {
     let url = require_env("ATOMIC_FETCH_URL")?;
     let dest = require_env("ATOMIC_FETCH_DEST")?;
+    let expected_sha256 = parse_expected_sha256(&require_env("ATOMIC_FETCH_SHA256")?)?;
     let uri = S3Uri::parse(&url)?;
 
     let cfg = aws_config::load_defaults(BehaviorVersion::latest()).await;
@@ -113,6 +153,8 @@ async fn run() -> Result<(), BootstrapError> {
             source: Box::new(e),
         })?
         .into_bytes();
+
+    verify_sha256(&uri, &bytes, &expected_sha256)?;
 
     std::fs::write(&dest, &bytes).map_err(|e| BootstrapError::Write {
         path: dest.clone(),
@@ -162,6 +204,39 @@ mod tests {
         let uri = S3Uri::parse("s3://my-bucket").unwrap();
         assert_eq!(uri.bucket, "my-bucket");
         assert_eq!(uri.key, "");
+    }
+
+    fn uri() -> S3Uri {
+        S3Uri::parse("s3://b/k").unwrap()
+    }
+
+    #[test]
+    fn test_hash_match_accepted() {
+        let expected = hex::encode(Sha256::digest(b"driver"));
+        verify_sha256(&uri(), b"driver", &expected).unwrap();
+    }
+
+    #[test]
+    fn test_hash_mismatch_refused() {
+        let expected = hex::encode(Sha256::digest(b"driver"));
+        let err = verify_sha256(&uri(), b"tampered", &expected).unwrap_err();
+        assert!(matches!(err, BootstrapError::Sha256Mismatch { .. }));
+    }
+
+    #[test]
+    fn test_expected_normalised() {
+        let upper = "AB".repeat(32);
+        assert_eq!(parse_expected_sha256(&upper).unwrap(), "ab".repeat(32));
+    }
+
+    #[test]
+    fn test_expected_malformed() {
+        for bad in ["", "abc", &"zz".repeat(32)] {
+            assert!(matches!(
+                parse_expected_sha256(bad),
+                Err(BootstrapError::InvalidSha256(_))
+            ));
+        }
     }
 
     #[test]

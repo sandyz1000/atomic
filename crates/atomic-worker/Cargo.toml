@@ -6,7 +6,7 @@ edition.workspace = true
 # NOTE: exclude atomic-worker from `cargo test --workspace` because the
 # `embedded-runtime` feature activates pyo3 (which needs libpython) inside atomic-compute, causing
 # link failures in other test binaries that don't link against libpython.
-# Since atomic-worker has no unit tests, this exclusion loses nothing.
+# The CLI-parsing unit tests run with `cargo test -p atomic-worker` where libpython is available.
 #
 #   cargo test --workspace --exclude atomic-worker   ← correct workspace test command
 #   cargo build -p atomic-worker                     ← builds fine with Python installed
@@ -18,7 +18,4 @@ path = "src/main.rs"
 [dependencies]
 # `embedded-runtime` enables both `python` and `js` features inside atomic-compute (PyO3 pool + V8).
 atomic-compute = { workspace = true, features = ["embedded-runtime"] }
-tokio = { workspace = true }
-env_logger = { workspace = true }
-log = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }

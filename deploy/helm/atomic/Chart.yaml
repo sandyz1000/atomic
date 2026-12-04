@@ -9,7 +9,9 @@ description: |
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-home: https://github.com/atomic
+home: https://github.com/sandyz1000/atomic
+sources:
+  - https://github.com/sandyz1000/atomic
 keywords:
   - distributed-computing
   - rdd

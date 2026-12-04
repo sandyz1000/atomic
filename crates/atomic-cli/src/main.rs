@@ -2,12 +2,14 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+mod binary;
 mod cluster;
 mod commands;
 atomic_data::cfg_k8s! {
     mod k8s;
 }
 mod ssh;
+mod stop;
 
 use commands::{cmd_build, cmd_ship, cmd_stop, cmd_submit};
 
@@ -20,17 +22,23 @@ pub(crate) enum CliError {
     BuildFailed(std::process::ExitStatus),
 
     #[error(
-        "`cargo-zigbuild` could not be installed automatically.\n\
-        Run:  cargo install cargo-zigbuild\n\
+        "`cargo-zigbuild` is not installed; atomic does not install tools for you.\n\
+        Run:  cargo install --locked cargo-zigbuild\n\
         Then install Zig: https://ziglang.org/download/"
     )]
-    ZigbuildInstallFailed,
+    ZigbuildMissing,
 
     #[error("directory does not exist: {0}")]
     DirectoryNotFound(PathBuf),
 
     #[error("no executable binary found in {0}")]
     NoBinaryFound(PathBuf),
+
+    #[error(
+        "several executables in {dir}: {candidates}\n\
+        Pick one with --bin <name-or-path>."
+    )]
+    AmbiguousBinary { dir: PathBuf, candidates: String },
 
     // Ship
     #[error("binary not found: {0}")]
@@ -45,6 +53,16 @@ pub(crate) enum CliError {
     )]
     Sha256Mismatch {
         host: String,
+        expected: String,
+        got: String,
+    },
+
+    #[error(
+        "refusing binary {path}: SHA-256 is {got}, expected {expected}.\n\
+        Rebuild and `atomic ship` again, or check the pinned hash."
+    )]
+    LocalSha256Mismatch {
+        path: PathBuf,
         expected: String,
         got: String,
     },
@@ -105,6 +123,9 @@ pub(crate) enum CliError {
     #[error("driver exited with status {0}")]
     DriverFailed(std::process::ExitStatus),
 
+    #[error("{failed} of {total} worker(s) did not stop; cluster record left unchanged")]
+    StopIncomplete { failed: usize, total: usize },
+
     #[error("no local driver binary — run `cargo build` first")]
     NoLocalBinary,
 
@@ -158,7 +179,7 @@ enum Commands {
     Ship(ShipArgs),
     /// Build then ship in one step
     Submit(SubmitArgs),
-    /// Send a graceful shutdown to all workers in .atomic/cluster.toml
+    /// Send a graceful shutdown to the workers in .atomic/cluster.toml (or --workers)
     Stop(StopArgs),
     /// Run the driver as an ad-hoc Kubernetes Job — no Helm release needed
     #[cfg(feature = "k8s")]
@@ -187,6 +208,12 @@ pub(crate) struct ShipArgs {
     pub(crate) port: u16,
     #[arg(long)]
     pub(crate) key: Option<PathBuf>,
+    /// SSH port; defaults to `ssh_port` in .atomic/cluster.toml, then 22.
+    #[arg(long)]
+    pub(crate) ssh_port: Option<u16>,
+    /// Refuse to ship unless the binary has this SHA-256 (hex).
+    #[arg(long)]
+    pub(crate) sha256: Option<String>,
     #[arg(long, default_value = "ubuntu")]
     pub(crate) user: String,
 }
@@ -203,6 +230,13 @@ pub(crate) struct SubmitArgs {
     pub(crate) port: u16,
     #[arg(long)]
     pub(crate) key: Option<PathBuf>,
+    /// SSH port; defaults to `ssh_port` in .atomic/cluster.toml, then 22.
+    #[arg(long)]
+    pub(crate) ssh_port: Option<u16>,
+    /// Binary to ship and run: a file name inside the cargo output directory, or a path.
+    /// Required when that directory holds more than one executable.
+    #[arg(long)]
+    pub(crate) bin: Option<String>,
     #[arg(long, default_value = "ubuntu")]
     pub(crate) user: String,
     #[arg(last = true)]
@@ -211,8 +245,15 @@ pub(crate) struct SubmitArgs {
 
 #[derive(Args)]
 pub(crate) struct StopArgs {
+    /// Worker task addresses (`host:port`); the signal port is task port + 10.
     #[arg(long, value_delimiter = ',')]
     pub(crate) workers: Vec<String>,
+    /// Cluster auth token. Prefer the environment variable: flags show up in `ps`.
+    #[arg(long, env = "ATOMIC_AUTH_TOKEN", hide_env_values = true)]
+    pub(crate) auth_token: Option<String>,
+    /// Seconds to wait for each worker's signal port to close.
+    #[arg(long, default_value_t = 10)]
+    pub(crate) wait_secs: u64,
 }
 
 atomic_data::cfg_k8s! {
@@ -237,7 +278,8 @@ pub(crate) struct SubmitK8sArgs {
     pub(crate) s3_bucket: Option<String>,
     #[arg(long)]
     pub(crate) s3_prefix: Option<String>,
-    /// Fetch-and-exec image; defaults to the project's published `atomic-bootstrap`.
+    /// Fetch-and-exec image; defaults to the published `atomic-bootstrap` tagged with this
+    /// CLI's version (never `:latest`).
     #[arg(long)]
     pub(crate) bootstrap_image: Option<String>,
 
@@ -259,6 +301,16 @@ pub(crate) struct SubmitK8sArgs {
     pub(crate) worker_image: Option<String>,
     #[arg(long, default_value_t = 10001)]
     pub(crate) task_port: u16,
+    /// Secret holding the cluster auth token. It becomes `ATOMIC_AUTH_TOKEN` on the driver
+    /// and on every per-job worker pod; the token itself never appears in the Job spec.
+    #[arg(long)]
+    pub(crate) auth_secret: Option<String>,
+    /// Key inside `--auth-secret`.
+    #[arg(long, default_value = "token", requires = "auth_secret")]
+    pub(crate) auth_secret_key: String,
+    /// Secret with `ca.crt`, `tls.crt` and `tls.key`, mounted at /etc/atomic/tls.
+    #[arg(long)]
+    pub(crate) tls_secret: Option<String>,
 
     #[arg(long)]
     pub(crate) ttl_seconds_after_finished: Option<i32>,

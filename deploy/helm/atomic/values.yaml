@@ -32,9 +32,14 @@ worker:
   enabled: true
   # Number of worker pods. The HPA (if enabled) overrides this at runtime.
   replicas: 3
+  # Override the image for the standing workers, e.g. the generic `atomic-worker` image
+  # built from deploy/Dockerfile.worker for Python/JavaScript tasks. Empty = the chart image.
+  image:
+    repository: ""
+    tag: ""
   # TCP port the worker listens on for TaskEnvelopes (matches Dockerfile EXPOSE).
   taskPort: 10001
-  # HTTP port for the shuffle server + /health (used by readiness probe & driver heartbeat).
+  # HTTP port for the shuffle server + /health (used by the startup probe & driver heartbeat).
   shufflePort: 9090
   resources:
     requests:
@@ -49,11 +54,12 @@ worker:
 driver:
   # "Job" for a batch program that exits, or "Deployment" for a long-running service.
   kind: Job
-  # Args passed to the driver. `$(WORKER_DNS)` is injected from the worker headless
-  # Service so the driver discovers workers by DNS and picks up scale-up live.
-  args:
-    - "--workers"
-    - "dns:$(WORKER_DNS):$(WORKER_TASK_PORT)"
+  # Args passed to the driver. Empty (the default) lets the chart choose: with
+  # `worker.enabled: true` it passes `--workers dns:<worker-service>:<taskPort>` so the
+  # driver discovers the standing workers by DNS and picks up scale-up live; with
+  # `worker.enabled: false` there is no standing pool, so it passes nothing (the driver
+  # then relies on `allocator: kube`). Set this to replace the defaults entirely.
+  args: []
   resources:
     requests:
       cpu: "500m"
@@ -71,8 +77,22 @@ autoscaling:
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
 
-# mTLS between workers (requires the binary built with the `tls` feature). When
-# enabled, mount a secret with ca.crt / tls.crt / tls.key and set the ATOMIC_TLS_* paths.
+# Cluster auth token (ATOMIC_AUTH_TOKEN) shared by the driver and every worker. It lives in
+# a Secret and is injected with secretKeyRef; it never appears in a ConfigMap or pod spec.
+auth:
+  enabled: true
+  # Use an existing Secret instead of creating one.
+  existingSecret: ""
+  # Key inside the Secret.
+  secretKey: token
+  # Token value for the chart-managed Secret. Empty = generate one on first install and
+  # reuse it on upgrade (the lookup does not work under `helm template` or GitOps renderers;
+  # set `token` or `existingSecret` there so the token stays stable).
+  token: ""
+
+# mTLS between driver and workers (built into the image; no feature flag). When enabled,
+# the Secret `secretName` (keys ca.crt, tls.crt, tls.key) is mounted read-only at
+# /etc/atomic/tls and the ATOMIC_TLS_* paths are set. The Secret must already exist.
 tls:
   enabled: false
   secretName: ""
@@ -81,10 +101,47 @@ tls:
 metrics:
   enabled: true
 
+# Keep workers up through voluntary disruptions (node drains). Set `minAvailable` to use
+# it instead of `maxUnavailable`.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: ""
+  maxUnavailable: 1
+
+# Deny all worker egress except worker-to-worker shuffle traffic, and admit ingress only
+# from the driver and other workers. Requires a CNI that enforces NetworkPolicy.
+networkPolicy:
+  enabled: true
+  # Let workers resolve DNS (off: workers talk to peers by pod IP).
+  allowDns: false
+  # Extra ingress peers allowed to scrape the shuffle/metrics port, e.g.
+  # [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}].
+  metricsFrom: []
+  # Extra egress rules appended verbatim (NetworkPolicyEgressRule list).
+  extraEgress: []
+
 serviceAccount:
   create: true
   name: ""
 
+# Hardened defaults: non-root, no privilege escalation, read-only root filesystem. Shuffle
+# spill and temp files go to the writable emptyDir mounted at /tmp.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+# Size cap for the /tmp emptyDir.
+tmpSizeLimit: 1Gi
+
+# Applied to both the driver and the workers.
 podAnnotations: {}
 nodeSelector: {}
 tolerations: []

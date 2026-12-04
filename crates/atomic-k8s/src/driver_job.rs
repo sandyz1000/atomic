@@ -11,6 +11,8 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
+use crate::security::WorkerSecurity;
+
 /// Shared mount point for the fetched binary in the `--binary` submission path.
 const SHARED_VOLUME: &str = "atomic-bin";
 const SHARED_DIR: &str = "/atomic";
@@ -20,8 +22,11 @@ const SHARED_DIR: &str = "/atomic";
 /// the init container (fetch) and main container (exec) image.
 pub struct InitFetch {
     pub bootstrap_image: String,
-    /// `s3://` or `https://` location the bootstrap image downloads from.
+    /// `s3://` location the bootstrap image downloads from.
     pub url: String,
+    /// Hex SHA-256 of the staged binary. The bootstrap image refuses to install anything
+    /// that hashes differently.
+    pub sha256: String,
 }
 
 /// Inputs to [`build_driver_job`].
@@ -38,11 +43,17 @@ pub struct DriverJobSpec<'a> {
     /// `Some` selects the `--binary` submission path (initContainer fetch); `None` runs
     /// `image` directly (the `--image` submission path).
     pub fetch: Option<InitFetch>,
+    /// Auth-token Secret and TLS Secret for the driver; also passed on (as
+    /// `ATOMIC_K8S_*` env) so the allocator wires the same Secrets into worker pods.
+    pub security: WorkerSecurity,
 }
 
 /// Build the `Job` for one `atomic submit-k8s` invocation.
 pub fn build_driver_job(spec: &DriverJobSpec<'_>, name: &str) -> Job {
-    let env = crate::env_vars(&spec.env);
+    let mut all_env = spec.security.allocator_env();
+    all_env.extend(spec.env.clone());
+    let mut env = crate::env_vars(&all_env);
+    env.extend(spec.security.env());
 
     let mut args = vec!["--driver".to_string()];
     args.extend(spec.job_args.iter().cloned());
@@ -63,6 +74,11 @@ pub fn build_driver_job(spec: &DriverJobSpec<'_>, name: &str) -> Job {
                     EnvVar {
                         name: "ATOMIC_FETCH_DEST".to_string(),
                         value: Some(dest.clone()),
+                        value_from: None,
+                    },
+                    EnvVar {
+                        name: "ATOMIC_FETCH_SHA256".to_string(),
+                        value: Some(fetch.sha256.clone()),
                         value_from: None,
                     },
                 ]),
@@ -96,6 +112,11 @@ pub fn build_driver_job(spec: &DriverJobSpec<'_>, name: &str) -> Job {
         }
     };
 
+    let mut volumes = volumes.unwrap_or_default();
+    volumes.extend(spec.security.volumes());
+    let mut volume_mounts = volume_mounts.unwrap_or_default();
+    volume_mounts.extend(spec.security.volume_mounts());
+
     let container = Container {
         name: "driver".to_string(),
         image: Some(main_image),
@@ -103,7 +124,7 @@ pub fn build_driver_job(spec: &DriverJobSpec<'_>, name: &str) -> Job {
         args: Some(args),
         env: (!env.is_empty()).then_some(env),
         resources: spec.resources.clone(),
-        volume_mounts,
+        volume_mounts: (!volume_mounts.is_empty()).then_some(volume_mounts),
         ..Default::default()
     };
 
@@ -125,7 +146,7 @@ pub fn build_driver_job(spec: &DriverJobSpec<'_>, name: &str) -> Job {
                 spec: Some(PodSpec {
                     containers: vec![container],
                     init_containers,
-                    volumes,
+                    volumes: (!volumes.is_empty()).then_some(volumes),
                     service_account_name: spec.service_account.map(str::to_string),
                     restart_policy: Some("Never".to_string()),
                     ..Default::default()
@@ -151,6 +172,7 @@ mod tests {
             resources: None,
             ttl_seconds_after_finished: Some(3600),
             fetch,
+            security: WorkerSecurity::default(),
         }
     }
 
@@ -186,6 +208,7 @@ mod tests {
         let fetch = InitFetch {
             bootstrap_image: "ghcr.io/atomic-rs/bootstrap:0.1".to_string(),
             url: "s3://bucket/prefix/app".to_string(),
+            sha256: "ab".repeat(32),
         };
         let spec = base_spec(Some(fetch));
         let job = build_driver_job(&spec, "job-xyz");
@@ -199,6 +222,11 @@ mod tests {
         let init_env = init.env.as_ref().unwrap();
         assert!(init_env.iter().any(|e| e.name == "ATOMIC_FETCH_URL"
             && e.value.as_deref() == Some("s3://bucket/prefix/app")));
+
+        assert!(
+            init_env.iter().any(|e| e.name == "ATOMIC_FETCH_SHA256"
+                && e.value.as_deref() == Some(&*"ab".repeat(32)))
+        );
 
         let volumes = pod_spec.volumes.as_ref().unwrap();
         assert_eq!(volumes[0].name, SHARED_VOLUME);
@@ -237,6 +265,45 @@ mod tests {
                 "--my-flag".to_string(),
                 "foo".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn test_security_wired() {
+        let mut spec = base_spec(None);
+        spec.security = WorkerSecurity::default()
+            .with_auth_token("atomic-auth", "token")
+            .with_tls_secret("atomic-tls");
+        let job = build_driver_job(&spec, "job-sec");
+
+        let pod_spec = job.spec.unwrap().template.spec.unwrap();
+        assert_eq!(pod_spec.volumes.as_ref().unwrap()[0].name, "atomic-tls");
+        let container = &pod_spec.containers[0];
+        assert_eq!(container.volume_mounts.as_ref().unwrap().len(), 1);
+        let env = container.env.as_ref().unwrap();
+        assert!(env.iter().any(|e| e.name == "ATOMIC_AUTH_TOKEN"));
+        assert!(env.iter().any(
+            |e| e.name == "ATOMIC_K8S_AUTH_SECRET" && e.value.as_deref() == Some("atomic-auth")
+        ));
+        assert!(env.iter().any(|e| e.name == "ATOMIC_K8S_TLS_SECRET"));
+    }
+
+    #[test]
+    fn test_binary_security_mounts() {
+        let fetch = InitFetch {
+            bootstrap_image: "b:1".to_string(),
+            url: "s3://b/k".to_string(),
+            sha256: "00".repeat(32),
+        };
+        let mut spec = base_spec(Some(fetch));
+        spec.security = WorkerSecurity::default().with_tls_secret("atomic-tls");
+        let job = build_driver_job(&spec, "job-both");
+
+        let pod_spec = job.spec.unwrap().template.spec.unwrap();
+        assert_eq!(pod_spec.volumes.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            pod_spec.containers[0].volume_mounts.as_ref().unwrap().len(),
+            2
         );
     }
 }

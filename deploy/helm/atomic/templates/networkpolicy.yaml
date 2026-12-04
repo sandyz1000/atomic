@@ -1,0 +1,119 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- if .Values.worker.enabled }}
+# Standing workers: ingress only from the driver and other workers; egress only to other
+# workers (shuffle). Everything else is denied. Replies to allowed connections need no rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "atomic.fullname" . }}-worker
+  labels:
+    {{- include "atomic.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "atomic.workerSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "atomic.driverSelectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "atomic.workerSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.worker.taskPort }}
+        - protocol: TCP
+          port: {{ .Values.worker.shufflePort }}
+    {{- with .Values.networkPolicy.metricsFrom }}
+    - from:
+        {{- toYaml . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.worker.shufflePort }}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "atomic.workerSelectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.worker.taskPort }}
+        - protocol: TCP
+          port: {{ .Values.worker.shufflePort }}
+    {{- if .Values.networkPolicy.allowDns }}
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- if eq .Values.allocator "kube" }}
+{{- if .Values.worker.enabled }}
+---
+{{- end }}
+# Per-job worker pods created by the driver carry only the atomic.dev/role=worker label,
+# so they get their own policy: same rules, matched on that label.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "atomic.fullname" . }}-job-worker
+  labels:
+    {{- include "atomic.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      atomic.dev/role: worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "atomic.driverSelectorLabels" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              atomic.dev/role: driver
+        - podSelector:
+            matchLabels:
+              atomic.dev/role: worker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.worker.taskPort }}
+        - protocol: TCP
+          port: {{ .Values.worker.shufflePort }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              atomic.dev/role: worker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.worker.taskPort }}
+        - protocol: TCP
+          port: {{ .Values.worker.shufflePort }}
+    {{- if .Values.networkPolicy.allowDns }}
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

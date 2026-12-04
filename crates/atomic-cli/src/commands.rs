@@ -1,12 +1,14 @@
 use std::fs;
-use std::io::Write;
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::cluster::{WorkerEntry, load_cluster_config, save_cluster_config};
+use crate::binary::{find_binary, require_sha256};
+use crate::cluster::{
+    ClusterConfig, WorkerEntry, cluster_config_path, load_cluster_config, resolve_ssh_port,
+};
 use crate::ssh::{sha256_hex, ship_to_host};
+use crate::stop::{record_outcome, stop_all};
 use crate::{BuildArgs, CliError, Result, ShipArgs, StopArgs, SubmitArgs};
 
 /// Worker addresses from `hosts.conf`, used when `--workers` isn't given.
@@ -56,6 +58,9 @@ pub(crate) async fn cmd_ship(args: ShipArgs) -> Result<()> {
     let binary_data = fs::read(&args.binary)?;
     let local_sha256 = sha256_hex(&binary_data);
     println!("SHA-256: {}", local_sha256);
+    if let Some(pinned) = &args.sha256 {
+        require_sha256(&args.binary, pinned, &local_sha256)?;
+    }
     println!("Size:    {} bytes", binary_data.len());
 
     let remote_path = args
@@ -64,6 +69,8 @@ pub(crate) async fn cmd_ship(args: ShipArgs) -> Result<()> {
         .ok_or(CliError::RemotePathNotUtf8)?
         .to_owned();
 
+    let existing = load_cluster_config()?;
+    let ssh_port = resolve_ssh_port(args.ssh_port, &existing);
     let mut deployed: Vec<WorkerEntry> = Vec::new();
 
     for host in &args.workers {
@@ -72,6 +79,7 @@ pub(crate) async fn cmd_ship(args: ShipArgs) -> Result<()> {
             host,
             &args.user,
             args.key.as_deref(),
+            ssh_port,
             &binary_data,
             &local_sha256,
             &remote_path,
@@ -83,10 +91,16 @@ pub(crate) async fn cmd_ship(args: ShipArgs) -> Result<()> {
         });
     }
 
-    save_cluster_config(&deployed)?;
+    let shipped = deployed.len();
+    ClusterConfig {
+        ssh_port: args.ssh_port.or(existing.ssh_port),
+        binary_sha256: Some(local_sha256),
+        workers: deployed,
+    }
+    .save_to(&cluster_config_path())?;
     println!(
-        "\nShipped to {} worker(s). Addresses written to {}",
-        deployed.len(),
+        "\nShipped to {} worker(s). Addresses and binary hash written to {}",
+        shipped,
         crate::cluster::CLUSTER_CONFIG_PATH
     );
     Ok(())
@@ -100,15 +114,19 @@ pub(crate) async fn cmd_submit(args: SubmitArgs) -> Result<()> {
     })?;
 
     let bin_dir = PathBuf::from("target").join(&args.target).join("release");
-    let binary = find_binary(&bin_dir)?;
+    let binary = find_binary(&bin_dir, args.bin.as_deref())?;
 
-    if !args.workers.is_empty() {
+    if args.workers.is_empty() {
+        require_recorded_binary(&binary, &load_cluster_config()?)?;
+    } else {
         cmd_ship(ShipArgs {
             workers: args.workers.clone(),
             binary,
             remote_path: args.remote_path,
             port: args.port,
             key: args.key.clone(),
+            ssh_port: args.ssh_port,
+            sha256: None,
             user: args.user.clone(),
         })
         .await?;
@@ -123,12 +141,7 @@ pub(crate) async fn cmd_submit(args: SubmitArgs) -> Result<()> {
             .collect()
     };
 
-    let driver_binary = match find_binary(&PathBuf::from("target/release"))
-        .or_else(|_| find_binary(&PathBuf::from("target/debug")))
-    {
-        Ok(b) => b,
-        Err(_) => return Err(CliError::NoLocalBinary),
-    };
+    let driver_binary = find_driver_binary(args.bin.as_deref())?;
 
     let mut driver_cmd = Command::new(&driver_binary);
     driver_cmd.arg("--driver");
@@ -162,44 +175,66 @@ pub(crate) fn cmd_stop(args: StopArgs) -> Result<()> {
         return Ok(());
     }
 
-    for address in &addresses {
-        print!("Stopping {}… ", address);
-        match stop_worker(address) {
-            Ok(()) => println!("done"),
-            Err(e) => println!("warning: {}", e),
-        }
-    }
+    println!("Stopping {} worker(s)…", addresses.len());
+    let outcome = stop_all(
+        &addresses,
+        args.auth_token.as_deref(),
+        Duration::from_secs(args.wait_secs),
+    );
+    record_outcome(&cluster_config_path(), &outcome)?;
 
-    if PathBuf::from(crate::cluster::CLUSTER_CONFIG_PATH).exists() {
-        save_cluster_config(&[])?;
+    if outcome.failed.is_empty() {
+        println!("All {} worker(s) stopped.", outcome.stopped.len());
+        return Ok(());
     }
-    Ok(())
+    Err(CliError::StopIncomplete {
+        failed: outcome.failed.len(),
+        total: addresses.len(),
+    })
 }
 
-fn stop_worker(address: &str) -> Result<()> {
-    let addr = address.parse()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-    // Frame: 4-byte BE length (1) + 1-byte opcode (0x01 = shutdown)
-    let _ = stream.write_all(&[0, 0, 0, 1, 0x01]);
-    Ok(())
+/// Workers reused from `cluster.toml` must run the binary that was shipped to them.
+fn require_recorded_binary(binary: &Path, config: &ClusterConfig) -> Result<()> {
+    let Some(recorded) = &config.binary_sha256 else {
+        return Ok(());
+    };
+    let local = sha256_hex(&fs::read(binary)?);
+    require_sha256(binary, recorded, &local)
+}
+
+/// The host-side driver: `target/release`, falling back to `target/debug` only when the
+/// release directory simply has no such binary (an ambiguous directory is an error).
+fn find_driver_binary(name: Option<&str>) -> Result<PathBuf> {
+    match find_binary(&PathBuf::from("target/release"), name) {
+        Err(
+            CliError::DirectoryNotFound(_)
+            | CliError::NoBinaryFound(_)
+            | CliError::BinaryNotFound(_),
+        ) => {}
+        found => return found,
+    }
+    match find_binary(&PathBuf::from("target/debug"), name) {
+        Err(
+            CliError::DirectoryNotFound(_)
+            | CliError::NoBinaryFound(_)
+            | CliError::BinaryNotFound(_),
+        ) => Err(CliError::NoLocalBinary),
+        found => found,
+    }
 }
 
 fn ensure_zigbuild() -> Result<()> {
-    if is_available("cargo-zigbuild") {
-        return Ok(());
+    check_zigbuild(is_available("cargo-zigbuild"))
+}
+
+/// `atomic build` never installs tools on the user's behalf: an unpinned `cargo install`
+/// would run whatever the registry serves today.
+fn check_zigbuild(available: bool) -> Result<()> {
+    if available {
+        Ok(())
+    } else {
+        Err(CliError::ZigbuildMissing)
     }
-    eprintln!("`cargo-zigbuild` not found — installing…");
-    let ok = Command::new("cargo")
-        .args(["install", "cargo-zigbuild"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if ok {
-        eprintln!("`cargo-zigbuild` installed.");
-        return Ok(());
-    }
-    Err(CliError::ZigbuildInstallFailed)
 }
 
 fn is_available(bin: &str) -> bool {
@@ -219,34 +254,56 @@ fn format_cmd(cmd: &Command) -> String {
     format!("{} {}", prog, args.join(" "))
 }
 
-pub(crate) fn find_binary(dir: &Path) -> Result<PathBuf> {
-    if !dir.exists() {
-        return Err(CliError::DirectoryNotFound(dir.to_path_buf()));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zigbuild_present() {
+        check_zigbuild(true).unwrap();
     }
-    for entry in fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if matches!(ext, "d" | "rlib" | "rmeta" | "pdb" | "so" | "dylib" | "dll") {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if entry
-                .metadata()
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-            {
-                return Ok(path);
-            }
-        }
-        #[cfg(not(unix))]
-        if ext == "exe" || ext.is_empty() {
-            return Ok(path);
-        }
+
+    #[test]
+    fn test_zigbuild_missing_instructs() {
+        let err = check_zigbuild(false).unwrap_err();
+        assert!(matches!(err, CliError::ZigbuildMissing));
+        let text = err.to_string();
+        assert!(
+            text.contains("cargo install --locked cargo-zigbuild"),
+            "{text}"
+        );
     }
-    Err(CliError::NoBinaryFound(dir.to_path_buf()))
+
+    #[test]
+    fn test_recorded_hash_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("app");
+        fs::write(&bin, b"new build").unwrap();
+        let config = ClusterConfig {
+            binary_sha256: Some(sha256_hex(b"old build")),
+            ..Default::default()
+        };
+        let err = require_recorded_binary(&bin, &config).unwrap_err();
+        assert!(matches!(err, CliError::LocalSha256Mismatch { .. }));
+    }
+
+    #[test]
+    fn test_recorded_hash_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("app");
+        fs::write(&bin, b"build").unwrap();
+        let config = ClusterConfig {
+            binary_sha256: Some(sha256_hex(b"build")),
+            ..Default::default()
+        };
+        require_recorded_binary(&bin, &config).unwrap();
+    }
+
+    #[test]
+    fn test_no_record_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("app");
+        fs::write(&bin, b"build").unwrap();
+        require_recorded_binary(&bin, &ClusterConfig::default()).unwrap();
+    }
 }
