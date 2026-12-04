@@ -20,7 +20,7 @@ use crate::query::{BatchEngine, QueryOutputOp, QueryRunner, StatelessEngine, Str
 use crate::session_window::{SessionEngine, SessionSpec};
 use crate::session_window_distributed::DistributedSessionEngine;
 use crate::sink::Sink;
-use crate::source::StreamSource;
+use crate::source::{DrainProbe, StreamSource};
 use crate::state::{Agg, ensure_mergeable};
 use crate::stream_join::{JoinType, StreamJoinEngine, StreamJoinSpec};
 use crate::stream_join_distributed::DistributedJoinEngine;
@@ -417,7 +417,14 @@ impl StreamWriter {
     }
 
     /// Start the query against `ssc`.
-    pub fn start(self, ssc: &Arc<StreamingContext>) -> StructuredResult<StreamingQuery> {
+    pub fn start(mut self, ssc: &Arc<StreamingContext>) -> StructuredResult<StreamingQuery> {
+        // `AvailableNow` drains until the source stops yielding input rows, so the source is
+        // wrapped before any engine takes a clone of it. (A join probes its left input.)
+        let drain_probe = matches!(self.trigger, Trigger::AvailableNow)
+            .then(|| Arc::new(DrainProbe::new(self.source.clone())));
+        if let Some(probe) = &drain_probe {
+            self.source = probe.clone();
+        }
         let sink = self
             .sink
             .ok_or_else(|| StructuredError::Sink("no sink: call .format(..)".into()))?;
@@ -626,7 +633,10 @@ impl StreamWriter {
             Trigger::AvailableNow => {
                 // Drain all currently-available batches, then stop. 1M-batch safety cap.
                 let q = StreamingQuery::completed(self.source.clone(), runner);
-                q.run_available_now(1_000_000)?;
+                let probe = drain_probe
+                    .as_deref()
+                    .ok_or_else(|| StructuredError::Source("missing drain probe".into()))?;
+                q.run_available_now(probe, 1_000_000)?;
                 self.source.stop();
                 q
             }

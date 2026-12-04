@@ -28,7 +28,7 @@ use crate::batch_commit::BatchCommit;
 use crate::crash_point::{CrashInjector, CrashPoint};
 use crate::errors::{StructuredError, StructuredResult};
 use crate::sink::Sink;
-use crate::source::StreamSource;
+use crate::source::{DrainProbe, StreamSource};
 
 // Output-op ids for structured queries live in their own high range.
 static NEXT_OUTPUT_OP_ID: AtomicUsize = AtomicUsize::new(0xA000_0000);
@@ -384,9 +384,16 @@ impl StreamingQuery {
     /// Drain the source: process batches until one yields no output (used by
     /// `Trigger::AvailableNow`). Bounded by `max_batches` so a misbehaving source can't loop
     /// forever.
-    pub(crate) fn run_available_now(&self, max_batches: u64) -> StructuredResult<()> {
+    pub(crate) fn run_available_now(
+        &self,
+        probe: &DrainProbe,
+        max_batches: u64,
+    ) -> StructuredResult<()> {
         for time_ms in 0..max_batches {
-            if !self.runner.run_batch(time_ms)? {
+            self.runner.run_batch(time_ms)?;
+            // A batch that consumed input but emitted nothing (an Append window the watermark
+            // has not finalized) does not end the drain; only an empty pull does.
+            if probe.last_rows() == 0 {
                 break;
             }
         }

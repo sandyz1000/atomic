@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use datafusion::arrow::array::{Int64Array, TimestampMillisecondArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -62,6 +62,67 @@ pub trait StreamSource: Send + Sync {
         /// committed atomically.
         fn pending_offsets(&self) -> Option<crate::kafka::OffsetCommit> {
             None
+        }
+    } // cfg_kafka!
+}
+
+/// Wraps a source and records how many input rows its latest batch held. The `AvailableNow`
+/// drain uses it to tell an exhausted source from a batch that merely produced no output,
+/// such as an Append query whose watermark has not finalized a window yet.
+pub(crate) struct DrainProbe {
+    inner: Arc<dyn StreamSource>,
+    last_rows: AtomicUsize,
+}
+
+impl DrainProbe {
+    pub(crate) fn new(inner: Arc<dyn StreamSource>) -> Self {
+        DrainProbe {
+            inner,
+            last_rows: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Rows in the most recent `next_batch`; `usize::MAX` before the first call.
+    pub(crate) fn last_rows(&self) -> usize {
+        self.last_rows.load(Ordering::Relaxed)
+    }
+}
+
+impl StreamSource for DrainProbe {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn next_batch(&self, time_ms: u64) -> Vec<RecordBatch> {
+        let batches = self.inner.next_batch(time_ms);
+        let rows = batches.iter().map(|b| b.num_rows()).sum();
+        self.last_rows.store(rows, Ordering::Relaxed);
+        batches
+    }
+
+    fn start(&self) {
+        self.inner.start();
+    }
+
+    fn stop(&self) {
+        self.inner.stop();
+    }
+
+    fn post_batch_commit(&self, epoch: u64) {
+        self.inner.post_batch_commit(epoch);
+    }
+
+    fn checkpoint_offsets(&self) -> Option<Vec<u8>> {
+        self.inner.checkpoint_offsets()
+    }
+
+    fn restore_offsets(&self, offsets: &[u8]) -> StructuredResult<()> {
+        self.inner.restore_offsets(offsets)
+    }
+
+    crate::cfg_kafka! {
+        fn pending_offsets(&self) -> Option<crate::kafka::OffsetCommit> {
+            self.inner.pending_offsets()
         }
     } // cfg_kafka!
 }
