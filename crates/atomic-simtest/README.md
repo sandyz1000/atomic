@@ -142,7 +142,7 @@ The exit code is 0 when none of these held, 1 when one did, 2 for a setup error.
 | Failure | Meaning |
 | --- | --- |
 | `wrong_result` | A job returned a result that differs from the oracle (I1). Never allowed. |
-| `hang` | A job gave no answer within `--job-timeout` (default 120 s) (I2). |
+| `hang` | A job gave no answer within `--job-timeout` (default 120 s) (I2), or no job finished for three job timeouts (at least five minutes), which means the run is stuck outside a job, for example with no live worker to start a driver on. The message names how many workers run. |
 | `unexplained_error` | A job failed with a typed error while no fault was in effect, or the driver's reply was unreadable. An error during a fault, or within `--fault-grace` (default 15 s) after it, is allowed. |
 | `worker_dead` | A worker did not start again after three restart attempts, or is not running at the end. |
 | `worker_crashed` | A worker exited that the chaos driver had not killed. |

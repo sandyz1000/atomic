@@ -198,6 +198,12 @@ pub fn run(config: &SoakConfig) -> Result<SoakSummary, SoakError> {
     Ok(summary)
 }
 
+/// A run that finishes no job for this many job timeouts is stuck.
+const STALL_FACTOR: u32 = 3;
+/// The stall limit never drops below this, so a short `--job-timeout` still allows a worker
+/// restart to complete.
+const MIN_STALL_LIMIT: Duration = Duration::from_secs(300);
+
 struct JobStats {
     counts: JobCounts,
     latencies_ms: Vec<f64>,
@@ -214,8 +220,29 @@ fn job_loop(config: &SoakConfig, cluster: &Mutex<LocalCluster>, shared: &Shared)
     let mut driver_faults_ended = 0u64;
     let mut next_report = 60.0;
     let mut index = 0u64;
+    // The last time a job finished. If nothing finishes for several job timeouts the loop is
+    // stuck outside a job (for example with no live worker to start a driver on), which the
+    // per-job timeout cannot see.
+    let mut last_progress = std::time::Instant::now();
 
     while !shared.stopped() && shared.now_secs() < config.duration.as_secs_f64() {
+        let stall_limit = (config.job_timeout * STALL_FACTOR).max(MIN_STALL_LIMIT);
+        if last_progress.elapsed() > stall_limit {
+            stats.counts.hangs += 1;
+            let message = format!(
+                "no job finished for {:?} (limit {stall_limit:?}); {} of {} workers run, driver {}",
+                last_progress.elapsed(),
+                live_endpoints(cluster).len(),
+                config.workers,
+                if driver.is_some() {
+                    "present"
+                } else {
+                    "absent"
+                },
+            );
+            shared.fail(FailureKind::Hang, message, None);
+            break;
+        }
         if shared.now_secs() >= next_report {
             next_report += 60.0;
             eprintln!(
@@ -276,6 +303,7 @@ fn job_loop(config: &SoakConfig, cluster: &Mutex<LocalCluster>, shared: &Shared)
         shared.set_job_in_flight(false);
         let finished = shared.now_secs();
         shared.job_finished();
+        last_progress = std::time::Instant::now();
         stats.counts.total += 1;
 
         let mut dump = |kind: FailureKind, message: &str, actual: Option<Outcome>| {
