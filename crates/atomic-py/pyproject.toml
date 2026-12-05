@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "atomic-compute"
-version = "0.1.0"
+version = "0.1.0b1"
 requires-python = ">=3.11"
 description = "Atomic compute engine — Python driver API backed by stable Rust"
 license = { text = "Apache-2.0" }
@@ -20,8 +20,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/sandip-dey/atomic"
-Repository = "https://github.com/sandip-dey/atomic"
+Homepage = "https://github.com/sandyz1000/atomic"
+Repository = "https://github.com/sandyz1000/atomic"
 
 [project.optional-dependencies]
 dev = [

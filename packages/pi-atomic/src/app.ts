@@ -19,7 +19,7 @@ import { registerFixedTools } from "./tools";
 import { registerTransformTool } from "./transform";
 
 export function buildServer(deps: ServerDeps): McpServer {
-  const server = new McpServer({ name: "pi-atomic", version: "0.1.0" });
+  const server = new McpServer({ name: "pi-atomic", version: "0.1.0-beta.1" });
   registerFixedTools(server, deps);
   registerIntrospectTools(server, deps);
   registerTaskTools(server, deps);

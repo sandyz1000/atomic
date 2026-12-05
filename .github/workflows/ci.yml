@@ -286,6 +286,19 @@ jobs:
       - name: Check for forbidden terms
         run: scripts/check_no_forbidden_terms.sh
 
+  versions:
+    name: Version consistency
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check that every version string agrees
+        run: scripts/check_versions.sh
+
   docs-drift:
     name: Docs drift
     runs-on: ubuntu-latest

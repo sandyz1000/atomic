@@ -24,7 +24,7 @@ async function main() {
   localSqlCtx.registerCsv("sales_src", FIXTURE);
   localSqlCtx.sql("SELECT * FROM sales_src").writeParquet(PARQUET_DIR);
 
-  const client = new Client({ name: "pi-atomic-introspect-e2e", version: "0.1.0" });
+  const client = new Client({ name: "pi-atomic-introspect-e2e", version: "0.1.0-beta.1" });
   await client.connect(
     new StdioClientTransport({
       env: { ...(process.env as Record<string, string>), ATOMIC_MCP_DATA_ROOTS: "/tmp" },

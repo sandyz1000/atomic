@@ -30,8 +30,19 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  versions:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check that every version string agrees
+        run: scripts/check_versions.sh
+
   nightly-set:
     name: Nightly set
+    needs: versions
     uses: ./.github/workflows/nightly.yml
     with:
       seeds_per_shard: "100"
@@ -39,6 +50,7 @@ jobs:
 
   soak:
     name: Soak (6 hours)
+    needs: versions
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -79,7 +91,7 @@ jobs:
 
   gate:
     name: Release gate
-    needs: [nightly-set, soak]
+    needs: [versions, nightly-set, soak]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

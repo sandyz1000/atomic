@@ -5,10 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 
-# NOTE: exclude atomic-worker from `cargo test --workspace` because the
-# `embedded-runtime` feature activates pyo3 (which needs libpython) inside atomic-compute, causing
-# link failures in other test binaries that don't link against libpython.
-# The CLI-parsing unit tests run with `cargo test -p atomic-worker` where libpython is available.
+# NOTE: atomic-worker is excluded from `cargo test --workspace`. Test it on its own with
+# `cargo test -p atomic-worker`.
 #
 #   cargo test --workspace --exclude atomic-worker   ← correct workspace test command
 #   cargo build -p atomic-worker                     ← builds fine with Python installed
@@ -18,6 +16,7 @@ name = "atomic-worker"
 path = "src/main.rs"
 
 [dependencies]
-# `embedded-runtime` enables both `python` and `js` features inside atomic-compute (PyO3 pool + V8).
+# `embedded-runtime` enables both `python` and `js` features inside atomic-compute (the Python
+# subprocess runner and V8).
 atomic-compute = { workspace = true, features = ["embedded-runtime"] }
 clap = { workspace = true, features = ["env"] }

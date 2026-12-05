@@ -1,6 +1,6 @@
 {
   "name": "@atomic-compute/js",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "description": "Distributed RDD API for Node.js and TypeScript, backed by the Atomic Rust engine via napi-rs",
   "main": "dist/index.js",
   "types": "index.d.ts",
@@ -41,6 +41,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/sandip-dey/atomic"
+    "url": "https://github.com/sandyz1000/atomic"
   }
 }

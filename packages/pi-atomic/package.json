@@ -1,6 +1,6 @@
 {
   "name": "pi-atomic",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "description": "MCP server exposing Atomic's distributed compute engine as tools for Pi/Claude Code",
   "private": true,
   "type": "commonjs",

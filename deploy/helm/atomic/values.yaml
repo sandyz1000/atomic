@@ -2,7 +2,7 @@
 
 image:
   repository: myrepo/atomic
-  tag: "0.1.0"
+  tag: "0.1.0-beta.1"
   pullPolicy: IfNotPresent
 
 # The single binary's role is chosen by args; the chart sets them per workload.

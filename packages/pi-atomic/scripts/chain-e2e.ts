@@ -32,7 +32,7 @@ async function main() {
     command: "node",
     args: [path.join(__dirname, "..", "dist", "src", "server.js")],
   });
-  const client = new Client({ name: "pi-atomic-chain-e2e", version: "0.1.0" });
+  const client = new Client({ name: "pi-atomic-chain-e2e", version: "0.1.0-beta.1" });
   await client.connect(transport);
 
   const text = (r: any) => JSON.parse(r.content[0].text);
