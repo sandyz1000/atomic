@@ -2,6 +2,7 @@
 //!
 //! The gate is process-global and only ever opens, so everything that depends on its state runs
 //! in one test, in order: enabled without a token, then with one.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod worker_stage;
 

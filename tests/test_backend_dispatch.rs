@@ -3,6 +3,7 @@
 //! These tests verify the cross-cutting behaviour of `NativeBackend::execute()` that is
 //! independent of any single runtime — broadcast loading, accumulator draining, and
 //! multi-op pipeline orchestration — using only public API types.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;
@@ -173,7 +174,7 @@ fn envelope_partition_id() {
 #[test]
 fn task_capture_wire() {
     fn op_meta<F: UnaryTask<i32, i32>>(t: &F) -> (String, Vec<u8>) {
-        (F::NAME.to_string(), t.encode_params())
+        (F::NAME.to_string(), t.encode_params().unwrap())
     }
     let factor = 3i32;
     // A closure with an explicit return type needs a block body; the macro re-emits it as an expression.

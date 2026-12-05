@@ -89,9 +89,9 @@ impl<T: Data + Clone> DStream<T> for WindowedDStream<T> {
             })
             .collect();
 
-        match rdds.len() {
-            0 => None,
-            1 => Some(rdds.into_iter().next().unwrap()),
+        match rdds.as_slice() {
+            [] => None,
+            [only] => Some(only.clone()),
             _ => UnionRdd::new(next_rdd_id(), &rdds)
                 .ok()
                 .map(|u| Arc::new(u) as Arc<dyn Rdd<Item = T>>),

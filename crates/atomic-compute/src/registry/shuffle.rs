@@ -38,7 +38,7 @@
 use std::any::TypeId;
 
 use atomic_data::distributed::{TaskAction, WireDecode, WireEncode, WireSerde, WireUsize};
-use atomic_data::error::DataResult;
+use atomic_data::error::{DataError, DataResult};
 use atomic_data::partitioner::PartitionerSchema;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -137,7 +137,14 @@ fn bucket_pairs<K, V>(
     let mut buckets: Vec<Vec<(K, V)>> = (0..num_reduce_partitions).map(|_| vec![]).collect();
     for (k, v) in pairs {
         let bucket = index_of(&k)?;
-        buckets[bucket].push((k, v));
+        buckets
+            .get_mut(bucket)
+            .ok_or_else(|| {
+                DataError::Other(format!(
+                    "bucket {bucket} is out of range for {num_reduce_partitions} reduce partitions"
+                ))
+            })?
+            .push((k, v));
     }
     Ok(buckets)
 }
@@ -173,10 +180,7 @@ impl HashShuffleWriter {
             Some(p) => Ok(p
                 .try_get_partition(k as &dyn std::any::Any)?
                 .min(num_reduce_partitions.saturating_sub(1))),
-            None => Ok(atomic_data::partitioner::hash_partition(
-                k,
-                num_reduce_partitions,
-            )),
+            None => atomic_data::partitioner::hash_partition(k, num_reduce_partitions),
         })
     }
 }
@@ -323,4 +327,31 @@ where
 /// shared by both handlers above.
 fn decode_ctx(payload: &[u8]) -> Result<ShuffleWriteCtx, String> {
     ShuffleWriteCtx::decode_wire(payload).map_err(|e| format!("shuffle write ctx decode: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zero_buckets() {
+        let spec = PartitionerSchema::Hash { num_parts: 0 };
+        let err = HashShuffleWriter
+            .try_partition(vec![(1i32, 2i32)], 0, &spec)
+            .unwrap_err();
+        assert!(err.to_string().contains("zero partitions"), "{err}");
+        let empty = HashShuffleWriter
+            .try_partition(Vec::<(i32, i32)>::new(), 0, &spec)
+            .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_buckets_in_range() {
+        let spec = PartitionerSchema::Hash { num_parts: 3 };
+        let pairs = (0..20).map(|i| (i, i)).collect::<Vec<(i32, i32)>>();
+        let buckets = HashShuffleWriter.try_partition(pairs, 3, &spec).unwrap();
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets.iter().map(Vec::len).sum::<usize>(), 20);
+    }
 }

@@ -5,6 +5,7 @@
 //! recompute it on the driver (a staged pipeline's driver-side parent RDD is an
 //! empty placeholder) and never complete the job with the partition silently
 //! dropped.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -136,7 +137,8 @@ async fn test_hook_retries_reduce() {
 
     sched
         .on_event_failure(Arc::clone(&jt), lost_output(7), jt.final_stage.id)
-        .await;
+        .await
+        .unwrap();
 
     assert_eq!(calls.load(Ordering::SeqCst), 1, "hook must run once");
     assert_eq!(
@@ -158,7 +160,8 @@ async fn test_hook_retries_reduce() {
     // the slot already holds a fresh URI.
     sched
         .on_event_failure(Arc::clone(&jt), lost_output(7), jt.final_stage.id)
-        .await;
+        .await
+        .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "stale event must dedup");
 }
 
@@ -176,7 +179,8 @@ async fn test_hook_failure_aborts() {
 
     sched
         .on_event_failure(Arc::clone(&jt), lost_output(8), jt.final_stage.id)
-        .await;
+        .await
+        .unwrap();
 
     let reason = sched
         .state()

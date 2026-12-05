@@ -6,6 +6,7 @@
 //! Run all distributed tests with:
 //!
 //!   cargo test distributed -- --nocapture
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};

@@ -1,5 +1,6 @@
 //! Wire contract: schema versions, fixed-width ids, aligned decode, and the fallible
 //! worker-side helpers (S4, S11, S12, S13, C8, C15).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_data::accumulator::{Accumulator, drain_deltas};
 use atomic_data::broadcast::{BROADCAST_CACHE_MISS, BroadcastVar};

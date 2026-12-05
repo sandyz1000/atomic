@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::scalars::IntoPyInfallible;
 use datafusion::arrow::array::{
     Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
@@ -28,16 +29,16 @@ pub(crate) fn to_py_err<E: std::fmt::Display>(e: E) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
 }
 
-pub(crate) fn run_sql_async<F, T>(fut: F) -> T
+pub(crate) fn run_sql_async<F, T, E>(fut: F) -> Result<T, E>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = Result<T, E>>,
+    E: From<std::io::Error>,
 {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("failed to build tokio runtime for SQL")
+            .build()?
             .block_on(fut),
     }
 }
@@ -57,119 +58,66 @@ fn arrow_scalar_to_py(py: Python<'_>, col: &dyn Array, row: usize) -> Py<PyAny> 
         DataType::Boolean => col
             .as_any()
             .downcast_ref::<BooleanArray>()
-            .map(|a| {
-                a.value(row)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .to_owned()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int8 => col
             .as_any()
             .downcast_ref::<Int8Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int16 => col
             .as_any()
             .downcast_ref::<Int16Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int32 => col
             .as_any()
             .downcast_ref::<Int32Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int64 => col
             .as_any()
             .downcast_ref::<Int64Array>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt8 => col
             .as_any()
             .downcast_ref::<UInt8Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt16 => col
             .as_any()
             .downcast_ref::<UInt16Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt32 => col
             .as_any()
             .downcast_ref::<UInt32Array>()
-            .map(|a| {
-                (a.value(row) as u64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as u64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt64 => col
             .as_any()
             .downcast_ref::<UInt64Array>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Float32 => col
             .as_any()
             .downcast_ref::<Float32Array>()
-            .map(|a| {
-                (a.value(row) as f64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as f64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Float64 => col
             .as_any()
             .downcast_ref::<Float64Array>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Utf8 | DataType::LargeUtf8 => col
             .as_any()
             .downcast_ref::<StringArray>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         _ => {
             // Fallback: format as string
-            format!("{:?}", col.data_type())
-                .into_pyobject(py)
-                .unwrap()
-                .into_any()
-                .unbind()
+            format!("{:?}", col.data_type()).into_py_infallible(py)
         }
     }
 }

@@ -4,6 +4,7 @@
 //! `AtomicSqlContext::sql_distributed` with a local compute context: the plan splits into
 //! stages, every stage is encoded and decoded, and `TableScanExec` reads its partitions through
 //! the in-process table source. The results must agree.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod differential;
 

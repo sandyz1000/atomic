@@ -139,12 +139,11 @@ impl<T: Data + Clone> Rdd for ParallelCollection<T> {
         &self,
         split: Box<dyn Split>,
     ) -> Result<Box<dyn Iterator<Item = Self::Item>>, DataError> {
-        if let Some(s) = split.as_any().downcast_ref::<ParallelCollectionSplit<T>>() {
-            Ok(s.iterator())
-        } else {
-            panic!(
-                "Got split object from different concrete type other than ParallelCollectionSplit"
-            )
+        match split.as_any().downcast_ref::<ParallelCollectionSplit<T>>() {
+            Some(s) => Ok(s.iterator()),
+            None => Err(DataError::DowncastFailure(
+                "got a split of a different concrete type than ParallelCollectionSplit".into(),
+            )),
         }
     }
 }

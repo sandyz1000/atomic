@@ -147,7 +147,7 @@ impl Context {
         Ok(env::Env::run_in_async_rt(|| {
             self.scheduler
                 .run_pipeline_job(final_rdd, pipeline_data, partitions)
-        })?)
+        })??)
     }
 
     /// The source partitions and leading steps a pipeline over `rdd` starts from.
@@ -180,7 +180,8 @@ impl Context {
     {
         let mut recoveries = 0;
         loop {
-            let outcome = env::Env::run_in_async_rt(|| Self::encode_rdd_partitions(rdd.clone()));
+            let outcome = env::Env::run_in_async_rt(|| Self::encode_rdd_partitions(rdd.clone()))
+                .and_then(|encoded| encoded);
             match outcome {
                 Err(ComputeError::Data(DataError::FetchFailed {
                     shuffle_id,
@@ -251,7 +252,7 @@ impl Context {
 
         let dispatched = env::Env::run_in_async_rt(|| {
             atomic_scheduler::block_on_job(sched.run_pending_shuffle_stages(rdd, preceding_steps))
-        })?;
+        })??;
 
         for stage in dispatched {
             let num_output_partitions = stage.dep.get_num_output_partitions();
@@ -324,7 +325,7 @@ impl Context {
         let sched = self.driver_scheduler.clone();
         let partitions = (0..rdd.number_of_splits()).collect();
         let res =
-            env::Env::run_in_async_rt(|| sched.run_job(Arc::new(cl), rdd, partitions, false))?;
+            env::Env::run_in_async_rt(|| sched.run_job(Arc::new(cl), rdd, partitions, false))??;
         Ok(res)
     }
 
@@ -344,7 +345,7 @@ impl Context {
         let sched = self.driver_scheduler.clone();
         let partitions: Vec<usize> = partitions.into_iter().collect();
         let res =
-            env::Env::run_in_async_rt(|| sched.run_job(Arc::new(cl), rdd, partitions, false))?;
+            env::Env::run_in_async_rt(|| sched.run_job(Arc::new(cl), rdd, partitions, false))??;
         Ok(res)
     }
 
@@ -361,7 +362,7 @@ impl Context {
         let func = Arc::new(func);
         let sched = self.driver_scheduler.clone();
         let partitions = (0..rdd.number_of_splits()).collect();
-        let res = env::Env::run_in_async_rt(|| sched.run_job(func, rdd, partitions, false))?;
+        let res = env::Env::run_in_async_rt(|| sched.run_job(func, rdd, partitions, false))??;
         Ok(res)
     }
 
@@ -552,7 +553,7 @@ fn rerun_lost_map_output(
     // nested `block_on`.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let dist = Arc::clone(dist);
-    env::Env::run_in_async_rt(move || {
+    let spawned = env::Env::run_in_async_rt(move || {
         tokio::spawn(async move {
             let res = dist
                 .rerun_shuffle_map_partition(shuffle_id, map_id, steps, partition)
@@ -560,6 +561,10 @@ fn rerun_lost_map_output(
             let _ = tx.send(res);
         });
     });
+    if let Err(e) = spawned {
+        log::error!("map-output recovery dispatch not started: {e}");
+        return false;
+    }
     match rx.recv() {
         Ok(Ok(())) => true,
         Ok(Err(e)) => {

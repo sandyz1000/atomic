@@ -1,5 +1,6 @@
 //! With a cluster token configured, an unauthenticated peer gets no sizeable allocation
 //! (S1, I6). The token is process-global, so this lives apart from `test_frame_limits.rs`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 use std::time::Duration;

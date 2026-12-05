@@ -28,11 +28,23 @@ where
             );
         }
 
+        let payload = match task.encode_params() {
+            Ok(payload) => payload,
+            Err(e) => {
+                let num_partitions = self.rdd.number_of_splits();
+                return failed_rdd(
+                    &self.context,
+                    "encoding task parameters",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let op = Step {
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::Map),
             runtime: TaskRuntime::Native,
-            payload: task.encode_params(),
+            payload,
         };
         self.stage(op)
     }
@@ -62,11 +74,23 @@ where
             );
         }
 
+        let payload = match task.encode_params() {
+            Ok(payload) => payload,
+            Err(e) => {
+                let num_partitions = self.rdd.number_of_splits();
+                return failed_rdd(
+                    &self.context,
+                    "encoding task parameters",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let op = Step {
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::Filter),
             runtime: TaskRuntime::Native,
-            payload: task.encode_params(),
+            payload,
         };
         self.stage(op)
     }
@@ -95,11 +119,23 @@ where
             );
         }
 
+        let payload = match task.encode_params() {
+            Ok(payload) => payload,
+            Err(e) => {
+                let num_partitions = self.rdd.number_of_splits();
+                return failed_rdd(
+                    &self.context,
+                    "encoding task parameters",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let op = Step {
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::FlatMap),
             runtime: TaskRuntime::Native,
-            payload: task.encode_params(),
+            payload,
         };
         self.stage(op)
     }
@@ -130,11 +166,23 @@ where
             return TypedRdd::new(Arc::new(MapPartitionsRdd::new(id, self.rdd, f)), context);
         }
 
+        let payload = match task.encode_params() {
+            Ok(payload) => payload,
+            Err(e) => {
+                let num_partitions = self.rdd.number_of_splits();
+                return failed_rdd(
+                    &self.context,
+                    "encoding task parameters",
+                    &e,
+                    num_partitions,
+                );
+            }
+        };
         let op = Step {
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::MapPartitions),
             runtime: TaskRuntime::Native,
-            payload: task.encode_params(),
+            payload,
         };
         self.stage(op)
     }

@@ -34,6 +34,7 @@
 //! ssc.start().unwrap();
 //! ssc.await_termination().unwrap();
 //! ```
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod checkpoint;
 pub mod context;

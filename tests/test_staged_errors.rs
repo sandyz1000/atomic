@@ -3,6 +3,7 @@
 //!
 //! The context is a distributed driver talking to a scripted `FakeWorker`; no task ever
 //! reaches the worker because the failure happens while the driver encodes the source.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;

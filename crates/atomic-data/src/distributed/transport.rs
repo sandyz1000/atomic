@@ -87,17 +87,6 @@ fn parse_frame_limit(raw: Option<&str>) -> usize {
 
 /// Builds one frame: header plus `payload`.
 ///
-/// # Panics
-///
-/// Panics if `payload` exceeds [`max_frame_len`]. Use it only for payloads that are small by
-/// construction (an auth token, an empty request); anything sized by user data goes through
-/// [`try_encode_transport_frame`].
-pub fn encode_transport_frame(kind: TransportFrameKind, payload: &[u8]) -> Vec<u8> {
-    try_encode_transport_frame(kind, payload).unwrap_or_else(|err| panic!("{err}"))
-}
-
-/// Builds one frame: header plus `payload`.
-///
 /// # Errors
 ///
 /// Returns [`DataError::FrameTooLarge`] if `payload` exceeds [`max_frame_len`]; the length
@@ -252,7 +241,7 @@ mod tests {
     use super::*;
 
     fn header_with_len(len: u32) -> [u8; TRANSPORT_HEADER_LEN] {
-        let frame = encode_transport_frame(TransportFrameKind::TaskEnvelope, &[]);
+        let frame = try_encode_transport_frame(TransportFrameKind::TaskEnvelope, &[]).unwrap();
         let mut header = [0_u8; TRANSPORT_HEADER_LEN];
         header.copy_from_slice(&frame[..TRANSPORT_HEADER_LEN]);
         header[6..10].copy_from_slice(&len.to_be_bytes());
@@ -300,7 +289,7 @@ mod tests {
 
     #[test]
     fn test_encode_roundtrip() {
-        let frame = encode_transport_frame(TransportFrameKind::Auth, b"tok");
+        let frame = try_encode_transport_frame(TransportFrameKind::Auth, b"tok").unwrap();
         let header: [u8; TRANSPORT_HEADER_LEN] =
             frame[..TRANSPORT_HEADER_LEN].try_into().expect("header");
         assert_eq!(
@@ -334,7 +323,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_truncated() {
-        let frame = encode_transport_frame(TransportFrameKind::Auth, b"token");
+        let frame = try_encode_transport_frame(TransportFrameKind::Auth, b"token").unwrap();
         let mut reader: &[u8] = &frame[..frame.len() - 1];
         assert!(matches!(
             read_transport_frame(&mut reader, MAX_FRAME_LEN).await,
@@ -354,7 +343,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_empty_payload() {
-        let frame = encode_transport_frame(TransportFrameKind::WorkerCapabilities, &[]);
+        let frame =
+            try_encode_transport_frame(TransportFrameKind::WorkerCapabilities, &[]).unwrap();
         let mut reader: &[u8] = &frame;
         let (kind, payload) = read_transport_frame(&mut reader, MAX_FRAME_LEN)
             .await

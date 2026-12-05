@@ -54,3 +54,6 @@ k8s = [
 atomic-compute = { workspace = true }
 tempfile = { workspace = true }
 rcgen = { workspace = true }
+
+[lints]
+workspace = true

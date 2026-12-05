@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Shuffle-based join — benchmark counterpart to the join comparison script in `benchmarks/`.
 ///
 /// Builds two pair RDDs over a shared, narrower key space (so each key has

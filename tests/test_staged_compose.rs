@@ -3,6 +3,7 @@
 //! The cases live in `integration/scenarios/staged_compose.rs`. The local test pins what
 //! each transform should return; the distributed test runs the same cases on real workers
 //! and requires identical answers.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_simtest::LocalCluster;

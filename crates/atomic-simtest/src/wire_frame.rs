@@ -8,7 +8,7 @@ use std::net::SocketAddrV4;
 
 use atomic_data::distributed::{
     TRANSPORT_HEADER_LEN, TaskEnvelope, TaskResultEnvelope, TransportFrameKind, WireDecode,
-    WireEncode, WorkerCapabilities, encode_transport_frame, parse_transport_header,
+    WireEncode, WorkerCapabilities, parse_transport_header, try_encode_transport_frame,
 };
 use atomic_data::error::DataError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -49,7 +49,7 @@ impl RawFrame {
     /// Builds a well-formed frame around `payload`.
     pub fn new(kind: TransportFrameKind, payload: &[u8]) -> Self {
         Self {
-            bytes: encode_transport_frame(kind, payload),
+            bytes: try_encode_transport_frame(kind, payload).unwrap(),
         }
     }
 

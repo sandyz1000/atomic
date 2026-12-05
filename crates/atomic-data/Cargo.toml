@@ -52,5 +52,5 @@ rcgen = { workspace = true }
 [target.'cfg(atomic_loom)'.dev-dependencies]
 loom = { workspace = true }
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(atomic_loom)'] }
+[lints]
+workspace = true

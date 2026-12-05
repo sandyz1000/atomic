@@ -95,17 +95,6 @@ impl PoissonSampler {
             dist,
         })
     }
-
-    /// Like [`try_new`](Self::try_new) for a fraction known to be finite.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a non-finite `fraction`, at construction on the driver rather than inside
-    /// a worker's per-partition closure. Prefer [`try_new`](Self::try_new) for a fraction
-    /// that comes from user input.
-    pub fn new(fraction: f64, use_gap_sampling_if_possible: bool) -> PoissonSampler {
-        Self::try_new(fraction, use_gap_sampling_if_possible).unwrap_or_else(|e| panic!("{e}"))
-    }
 }
 
 impl<T: Clone + 'static> RandomSampler<T> for PoissonSampler {
@@ -173,16 +162,6 @@ impl BernoulliSampler {
             return Err(SamplerError::OutOfRange(fraction));
         }
         Ok(BernoulliSampler { fraction })
-    }
-
-    /// Like [`try_new`](Self::try_new) for a fraction known to be valid.
-    ///
-    /// # Panics
-    ///
-    /// Panics on an invalid `fraction`, at construction on the driver. Prefer
-    /// [`try_new`](Self::try_new) for a fraction that comes from user input.
-    pub fn new(fraction: f64) -> BernoulliSampler {
-        Self::try_new(fraction).unwrap_or_else(|e| panic!("{e}"))
     }
 
     fn sample(&self, gap_sampling: Option<&mut GapSamplingReplacement>, rng: &mut Pcg64) -> u64 {

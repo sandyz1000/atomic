@@ -2,6 +2,7 @@
 //!
 //! The registry is a process-global `Lazy`, so this binary registers the conflict and nothing
 //! else; the accepted-duplicate cases are covered in `registry::tests`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::__macro_support::{TaskAction, TaskEntry, inventory};
 use atomic_compute::registry::TASK_REGISTRY;

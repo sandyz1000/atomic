@@ -54,6 +54,9 @@ rustls-pemfile = { workspace = true }
 tokio-rustls = { workspace = true }
 libc = { workspace = true }
 
+[lints]
+workspace = true
+
 [workspace.dependencies]
 atomic-graph = { path = "crates/atomic-graph" }
 atomic-sql = { path = "crates/atomic-sql" }
@@ -133,3 +136,18 @@ libc = "0.2"
 proptest = "1.12.0"
 # Concurrency models (cfg(loom) only) for the small shared structures
 loom = "0.7"
+
+# Panics are bugs on runtime paths. Library and binary code returns typed errors; tests and
+# examples opt out with `#![cfg_attr(test, allow(...))]` or a file-level `#![allow(...)]`. A
+# genuine internal invariant keeps `expect` behind a targeted `#[expect(clippy::expect_used,
+# reason = "...")]`.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(atomic_loom)'] }
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"

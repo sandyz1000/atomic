@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Monte Carlo pi estimation — benchmark counterpart to `examples/pi`.
 ///
 /// Same algorithm as the canonical `pi` example (xorshift PRNG, count points

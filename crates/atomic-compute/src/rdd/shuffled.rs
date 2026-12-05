@@ -51,7 +51,9 @@ impl<K, M: Iterator<Item = (K, V)>, V, C> Iterator for KeyFold<K, M, V, C> {
         while let Some((next_key, _)) = self.merged.peek()
             && (self.cmp)(&key, next_key) == Ordering::Equal
         {
-            let (_, next_val) = self.merged.next().expect("peeked Some");
+            let Some((_, next_val)) = self.merged.next() else {
+                break;
+            };
             (self.merge_value)(&mut acc, next_val);
         }
         Some((key, acc))
@@ -111,6 +113,8 @@ where
     map_side_combined: bool,
     /// Dispatch key of the shuffle, the base of the reduce handler's key.
     shuffle_key: &'static str,
+    /// Set when the binary never registered this shuffle's value type; `compute` fails with it.
+    unregistered: Option<String>,
     /// How a worker reduces this shuffle, when the reduce is expressed by registered tasks.
     /// `None` leaves the reduce to `compute` on the driver (closure reducers).
     reduce_kind: Option<ReduceKind>,
@@ -133,6 +137,7 @@ where
             comparator: self.comparator.clone(),
             map_side_combined: self.map_side_combined,
             shuffle_key: self.shuffle_key,
+            unregistered: self.unregistered.clone(),
             reduce_kind: self.reduce_kind.clone(),
         }
     }
@@ -245,19 +250,24 @@ where
             ),
             None => TypedShuffle::<K, V, C>::new(shuffle_id, false, parent.clone(), part.clone()),
         };
-        let shuffle_key = SHUFFLE_KEY_REGISTRY
-            .get(&shuffle_value_type_id)
-            .copied()
-            .unwrap_or_else(|| {
-                panic!(
+        // A missing registration is a mistake in the user's binary, not a reason to panic the
+        // driver: the key falls back to the type name, which no worker can dispatch, and the
+        // reduce reports the instruction when the action runs.
+        let (shuffle_key, unregistered) = match SHUFFLE_KEY_REGISTRY.get(&shuffle_value_type_id) {
+            Some(key) => (*key, None),
+            None => {
+                let message = format!(
                     "register_shuffle_map! not called for the shuffle value type of ({}, {}) \
                      [combined={map_side_combined}]; add the matching \
                      `atomic_compute::register_shuffle_map!` / `register_combine_lift!` \
                      to your binary before triggering the shuffle",
                     std::any::type_name::<K>(),
                     std::any::type_name::<V>(),
-                )
-            });
+                );
+                log::error!("{message}");
+                (std::any::type_name::<(K, V)>(), Some(message))
+            }
+        };
         let dep_box = ShuffleDependency::from_typed_with_key(shuffle_dep, shuffle_key);
         let dep_box = match staged {
             Some(source) => source.feed(dep_box),
@@ -276,6 +286,7 @@ where
             comparator,
             map_side_combined,
             shuffle_key,
+            unregistered,
             reduce_kind: None,
         }
     }
@@ -399,6 +410,9 @@ where
         &self,
         split: Box<dyn Split>,
     ) -> Result<Box<dyn Iterator<Item = Self::Item>>, DataError> {
+        if let Some(message) = &self.unregistered {
+            return Err(DataError::Other(message.clone()));
+        }
         log::debug!("compute inside shuffled rdd");
         let start = Instant::now();
 

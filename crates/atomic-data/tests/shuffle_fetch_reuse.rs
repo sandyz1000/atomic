@@ -2,6 +2,7 @@
 //!
 //! A loopback HTTP server counts the connections it accepts while many reduce-side fetches
 //! run against it one after another and in parallel.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use atomic_data::distributed::{
     TRANSPORT_HEADER_LEN, TransportFrameKind, WireDecode, WorkerCapabilities,
-    encode_transport_frame, parse_transport_header,
+    parse_transport_header, try_encode_transport_frame,
 };
 use atomic_data::tls::{TlsContext, TlsError, classify_io, looks_like_tls_record};
 use atomic_scheduler::DistributedScheduler;
@@ -25,7 +25,7 @@ impl Context {
     pub(super) fn set_cleanup_process(&self) {
         let address_map = self.address_map.clone();
         let work_dir = self.work_dir.clone();
-        env::Env::run_in_async_rt(|| {
+        let spawned = env::Env::run_in_async_rt(|| {
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
                     log::info!("received termination signal, cleaning up");
@@ -33,7 +33,10 @@ impl Context {
                     std::process::exit(0);
                 }
             });
-        })
+        });
+        if let Err(e) = spawned {
+            log::warn!("termination cleanup handler not installed: {e}");
+        }
     }
 
     pub(super) fn init_local_scheduler(config: Config) -> ComputeResult<Arc<Self>> {
@@ -47,13 +50,15 @@ impl Context {
         std::fs::create_dir_all(&spill_dir).ok();
         atomic_data::env::set_cache_spill_dir(spill_dir);
         if let Some(port) = config.metrics_port {
-            atomic_scheduler::metrics::init_metrics();
+            if let Err(e) = atomic_scheduler::metrics::init_metrics() {
+                log::warn!("metrics disabled: {e}");
+            }
             env::Env::run_in_async_rt(|| {
                 atomic_scheduler::metrics::start_metrics_server(port);
-            });
+            })?;
         }
         let config = Arc::new(config);
-        if let Err(e) = env::Env::run_in_async_rt(|| env::init_shuffle(&config)) {
+        if let Err(e) = env::init_shuffle_in_async_rt(&config) {
             log::warn!("shuffle service could not start (wide transforms will be local-only): {e}");
         }
         let local = Arc::new(
@@ -92,14 +97,14 @@ impl Context {
         let job_id = Uuid::new_v4().to_string();
         let job_work_dir = config.work_dir.join(format!("ns-session-{}", job_id));
 
-        std::fs::create_dir_all(&job_work_dir).unwrap();
+        std::fs::create_dir_all(&job_work_dir).map_err(ComputeError::OutputWrite)?;
         let _ = env_logger::try_init();
         atomic_data::cache::init_partition_cache();
 
         let config = Arc::new(config);
         let tls = config.tls_context()?;
 
-        if let Err(e) = env::Env::run_in_async_rt(|| env::init_shuffle(&config)) {
+        if let Err(e) = env::init_shuffle_in_async_rt(&config) {
             log::warn!("shuffle service could not start: {e}");
         }
 
@@ -166,7 +171,7 @@ impl Context {
 
         env::Env::run_in_async_rt(|| {
             scheduler.start_heartbeat(config.heartbeat_interval_secs, config.heartbeat_timeout_ms);
-        });
+        })?;
 
         if let Some((host, port)) = config.worker_dns.clone() {
             let interval = config.heartbeat_interval_secs.max(10);
@@ -174,13 +179,13 @@ impl Context {
             let disc_tls = tls.clone();
             env::Env::run_in_async_rt(move || {
                 Context::start_worker_discovery(disc_sched, disc_tls, host, port, interval);
-            });
+            })?;
         }
 
         if let Some(port) = config.register_port {
             env::Env::run_in_async_rt(|| {
                 atomic_scheduler::start_register_server(port, Arc::clone(&scheduler));
-            });
+            })?;
             log::info!("worker registration endpoint started on port {port}");
         }
 
@@ -352,15 +357,15 @@ impl Context {
     ) -> ComputeResult<WorkerCapabilities> {
         let mut frame = Vec::new();
         if let Some(token) = atomic_data::env::get_auth_token() {
-            frame.extend_from_slice(&encode_transport_frame(
+            frame.extend_from_slice(&try_encode_transport_frame(
                 TransportFrameKind::Auth,
                 token.as_bytes(),
-            ));
+            )?);
         }
-        frame.extend_from_slice(&encode_transport_frame(
+        frame.extend_from_slice(&try_encode_transport_frame(
             TransportFrameKind::WorkerCapabilities,
             &[],
-        ));
+        )?);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut last_err = None;
 
@@ -564,7 +569,7 @@ pub fn start_worker(config: Config) -> ! {
 
     let _ = env_logger::try_init();
 
-    if let Err(e) = env::Env::run_in_async_rt(|| env::init_shuffle(&config)) {
+    if let Err(e) = env::init_shuffle_in_async_rt(&config) {
         log::warn!("shuffle service could not start on worker: {e}");
     }
 

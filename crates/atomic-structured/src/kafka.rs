@@ -168,7 +168,7 @@ impl StreamSource for KafkaSource {
         let consumer = Arc::new(consumer);
         *self.consumer.lock() = Some(Arc::clone(&consumer));
 
-        let handle = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("structured-kafka-source".into())
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -195,8 +195,11 @@ impl StreamSource for KafkaSource {
                     }
                 }
             })
-            .expect("spawn kafka source thread");
-        *self.handle.lock() = Some(handle);
+            ;
+        match spawned {
+            Ok(handle) => *self.handle.lock() = Some(handle),
+            Err(e) => log::error!("KafkaSource: failed to spawn the source thread: {e}"),
+        }
     }
 
     fn stop(&self) {

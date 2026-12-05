@@ -5,6 +5,7 @@
 //! on its own thread (as `Context::dispatch_pipeline` does) and asserts that the job
 //! returns the right result or a typed error within a bound. A job that never returns is
 //! reported as a hang rather than blocking the suite.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -93,7 +94,8 @@ fn start_job(sched: &Arc<DistributedScheduler>, partitions: usize) -> mpsc::Rece
     std::thread::spawn(move || {
         let outcome = Env::run_in_async_rt(|| {
             scheduler.run_pipeline_job(rdd, data, (0..partitions).collect())
-        });
+        })
+        .expect("async runtime available");
         let _ = tx.send(outcome);
     });
     rx

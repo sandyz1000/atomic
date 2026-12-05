@@ -1,9 +1,12 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
 mod context;
 mod distributed_vars;
 mod graph;
 pub(crate) mod parallel;
 mod rdd;
 mod sandbox;
+mod scalars;
 mod sql;
 mod sql_distributed;
 mod sql_script_udf;

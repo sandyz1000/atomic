@@ -2,6 +2,7 @@
 //! leave process memory, descriptors and subprocess count at baseline.
 //!
 //! One test, so no other test in this binary perturbs the counters.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 

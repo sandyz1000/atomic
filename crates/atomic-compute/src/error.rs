@@ -113,6 +113,16 @@ pub enum ComputeError {
     #[error(transparent)]
     ShuffleError(#[from] ShuffleError),
 
+    #[error(
+        "accumulator id={0} is not registered on this context; ensure it was created from the same Context"
+    )]
+    UnknownAccumulator(usize),
+
+    #[error(
+        "no Tokio runtime available: call from within a Tokio context, or the internal runtime could not be built"
+    )]
+    NoAsyncRuntime,
+
     #[error("operation not supported: {0}")]
     UnsupportedOperation(&'static str),
 

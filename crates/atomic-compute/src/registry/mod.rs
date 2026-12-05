@@ -138,6 +138,10 @@ fn same_op(existing: &TaskEntry, entry: &TaskEntry) -> bool {
 /// copy-paste error in `#[task(name = "…")]` or a name collision between hand-registered
 /// ops, and running either would dispatch the wrong code. Identical handlers, and identical
 /// `task_fn!` closures in the same module, are deduplicated.
+#[expect(
+    clippy::panic,
+    reason = "a duplicate op name is a build defect: refuse to start rather than dispatch the wrong code"
+)]
 pub static TASK_REGISTRY: Lazy<HashMap<&'static str, &'static TaskEntry>> = Lazy::new(|| {
     let mut map: HashMap<&'static str, &'static TaskEntry> = HashMap::new();
     for entry in inventory::iter::<TaskEntry> {

@@ -435,7 +435,16 @@ impl ShuffleFetcher {
             match joined {
                 Ok(Ok(buckets)) => {
                     for (map_id, bytes) in buckets {
-                        by_map[map_id] = bytes;
+                        match by_map.get_mut(map_id) {
+                            Some(slot) => *slot = bytes,
+                            None => {
+                                log::error!("map output {map_id} is outside the {num_maps} maps");
+                                failure = Some(Self::prefer_fetch_failed(
+                                    failure,
+                                    ShuffleError::FailedFetchOp,
+                                ));
+                            }
+                        }
                     }
                 }
                 Ok(Err(e)) => failure = Some(Self::prefer_fetch_failed(failure, e)),
@@ -680,7 +689,7 @@ impl<K, V> SpilledRunIter<K, V> {
             let pair_bytes = pair
                 .encode_wire()
                 .map_err(|_| ShuffleError::FailedFetchOp)?;
-            let len = pair_bytes.len() as u32;
+            let len = u32::try_from(pair_bytes.len()).map_err(|_| ShuffleError::FailedFetchOp)?;
             file.write_all(&len.to_le_bytes())
                 .map_err(|_| ShuffleError::FailedFetchOp)?;
             file.write_all(&pair_bytes)

@@ -3,6 +3,7 @@
 //! Each sample below is encoded and compared with the bytes committed here. A target, an rkyv
 //! feature or a type change that alters the layout fails this test. The bytes were produced on
 //! aarch64 and checked on x86_64.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_data::distributed::{
     JoinKind, PlatformInfo, ReduceInput, ReduceKind, ShuffleReducePayload, SqlStageInputRef,

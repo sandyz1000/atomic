@@ -5,6 +5,7 @@
 //! on every supported target. These vectors pin the 64-bit hash and the partition ids among 7 and
 //! 64 partitions for representative keys, so any change in `rustc-hash`, in the key encoding or
 //! in the target fails here. The table was produced on aarch64 and checked on x86_64.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::any::Any;
 
@@ -45,10 +46,14 @@ const GOLDEN: &[Row] = &[
 ];
 
 fn row<K: atomic_data::data::Data + std::hash::Hash + Eq>(label: &'static str, key: K) -> Row {
-    let p7 = Partitioner::hash::<K>(7).get_partition(&key as &dyn Any);
-    let p64 = Partitioner::hash::<K>(64).get_partition(&key as &dyn Any);
-    assert_eq!(p7, hash_partition(&key, 7));
-    assert_eq!(p64, hash_partition(&key, 64));
+    let p7 = Partitioner::hash::<K>(7)
+        .try_get_partition(&key as &dyn Any)
+        .unwrap();
+    let p64 = Partitioner::hash::<K>(64)
+        .try_get_partition(&key as &dyn Any)
+        .unwrap();
+    assert_eq!(p7, hash_partition(&key, 7).unwrap());
+    assert_eq!(p64, hash_partition(&key, 64).unwrap());
     (label, hash(&key), p7, p64)
 }
 

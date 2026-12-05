@@ -1,4 +1,5 @@
 //! 4c — Complete output mode and crash-recovery without double-emission.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

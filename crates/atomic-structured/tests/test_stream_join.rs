@@ -1,4 +1,5 @@
 //! C3 — stream-stream join engine tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

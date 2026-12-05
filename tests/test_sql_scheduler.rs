@@ -1,6 +1,7 @@
 //! The SQL stage scheduler against scripted workers: dependency order, late-bound input
 //! locations, fetch-failure rollback, typed failures, cancellation, timeouts and worker
 //! refusal. Every test runs in one process; no plan is decoded, so stage plans are plain bytes.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;

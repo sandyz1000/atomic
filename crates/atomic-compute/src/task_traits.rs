@@ -32,8 +32,12 @@ pub trait UnaryTask<T, U>: Clone + Send + Sync + 'static {
     /// rkyv-encoded bound parameters shipped in `Step.payload` and decoded by the
     /// worker's dispatch handler. Empty for a zero-sized (parameter-free) task; a task
     /// carrying captured values (`task_fn!([cap] …)`) overrides this to encode its fields.
-    fn encode_params(&self) -> Vec<u8> {
-        Vec::new()
+    ///
+    /// # Errors
+    ///
+    /// Fails if a captured value cannot be encoded for the wire.
+    fn encode_params(&self) -> atomic_data::error::DataResult<Vec<u8>> {
+        Ok(Vec::new())
     }
 }
 
@@ -62,8 +66,12 @@ pub trait BinaryTask<T>: Clone + Send + Sync + 'static {
     /// rkyv-encoded bound parameters shipped in `Step.payload`. Empty for a
     /// parameter-free task. Note: a `Fold`/`Aggregate` op already uses `payload` for its
     /// zero value, so a binary task cannot both carry params and be used as a fold.
-    fn encode_params(&self) -> Vec<u8> {
-        Vec::new()
+    ///
+    /// # Errors
+    ///
+    /// Fails if a captured value cannot be encoded for the wire.
+    fn encode_params(&self) -> atomic_data::error::DataResult<Vec<u8>> {
+        Ok(Vec::new())
     }
 }
 
@@ -150,7 +158,11 @@ pub trait AggregateTask<A, T>: Clone + Send + Sync + 'static {
     /// parameter-free task. Note: the zero accumulator travels separately in the
     /// op's own payload slot, so a param-carrying aggregate has the same slot
     /// collision that [`BinaryTask::encode_params`] describes for folds.
-    fn encode_params(&self) -> Vec<u8> {
-        Vec::new()
+    ///
+    /// # Errors
+    ///
+    /// Fails if a captured value cannot be encoded for the wire.
+    fn encode_params(&self) -> atomic_data::error::DataResult<Vec<u8>> {
+        Ok(Vec::new())
     }
 }

@@ -15,6 +15,13 @@ use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::{JoinError, JoinHandle};
 
+// A process that cannot start its dispatch threads cannot run any job, and `spawn` hands out
+// `JoinHandle`s that only this runtime can create: failing at first use, before a task is
+// accepted, is the one honest outcome.
+#[expect(
+    clippy::expect_used,
+    reason = "no dispatch runtime means no jobs can run; fails at first use"
+)]
 static DISPATCH_RT: LazyLock<Runtime> = LazyLock::new(|| {
     Builder::new_multi_thread()
         .worker_threads(4)

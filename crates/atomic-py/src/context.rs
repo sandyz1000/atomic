@@ -1,3 +1,4 @@
+use crate::scalars::IntoPyInfallible;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -85,7 +86,7 @@ impl PyContext {
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
         let elements: Vec<Py<PyAny>> = lines
             .into_iter()
-            .map(|line| line.into_pyobject(py).unwrap().into_any().unbind())
+            .map(|line| line.into_py_infallible(py))
             .collect();
         let partitions = self.default_parallelism.max(1);
         Ok(PyRdd::from_data(
@@ -127,10 +128,7 @@ impl PyContext {
                 cur -= abs_step as i64;
             }
         }
-        let elements: Vec<Py<PyAny>> = raw
-            .into_iter()
-            .map(|i| i.into_pyobject(py).unwrap().into_any().unbind())
-            .collect();
+        let elements: Vec<Py<PyAny>> = raw.into_iter().map(|i| i.into_py_infallible(py)).collect();
         let partitions = num_partitions.unwrap_or(self.default_parallelism).max(1);
         Ok(PyRdd::from_data(
             py,

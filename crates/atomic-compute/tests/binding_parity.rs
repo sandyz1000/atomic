@@ -5,6 +5,7 @@
 //! extension. A new `TypedRdd` method that is bound nowhere fails here until it is either bound
 //! or excluded with a reason; an exclusion that has since been bound fails too, so the list
 //! cannot go stale.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;

@@ -8,6 +8,7 @@
 //!
 //! Like `test_distributed.rs`, these spawn the pre-built `integration` binary and are
 //! `#[ignore]`d by default.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::TcpStream;
 

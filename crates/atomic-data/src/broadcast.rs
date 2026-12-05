@@ -60,7 +60,7 @@ pub fn evict_broadcast(id: usize) {
 }
 
 /// A handle to a broadcast value, created on the driver by `Context::broadcast(value)`
-/// and read on workers via [`value`](Self::value). It carries only the id; the bytes
+/// and read on workers via [`try_value`](Self::try_value). It carries only the id; the bytes
 /// live in each worker's process-global broadcast cache.
 ///
 /// `T` must implement `WireEncode` (driver) and `WireDecode` (worker) — both blanket
@@ -83,17 +83,6 @@ where
     }
 
     /// Read the value from this worker's cache.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the id was never cached or the cached bytes do not decode as `T`. Use
-    /// [`try_value`](Self::try_value) to get the error instead.
-    pub fn value(&self) -> T {
-        self.try_value()
-            .unwrap_or_else(|err| panic!("BroadcastVar {}: {err}", self.id))
-    }
-
-    /// Fallible form of [`value`](Self::value).
     ///
     /// # Errors
     ///

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Key-value grouping — demonstrates pair RDD operations.
 ///
 /// Shows: reduce_by_key_task, group_by_key, value mapping via map_task, count_by_key.

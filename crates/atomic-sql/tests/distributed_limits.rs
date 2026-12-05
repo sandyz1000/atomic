@@ -1,5 +1,6 @@
 //! Per-call limits and statement rules of `sql_distributed_with`, on the driver fallback (a
 //! context without workers runs the staged plan in process).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

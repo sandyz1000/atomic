@@ -87,7 +87,15 @@ where
             .filter_map(|i| sorted_sample.get(i * step).cloned())
             .collect();
 
-        let partitioner = Partitioner::range(bounds, ascending);
+        let partitioner = match Partitioner::try_range(bounds, ascending) {
+            Ok(partitioner) => partitioner,
+            Err(e) => {
+                return (
+                    failed_rdd(&ctx, "sort_by_key: range bounds", &e, num_partitions),
+                    None,
+                );
+            }
+        };
 
         // Sort-shuffle: the comparator makes the shuffle write sorted runs and the reduce
         // k-way sort-merge them, so each range partition is already key-ordered — no
@@ -212,16 +220,36 @@ where
             data.sort_by(|(a, _), (b, _)| b.cmp(a));
         }
 
+        if num_partitions == 0 {
+            let e = DataError::Other("sort_by_key_range needs at least one partition".into());
+            return failed_rdd(&ctx, "sort_by_key_range", &e, num_partitions);
+        }
         let step = (data.len() / num_partitions).max(1);
         let bounds: Vec<K> = (1..num_partitions)
             .filter_map(|i| data.get(i * step).map(|(k, _)| k.clone()))
             .collect();
 
-        let partitioner = Partitioner::range(bounds, ascending);
+        let partitioner = match Partitioner::try_range(bounds, ascending) {
+            Ok(partitioner) => partitioner,
+            Err(e) => {
+                return failed_rdd(&ctx, "sort_by_key_range: range bounds", &e, num_partitions);
+            }
+        };
         let mut partitions: Vec<Vec<(K, V)>> = vec![vec![]; num_partitions];
         for item in data {
-            let p = partitioner.get_partition(&item.0 as &dyn std::any::Any);
-            partitions[p].push(item);
+            let slot = partitioner
+                .try_get_partition(&item.0 as &dyn std::any::Any)
+                .and_then(|p| {
+                    partitions
+                        .get_mut(p)
+                        .ok_or_else(|| DataError::Other(format!("partition {p} is out of range")))
+                });
+            match slot {
+                Ok(slot) => slot.push(item),
+                Err(e) => {
+                    return failed_rdd(&ctx, "sort_by_key_range: bucketing", &e, num_partitions);
+                }
+            }
         }
 
         // Flatten in partition order → globally sorted vec → re-parallelize.

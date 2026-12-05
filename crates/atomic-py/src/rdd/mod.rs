@@ -154,6 +154,13 @@ impl PyRdd {
         Ok(partitions)
     }
 
+    /// The pipeline `push_op` has just staged.
+    fn staged_pipeline(&self) -> PyResult<&StagedPyPipeline> {
+        self.staged.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("no staged pipeline: no op was pushed")
+        })
+    }
+
     fn push_op(&mut self, py: Python, op: Step) -> PyResult<()> {
         if let Some(ref mut staged) = self.staged {
             staged.steps.push(op);

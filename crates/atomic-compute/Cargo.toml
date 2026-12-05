@@ -64,3 +64,6 @@ k8s = ["dep:atomic-k8s"]
 # Integration tests exercise the embedded runtimes: enable them for this package's own tests.
 atomic-compute = { path = ".", features = ["js", "python"] }
 rcgen = { workspace = true }
+
+[lints]
+workspace = true

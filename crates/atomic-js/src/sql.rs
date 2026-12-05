@@ -32,16 +32,16 @@ pub(crate) fn to_js_err<E: std::fmt::Display>(e: E) -> Error {
     Error::from_reason(e.to_string())
 }
 
-pub(crate) fn run_sql_async<F, T>(fut: F) -> T
+pub(crate) fn run_sql_async<F, T, E>(fut: F) -> std::result::Result<T, E>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: From<std::io::Error>,
 {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("failed to build tokio runtime for SQL")
+            .build()?
             .block_on(fut),
     }
 }
@@ -866,7 +866,10 @@ impl Task for ReadOnlyQuery {
 
     fn compute(&mut self) -> Result<Self::Output> {
         let timeout = self.timeout;
-        let outcome = run_sql_async(async { tokio::time::timeout(timeout, self.run()).await });
+        let outcome = run_sql_async(async {
+            Ok::<_, std::io::Error>(tokio::time::timeout(timeout, self.run()).await)
+        })
+        .map_err(to_js_err)?;
         match outcome {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(e)) => Err(to_js_err(e)),

@@ -14,3 +14,6 @@ atomic-compute.workspace = true
 atomic-sql.workspace = true
 datafusion.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

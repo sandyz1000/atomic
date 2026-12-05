@@ -2,6 +2,7 @@
 //!
 //! The TLS identity and the auth token are process-global, so the tests take a lock and set
 //! the globals they need before every run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::Arc;

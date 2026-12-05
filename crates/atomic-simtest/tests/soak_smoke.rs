@@ -3,6 +3,7 @@
 //!
 //! Setup: `cargo build -p atomic-engine --bin integration` (or set `ATOMIC_INTEGRATION_BIN`),
 //! then `cargo test -p atomic-simtest --test soak_smoke -- --ignored`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::process::Command;
 

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Integration tests: atomic-compute RDD → atomic-sql SQL queries.
 ///
 /// These tests verify that a `TypedRdd<RecordBatch>` registered via

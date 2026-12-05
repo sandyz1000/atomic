@@ -33,10 +33,12 @@ fn combine_step(combine_key: &str, lift_task_name: Option<&str>, merge_task_name
 /// `None` when the task carries bound parameters: the reduce handler calls the task by name
 /// and cannot rebuild them, so the merge stays on the driver.
 fn merge_reduce<V, B: BinaryTask<V>>(task: &B, zero: Option<Vec<u8>>) -> Option<ReduceKind> {
-    task.encode_params().is_empty().then(|| ReduceKind::Merge {
-        merge_task: B::NAME.to_string(),
-        zero,
-    })
+    task.encode_params()
+        .is_ok_and(|params| params.is_empty())
+        .then(|| ReduceKind::Merge {
+            merge_task: B::NAME.to_string(),
+            zero,
+        })
 }
 
 impl<K, V> TypedRdd<(K, V)>

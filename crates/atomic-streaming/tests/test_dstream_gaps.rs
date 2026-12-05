@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use atomic_compute::context::Context;
 use atomic_data::rdd::Rdd;
 use atomic_streaming::context::StreamingContext;

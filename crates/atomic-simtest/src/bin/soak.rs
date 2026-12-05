@@ -6,6 +6,7 @@
 //! ```
 //!
 //! See `crates/atomic-simtest/README.md` for the failure conditions and the outputs.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
 use std::process::ExitCode;

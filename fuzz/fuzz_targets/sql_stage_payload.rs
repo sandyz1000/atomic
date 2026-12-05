@@ -1,4 +1,5 @@
 #![no_main]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_data::distributed::{SqlFailure, SqlStagePayload, WireDecode};
 use libfuzzer_sys::fuzz_target;

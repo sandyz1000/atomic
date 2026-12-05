@@ -1,4 +1,5 @@
 //! 4a — stateless continuous queries: per-batch SQL projection/filter to sinks.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

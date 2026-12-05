@@ -1,6 +1,7 @@
 //! Stage-plan snapshots, `Unsupported` behaviour, the wire codec, and Parquet-backed plans.
 //!
 //! Snapshots live in `tests/snapshots/stages/`. Set `ATOMIC_UPDATE_SNAPSHOTS=1` to rewrite them.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod differential;
 

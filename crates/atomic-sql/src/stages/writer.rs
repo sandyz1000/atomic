@@ -27,6 +27,10 @@ use futures::{StreamExt, stream};
 
 use super::stable_hash::{bucket_for, stable_hash_arrays};
 
+/// The most buckets a stage output may declare. A plan arrives as bytes, so the count is not
+/// trusted: an unbounded one would allocate per-bucket state for billions of buckets.
+pub(crate) const MAX_OUTPUT_BUCKETS: usize = 1 << 20;
+
 /// Default buffered bytes at which a task flushes its pending buckets as IPC blobs.
 const DEFAULT_FLUSH_BYTES: usize = 16 * 1024 * 1024;
 
@@ -299,10 +303,10 @@ impl Router {
     fn new(output: &OutputPartitioning, partition: usize) -> Result<Self> {
         match output {
             OutputPartitioning::Hash { exprs, buckets } => {
-                if *buckets == 0 {
-                    return Err(DataFusionError::Internal(
-                        "hash output needs at least one bucket".into(),
-                    ));
+                if *buckets == 0 || *buckets > MAX_OUTPUT_BUCKETS {
+                    return Err(DataFusionError::Internal(format!(
+                        "hash output needs between 1 and {MAX_OUTPUT_BUCKETS} buckets, got {buckets}"
+                    )));
                 }
                 Ok(Self::Hash {
                     exprs: exprs.clone(),
@@ -536,6 +540,19 @@ mod tests {
                     assert_eq!(*bucket_of.entry(key).or_insert(bucket), bucket);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_bucket_cap() {
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        for buckets in [0, MAX_OUTPUT_BUCKETS + 1] {
+            let output = OutputPartitioning::Hash {
+                exprs: vec![key.clone()],
+                buckets,
+            };
+            let err = Router::new(&output, 0).err().expect("must be rejected");
+            assert!(err.to_string().contains("buckets"), "{err}");
         }
     }
 

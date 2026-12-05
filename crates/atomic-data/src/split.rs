@@ -1,4 +1,4 @@
-use std::{any::Any, io::Read, net::Ipv4Addr, path::PathBuf, sync::Arc};
+use std::{any::Any, net::Ipv4Addr, path::PathBuf, sync::Arc};
 
 use dyn_clone::DynClone;
 
@@ -80,7 +80,10 @@ impl CoalescedRddSplit {
             0.0
         } else {
             let mut loc = 0u32;
-            let pl: Ipv4Addr = self.preferred_location.unwrap().into();
+            let Some(pl) = self.preferred_location else {
+                return 0.0;
+            };
+            let pl: Ipv4Addr = pl.into();
             for p in self.rdd.splits() {
                 let parent_pref_locs = self.rdd.preferred_locations(p);
                 if parent_pref_locs.contains(&pl) {
@@ -214,17 +217,9 @@ impl Split for BytesReader {
 }
 
 impl Iterator for BytesReader {
-    type Item = Vec<u8>;
+    type Item = std::io::Result<Vec<u8>>;
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(path) = self.files.pop() {
-            let file = std::fs::File::open(path).unwrap();
-            let mut content = vec![];
-            let mut reader = std::io::BufReader::new(file);
-            reader.read_to_end(&mut content).unwrap();
-            Some(content)
-        } else {
-            None
-        }
+        self.files.pop().map(std::fs::read)
     }
 }
 

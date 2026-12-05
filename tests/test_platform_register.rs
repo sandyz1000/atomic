@@ -1,4 +1,5 @@
 //! The `POST /register` path applies the same platform rule as the TCP handshake.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;

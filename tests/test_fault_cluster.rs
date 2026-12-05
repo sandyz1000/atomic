@@ -3,6 +3,7 @@
 //!
 //! The invariant is I1: the job prints the oracle result or exits with an error, and
 //! never prints a different result.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};

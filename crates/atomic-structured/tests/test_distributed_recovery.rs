@@ -8,6 +8,7 @@
 //!
 //! It lives in its own test binary so clearing the global store cannot race with
 //! the other distributed-state tests (separate process = separate store).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

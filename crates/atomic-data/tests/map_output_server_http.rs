@@ -2,6 +2,7 @@
 //!
 //! The auth token and the wait timeout are process-global, so one test function drives the
 //! cases in order.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;

@@ -1,6 +1,7 @@
 //! `Trigger::Once` and `Trigger::AvailableNow` run the batch on the caller's thread, so a
 //! query started from inside an async runtime must not panic with "cannot start a runtime
 //! from within a runtime".
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

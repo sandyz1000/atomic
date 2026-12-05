@@ -1,6 +1,7 @@
 //! 4c — end-to-end Kafka round-trip. Requires a broker, so it is `#[ignore]`d;
 //! run with `cargo test -p atomic-structured --features kafka -- --ignored`.
 #![cfg(feature = "kafka")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -750,10 +750,12 @@ impl NativeScheduler for DistributedScheduler {
             return SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         }
 
-        let round_robin = |s: &mut VecDeque<SocketAddrV4>| {
-            let addr = s.pop_back().expect("server list checked non-empty above");
-            s.push_front(addr);
-            addr
+        let round_robin = |s: &mut VecDeque<SocketAddrV4>| match s.pop_back() {
+            Some(addr) => {
+                s.push_front(addr);
+                addr
+            }
+            None => SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
         };
 
         if !task.is_pinned() {
@@ -765,14 +767,11 @@ impl NativeScheduler for DistributedScheduler {
             None => return round_robin(&mut servers),
         };
 
-        if let Some((pos, _)) = servers
+        let target_host = servers
             .iter()
-            .enumerate()
-            .find(|(_, endpoint)| *endpoint.ip() == preferred)
-        {
-            let target_host = servers
-                .remove(pos)
-                .expect("invariant: pos was just produced by find() above");
+            .position(|endpoint| *endpoint.ip() == preferred)
+            .and_then(|pos| servers.remove(pos));
+        if let Some(target_host) = target_host {
             servers.push_front(target_host);
             target_host
         } else {
@@ -836,7 +835,7 @@ impl StagePlanner for DistributedScheduler {
         match stage_id {
             // The copy in `stage_cache` is the one that sees output changes; the one in
             // `shuffle_to_map_stage` only indexes it.
-            Some(id) => Ok(self.state.fetch_from_stage_cache(id)),
+            Some(id) => self.state.fetch_from_stage_cache(id),
             None => {
                 let stage = self
                     .new_stage(shuf.get_rdd_base(), Some(shuf.clone()))
@@ -855,11 +854,11 @@ impl StagePlanner for DistributedScheduler {
                     let uris = self.state.get_shuffle_server_uris(shuffle_id);
                     for (partition, uri) in uris.into_iter().enumerate().take(stage.num_partitions)
                     {
-                        self.state.add_stage_output_loc(stage.id, partition, uri);
+                        self.state.add_stage_output_loc(stage.id, partition, uri)?;
                     }
                 }
                 // Re-fetch from stage_cache so output_locs mutations are reflected.
-                let updated = self.state.stage_cache.get(&stage.id).unwrap().clone();
+                let updated = self.state.fetch_from_stage_cache(stage.id)?;
                 self.state
                     .shuffle_to_map_stage
                     .insert(shuffle_id, updated.clone());

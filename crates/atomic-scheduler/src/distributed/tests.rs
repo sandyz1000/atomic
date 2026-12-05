@@ -2,7 +2,7 @@ use super::*;
 use atomic_data::distributed::{
     PlatformField, PlatformInfo, ResultStatus, Step, StepKind, TRANSPORT_HEADER_LEN, TaskAction,
     TaskEnvelope, TaskResultEnvelope, TaskRuntime, TransportFrameKind, WireDecode, WireEncode,
-    encode_transport_frame, parse_transport_header,
+    parse_transport_header, try_encode_transport_frame,
 };
 
 type AccumulatorDeltas = Vec<(usize, Vec<u8>)>;
@@ -217,7 +217,8 @@ async fn submit_task_roundtrip() {
             None,
         );
         let resp_bytes = response.encode_wire().expect("encode response");
-        let frame = encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &resp_bytes);
+        let frame = try_encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &resp_bytes)
+            .unwrap();
         socket.write_all(&frame).await.expect("write response");
     });
 

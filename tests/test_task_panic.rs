@@ -3,6 +3,7 @@
 //! These tests run a real `Executor` worker loop in-process on a loopback port and talk
 //! to it over the real transport, so a panic that escapes task execution ends the loop
 //! and the follow-up task cannot be served.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;

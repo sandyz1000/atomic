@@ -4,6 +4,7 @@
 //! Each case talks to a real `Executor` over a raw socket. The driver keeps its connections
 //! to a worker open between tasks, so the worker must answer a second request on a socket it
 //! already answered on, and many idle connections must not starve a new one.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 

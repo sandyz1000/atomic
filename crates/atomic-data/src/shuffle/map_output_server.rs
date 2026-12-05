@@ -131,7 +131,7 @@ impl Listener {
                 .clone()
                 .acquire_owned()
                 .await
-                .expect("connection semaphore closed unexpectedly");
+                .map_err(|_| std::io::Error::other("connection semaphore closed"))?;
 
             let (stream, peer) = self.accept().await?;
 

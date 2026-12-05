@@ -5,6 +5,7 @@
 //! that disagrees fails here. The reference implementation below is written independently from
 //! the specification in the module docs, on scalar values, and is compared with the vectorized
 //! implementation over random arrays of every supported type, including sliced ones.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

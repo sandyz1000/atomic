@@ -10,6 +10,7 @@
 //!
 //! The job loop runs on a helper thread under a deadline, so a stall fails the test rather
 //! than hanging the run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::mpsc;
 use std::time::Duration;

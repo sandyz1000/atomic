@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Word count — canonical Atomic example.
 ///
 /// Demonstrates: parallelize, flat_map_task, map_task (task pipeline),

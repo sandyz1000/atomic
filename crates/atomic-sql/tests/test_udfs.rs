@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 use common::{col_as_i32, col_as_i64, make_kv_batch, total_rows};
 

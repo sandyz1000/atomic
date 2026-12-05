@@ -140,6 +140,17 @@ First beta. Wire schema 6; builds of earlier revisions do not interoperate.
 - The Helm chart reads `ATOMIC_SHUFFLE_SERVICE_PORT`, which `Config` reads.
 - The release version is `0.1.0-beta.1` for crates, `0.1.0b1` for the Python package, and
   `0.1.0-beta.1` for the npm packages and the Helm chart.
+- Library code no longer panics on runtime paths: network input, plan bytes, task payloads, files,
+  SQL, configuration and Python or JavaScript values return typed errors. The workspace sets the
+  `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented` and `dbg_macro` lints to warn,
+  and CI lints `atomic-py`, `atomic-js` and `atomic-worker` as well. Two `expect`s remain, each
+  with a stated reason: a duplicate task registration at startup and the dispatch runtime builder.
+- Removed the panicking forms `BroadcastVar::value`, `Accumulator::add`, `Partitioner::range`,
+  `Partitioner::get_partition`, `encode_transport_frame`, `PoissonSampler::new` and
+  `BernoulliSampler::new`; use the `try_` forms. `Context::broadcast`, `accumulator` and
+  `accumulator_value` return `ComputeResult`, and `*Task::encode_params` returns `DataResult`.
+- `CustomPartitioner` implementers provide `try_partition_for_key`, and a key of the wrong type is
+  an error. This breaks external implementers of the trait.
 
 ### Fixed
 

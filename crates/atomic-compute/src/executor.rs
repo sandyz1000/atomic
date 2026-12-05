@@ -168,7 +168,7 @@ impl Executor {
                     err = handler_err => err?,
                 }
             })
-        })
+        })?
     }
 
     async fn process_stream(self: Arc<Self>, rcv_main: Receiver<Signal>) -> ComputeResult<Signal> {
@@ -662,7 +662,8 @@ mod tests {
 
     use super::*;
     use atomic_data::distributed::{
-        TRANSPORT_HEADER_LEN, TransportFrameKind, encode_transport_frame, parse_transport_header,
+        TRANSPORT_HEADER_LEN, TransportFrameKind, parse_transport_header,
+        try_encode_transport_frame,
     };
     use atomic_utils::get_dynamic_port;
     use core::time;
@@ -783,7 +784,8 @@ mod tests {
     #[tokio::test]
     async fn reports_worker_capabilities() -> ComputeResult<()> {
         fn test(client_rcv: Receiver<ComputeResult<()>>, port: Port) -> ComputeResult<()> {
-            let frame = encode_transport_frame(TransportFrameKind::WorkerCapabilities, &[]);
+            let frame =
+                try_encode_transport_frame(TransportFrameKind::WorkerCapabilities, &[]).unwrap();
 
             let end = Instant::now() + Duration::from_millis(150);
             while Instant::now() < end {

@@ -5,6 +5,7 @@
 //! Fault tests act between stages through the scenario's pause hook, so the fault lands at a
 //! known point of the query. Invariant: a driver prints the oracle result or a typed error,
 //! never a different result.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};

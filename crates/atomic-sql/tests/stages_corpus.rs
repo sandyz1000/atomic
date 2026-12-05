@@ -1,5 +1,6 @@
 //! Differential tests: every corpus query runs on plain DataFusion (the oracle) and through
 //! split + serialize + `LocalStageRunner`; the results must agree.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod differential;
 

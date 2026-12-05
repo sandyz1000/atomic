@@ -4,6 +4,7 @@
 //! and its tracker slots are cleared, as `remove_worker` does). The reduce-side fetch must
 //! then name exactly the lost `map_id`, and after the scheduler recomputes that map task
 //! on a live worker the fetch must read every output from its own map id.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

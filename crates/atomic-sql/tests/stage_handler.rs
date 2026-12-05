@@ -1,6 +1,7 @@
 //! The registered `SqlStage` handler as a worker invokes it: through `ComputeEngine`, with a
 //! shuffle store installed. Malformed input is a typed failure, never a panic, and a stage's
 //! output lands under `(shuffle, task, bucket)` in the store the shuffle server reads.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Once};
 

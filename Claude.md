@@ -13,6 +13,12 @@ adapters, config); avoid generic `utils`. Names reflect responsibility
 (`circuit_breaker.rs`, not `helpers.rs`). When refactoring, keep behavior the same and focus
 on structure, naming, and readability.
 
+- `clippy::unwrap_used`, `expect_used` and `panic` (plus `todo`, `unimplemented`, `dbg_macro`)
+  are workspace lints at `warn`, enforced by `-D warnings`. Return a typed error on any path
+  reachable from the network, files, plans, payloads, bindings or config. Tests opt out with
+  `#![cfg_attr(test, allow(...))]`; a true internal invariant keeps `expect` behind
+  `#[expect(clippy::expect_used, reason = "...")]`.
+
 ## Critical Rules
 
 - `README.md` in the root may be edited only when explicitly asked.

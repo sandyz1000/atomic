@@ -17,3 +17,6 @@ heck = "0.5"
 [dev-dependencies]
 trybuild = "1.0"
 atomic-compute = { workspace = true }
+
+[lints]
+workspace = true

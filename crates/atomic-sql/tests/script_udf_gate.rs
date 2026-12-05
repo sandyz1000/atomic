@@ -1,5 +1,6 @@
 //! A worker refuses plans that carry script UDFs unless code shipping is enabled. This binary
 //! never enables it, so every decode here runs under a closed gate.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod worker_stage;
 

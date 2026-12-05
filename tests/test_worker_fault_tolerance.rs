@@ -14,6 +14,7 @@
 //!
 //! These tests also document the retry/backoff behaviour and the exponential
 //! backoff sequence (100ms * min(2^attempt, 32)).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_data::distributed::WorkerCapabilities;
 use atomic_scheduler::DistributedScheduler;

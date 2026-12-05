@@ -64,8 +64,18 @@ pub trait NativeScheduler: StagePlanner {
         L: JobListener,
     {
         if tracker.final_stage.parents.is_empty() && (tracker.num_output_parts == 1) {
-            let split = (tracker.final_rdd.splits()[tracker.output_parts[0]]).clone();
-            let task_context = TaskContext::new(tracker.final_stage.id, tracker.output_parts[0], 0);
+            let partition = tracker.output_parts[0];
+            let split = tracker
+                .final_rdd
+                .splits()
+                .get(partition)
+                .cloned()
+                .ok_or_else(|| {
+                    SchedulerError::TaskFailed(format!(
+                        "output partition {partition} does not exist"
+                    ))
+                })?;
+            let task_context = TaskContext::new(tracker.final_stage.id, partition, 0);
             let iter = tracker
                 .final_rdd
                 .iterator(split)
@@ -81,7 +91,8 @@ pub trait NativeScheduler: StagePlanner {
         jt: Arc<JobTracker<F, U, T, L>>,
         failed_vals: FetchFailedVals,
         stage_id: usize,
-    ) where
+    ) -> LibResult<()>
+    where
         F: PartitionTask<T, U>,
         L: JobListener,
     {
@@ -95,7 +106,7 @@ pub trait NativeScheduler: StagePlanner {
         // The reduce stage that hit the fetch failure: mark it failed so it is
         // re-run after the lost map output is recomputed.
         let m = self.state();
-        let failed_stage = m.fetch_from_stage_cache(stage_id);
+        let failed_stage = m.fetch_from_stage_cache(stage_id)?;
         jt.running.lock().remove(&failed_stage);
         jt.failed.lock().insert(failed_stage);
         log::warn!(
@@ -112,10 +123,11 @@ pub trait NativeScheduler: StagePlanner {
             lost.push(map_id);
         }
         for lost_map in lost {
-            m.remove_stage_output_loc(shuffle_id, lost_map, &server_uri);
+            m.remove_stage_output_loc(shuffle_id, lost_map, &server_uri)?;
             m.unregister_map_output(shuffle_id, lost_map, server_uri.clone());
         }
-        jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id));
+        jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id)?);
+        Ok(())
     }
 
     async fn on_event_success<T: Data, U: Data + Clone, F, L>(
@@ -208,9 +220,9 @@ pub trait NativeScheduler: StagePlanner {
                     smt.meta.stage_id,
                     smt.meta.partition,
                     shuffle_server_uri,
-                );
+                )?;
 
-                let stage = state.fetch_from_stage_cache(smt.meta.stage_id);
+                let stage = state.fetch_from_stage_cache(smt.meta.stage_id)?;
                 log::debug!(
                     "pending stages: {:?}",
                     jt.pending_tasks
@@ -594,15 +606,10 @@ pub trait NativeScheduler: StagePlanner {
             if let Some(evt) = event_option {
                 let stage = self
                     .state()
-                    .stage_cache
-                    .get(&evt.task.get_stage_id())
-                    .unwrap()
-                    .clone();
-                jt.pending_tasks
-                    .lock()
-                    .get_mut(&stage)
-                    .unwrap()
-                    .remove(&evt.task);
+                    .fetch_from_stage_cache(evt.task.get_stage_id())?;
+                if let Some(pending) = jt.pending_tasks.lock().get_mut(&stage) {
+                    pending.remove(&evt.task);
+                }
                 use crate::dag::TaskEndReason::*;
                 match evt.reason {
                     Success => {
@@ -624,7 +631,7 @@ pub trait NativeScheduler: StagePlanner {
                             )));
                         }
                         self.on_event_failure(jt.clone(), failed_vals, evt.task.get_stage_id())
-                            .await;
+                            .await?;
                         fetch_failure_start.get_or_insert_with(Instant::now);
                     }
                     Error(error) => {
@@ -706,7 +713,7 @@ pub trait NativeScheduler: StagePlanner {
             task.get_task_id(),
             self.max_task_failures(),
         );
-        let failed_stage = self.state().fetch_from_stage_cache(stage_id);
+        let failed_stage = self.state().fetch_from_stage_cache(stage_id)?;
         // submit_stage() no-ops for a stage still marked running.
         jt.running.lock().remove(&failed_stage);
         jt.failed.lock().insert(failed_stage);
@@ -802,11 +809,17 @@ impl SchedulerState {
     }
 
     #[inline]
-    pub fn add_stage_output_loc(&self, stage_id: usize, partition: usize, host: String) {
+    pub fn add_stage_output_loc(
+        &self,
+        stage_id: usize,
+        partition: usize,
+        host: String,
+    ) -> LibResult<()> {
         self.stage_cache
             .get_mut(&stage_id)
-            .expect("stage must exist in stage_cache before add_output_loc is called")
+            .ok_or(SchedulerError::UnknownStage(stage_id))?
             .add_output_loc(partition, host);
+        Ok(())
     }
 
     #[inline]
@@ -815,20 +828,20 @@ impl SchedulerState {
     }
 
     #[inline]
-    pub fn fetch_from_stage_cache(&self, id: usize) -> Stage {
+    pub fn fetch_from_stage_cache(&self, id: usize) -> LibResult<Stage> {
         self.stage_cache
             .get(&id)
-            .expect("stage must exist in stage_cache")
-            .clone()
+            .map(|stage| stage.clone())
+            .ok_or(SchedulerError::UnknownStage(id))
     }
 
     #[inline]
-    pub fn stage_for_shuffle(&self, id: usize) -> Stage {
+    pub fn stage_for_shuffle(&self, id: usize) -> LibResult<Stage> {
         // `shuffle_to_map_stage` only indexes the stage; its clone never sees output changes.
         let stage_id = self
             .shuffle_to_map_stage
             .get(&id)
-            .expect("stage must exist in shuffle_to_map_stage")
+            .ok_or(SchedulerError::UnknownShuffle(id))?
             .id;
         self.fetch_from_stage_cache(stage_id)
     }
@@ -962,16 +975,22 @@ impl SchedulerState {
     }
 
     #[inline]
-    pub fn remove_stage_output_loc(&self, shuffle_id: usize, map_id: usize, server_uri: &str) {
+    pub fn remove_stage_output_loc(
+        &self,
+        shuffle_id: usize,
+        map_id: usize,
+        server_uri: &str,
+    ) -> LibResult<()> {
         let stage_id = self
             .shuffle_to_map_stage
             .get(&shuffle_id)
-            .expect("stage must exist in shuffle_to_map_stage before remove_output_loc is called")
+            .ok_or(SchedulerError::UnknownShuffle(shuffle_id))?
             .id;
         self.stage_cache
             .get_mut(&stage_id)
-            .expect("stage must exist in stage_cache before remove_output_loc is called")
+            .ok_or(SchedulerError::UnknownStage(stage_id))?
             .remove_output_loc(map_id, server_uri);
+        Ok(())
     }
 
     #[inline]
@@ -1053,5 +1072,31 @@ impl SchedulerState {
         } else {
             vec![]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unknown_stage() {
+        let state = SchedulerState::new();
+        assert!(matches!(
+            state.fetch_from_stage_cache(42),
+            Err(SchedulerError::UnknownStage(42))
+        ));
+        assert!(matches!(
+            state.add_stage_output_loc(42, 0, "http://10.0.0.1:1".into()),
+            Err(SchedulerError::UnknownStage(42))
+        ));
+        assert!(matches!(
+            state.stage_for_shuffle(7),
+            Err(SchedulerError::UnknownShuffle(7))
+        ));
+        assert!(matches!(
+            state.remove_stage_output_loc(7, 0, "http://10.0.0.1:1"),
+            Err(SchedulerError::UnknownShuffle(7))
+        ));
     }
 }

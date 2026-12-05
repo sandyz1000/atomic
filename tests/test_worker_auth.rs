@@ -4,6 +4,7 @@
 //!
 //! One test function: the token lives in a process-global, so assertion order
 //! (before / after `set_auth_token`) must be deterministic.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use atomic_compute::executor::Executor;
 use atomic_data::distributed::{
-    TRANSPORT_HEADER_LEN, TransportFrameKind, encode_transport_frame, parse_transport_header,
+    TRANSPORT_HEADER_LEN, TransportFrameKind, parse_transport_header, try_encode_transport_frame,
 };
 
 const TOKEN: &str = "cluster-secret";
@@ -62,7 +63,8 @@ fn test_worker_requires_token() {
     });
     wait_for_port(addr);
 
-    let caps_frame = encode_transport_frame(TransportFrameKind::WorkerCapabilities, &[]);
+    let caps_frame =
+        try_encode_transport_frame(TransportFrameKind::WorkerCapabilities, &[]).unwrap();
 
     // No token configured yet: a plain handshake succeeds.
     assert_eq!(
@@ -88,7 +90,7 @@ fn test_worker_requires_token() {
     );
 
     // Wrong token: also dropped.
-    let mut bad = encode_transport_frame(TransportFrameKind::Auth, b"wrong-token");
+    let mut bad = try_encode_transport_frame(TransportFrameKind::Auth, b"wrong-token").unwrap();
     bad.extend_from_slice(&caps_frame);
     assert_eq!(
         send_frames(addr, &bad),
@@ -97,7 +99,7 @@ fn test_worker_requires_token() {
     );
 
     // Correct token: handshake succeeds.
-    let mut good = encode_transport_frame(TransportFrameKind::Auth, TOKEN.as_bytes());
+    let mut good = try_encode_transport_frame(TransportFrameKind::Auth, TOKEN.as_bytes()).unwrap();
     good.extend_from_slice(&caps_frame);
     assert_eq!(
         send_frames(addr, &good),

@@ -1,6 +1,7 @@
 //! The worker-side stage task against an in-memory shuffle store: each stage of a split query
 //! runs task by task through `run_stage_task`, the way a worker would run it, and the result
 //! is compared with plain DataFusion.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
 use std::fmt;

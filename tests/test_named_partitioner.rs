@@ -1,5 +1,6 @@
 //! `partition_by_named` + `register_partitioner!` — a user partitioner that ships
 //! to workers by name instead of degrading to hash.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::any::Any;
 
@@ -18,9 +19,15 @@ impl CustomPartitioner for ModPartitioner {
     fn num_partitions(&self) -> usize {
         self.n
     }
-    fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-        let k = key.downcast_ref::<i64>().copied().unwrap_or(0);
-        k.rem_euclid(self.n as i64) as usize
+    fn try_partition_for_key(
+        &self,
+        key: &dyn std::any::Any,
+    ) -> atomic_data::error::DataResult<usize> {
+        let k = key
+            .downcast_ref::<i64>()
+            .copied()
+            .ok_or_else(|| atomic_data::error::DataError::DowncastFailure("expected i64".into()))?;
+        Ok(k.rem_euclid(self.n as i64) as usize)
     }
 }
 
@@ -64,8 +71,8 @@ fn registry_rebuilds_partitioner() {
     let p = atomic_compute::registry::lookup_partitioner("test_mod", 3)
         .expect("named partitioner not found in registry");
     assert_eq!(p.num_partitions(), 3);
-    assert_eq!(p.get_partition(&7i64 as &dyn Any), 1); // 7 mod 3
-    assert_eq!(p.get_partition(&9i64 as &dyn Any), 0); // 9 mod 3
+    assert_eq!(p.try_get_partition(&7i64 as &dyn Any).unwrap(), 1); // 7 mod 3
+    assert_eq!(p.try_get_partition(&9i64 as &dyn Any).unwrap(), 0); // 9 mod 3
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

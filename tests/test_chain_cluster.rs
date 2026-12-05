@@ -9,6 +9,7 @@
 //! cargo build --release -p atomic-engine --bin integration
 //! cargo test --release -p atomic-engine --test test_chain_cluster -- --ignored --test-threads=1
 //! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::process::{Child, Command, Output, Stdio};

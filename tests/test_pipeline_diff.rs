@@ -15,6 +15,7 @@
 //!
 //! A failure prints the shrunk case and `ATOMIC_SIM_SEED=<n>`; rerun with that variable to
 //! replay it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_simtest::pipeline_gen::{

@@ -40,12 +40,13 @@ pub fn set_runtime_hook(hook: RuntimeHook) -> bool {
 
 /// Stage tasks run here, not on the runtime that serves task connections or shuffle fetches:
 /// a plan keeps every core busy, and the shuffle server must stay responsive meanwhile.
-static STAGE_RT: LazyLock<Runtime> = LazyLock::new(|| {
+static STAGE_RT: LazyLock<Option<Runtime>> = LazyLock::new(|| {
     Builder::new_multi_thread()
         .thread_name("atomic-sql-stage")
         .enable_all()
         .build()
-        .expect("failed to build the SQL stage runtime")
+        .inspect_err(|e| log::error!("failed to build the SQL stage runtime: {e}"))
+        .ok()
 });
 
 /// Stores stage output in the worker's shuffle cache, keyed `(shuffle, task, bucket)`.
@@ -136,12 +137,18 @@ fn run(payload: &[u8], data: &[u8]) -> Result<Vec<u8>, StageTaskError> {
         .map_err(|e| StageTaskError::new(SqlFailureKind::Decode, format!("stage payload: {e}")))?;
     let task_index = task_index(data)?;
     let runtime = worker_runtime()?;
+    let stage_rt = STAGE_RT.as_ref().ok_or_else(|| {
+        StageTaskError::new(
+            SqlFailureKind::Execution,
+            "the SQL stage runtime could not be built on this worker",
+        )
+    })?;
 
     // The plan runs on its own runtime; this thread only waits. A panic inside the task drops
     // the sender, which surfaces as a typed failure instead of taking the worker down.
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let cancel = atomic_compute::task_cancel::current();
-    STAGE_RT.spawn(async move {
+    stage_rt.spawn(async move {
         let work = run_stage_task(&runtime, &payload, task_index);
         let outcome = match cancel {
             Some(token) => tokio::select! {

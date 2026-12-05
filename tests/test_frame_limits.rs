@@ -4,6 +4,7 @@
 //! counting allocator so "bounded allocation" is measured, not assumed. No auth token is
 //! set in this binary; the token-required cases live in `test_frame_auth_cap.rs` because the
 //! token is process-global.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;
 use std::time::Duration;

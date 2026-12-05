@@ -5,6 +5,7 @@
 //! its own test binary because the limit is process-wide.
 
 #![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::time::Duration;

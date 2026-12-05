@@ -1,4 +1,5 @@
 //! A window that reaches back past the first batch must not repeat batch 0.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

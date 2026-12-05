@@ -1,6 +1,7 @@
 // `task_fn!(|x| -> T { .. })` requires block bodies (return-typed closures);
 // clippy's unused_braces is a false positive on these macro inputs.
 #![allow(unused_braces)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::{context::Context, task, task_fn};
 use std::sync::Arc;

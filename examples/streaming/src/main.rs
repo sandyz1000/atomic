@@ -21,6 +21,7 @@
 //!
 //! To stream from a real socket instead, swap `queue_stream` for
 //! `ssc.socket_text_stream("127.0.0.1", 9999)` and `nc -lk 9999` lines into it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

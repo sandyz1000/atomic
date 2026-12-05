@@ -27,6 +27,7 @@
 //! ```bash
 //! ./target/release/joins --workers 127.0.0.1:10001
 //! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::sync::Arc;
 
 use atomic_compute::app::{AppRole, AtomicApp};

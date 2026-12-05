@@ -3,6 +3,7 @@
 //!
 //! The `Local` spec kind stands in for S3 here: it exercises the same driver and worker code
 //! without a bucket. It is accepted only with `ATOMIC_ALLOW_LOCAL_STORE_SPEC=1`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

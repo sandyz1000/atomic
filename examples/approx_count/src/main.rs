@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Approximate counting via `Context::run_approximate_job`.
 ///
 /// Each partition's count merges into a `CountEvaluator` as results arrive. The call

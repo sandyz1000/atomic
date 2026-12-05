@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Distributed sort via `sort_by_key` (sample-based range partitioning) —
 /// benchmark counterpart to the sort comparison script in `benchmarks/`.
 ///

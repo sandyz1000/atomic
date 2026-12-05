@@ -3,6 +3,7 @@
 //!
 //! These run in process, where the sandbox needs no code-shipping gate. The gate is tested in
 //! `script_udf_gate.rs` and `script_udf_open.rs`, which set the process-global policy.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

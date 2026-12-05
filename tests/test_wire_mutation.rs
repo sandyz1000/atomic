@@ -2,11 +2,12 @@
 //! the `fuzz/` targets): every truncation and every single-byte corruption of a valid message
 //! must decode to a value or an error, never panic, and header parsing must never accept a
 //! length above the cap.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_data::distributed::{
     MAX_FRAME_LEN, Step, StepKind, TRANSPORT_HEADER_LEN, TaskAction, TaskEnvelope,
     TaskResultEnvelope, TaskRuntime, TransportFrameKind, WireDecode, WireEncode,
-    WorkerCapabilities, encode_transport_frame, parse_transport_header,
+    WorkerCapabilities, parse_transport_header, try_encode_transport_frame,
 };
 
 fn sample_task() -> TaskEnvelope {
@@ -71,7 +72,7 @@ fn test_caps_mutations() {
 
 #[test]
 fn test_header_mutations() {
-    let frame = encode_transport_frame(TransportFrameKind::TaskEnvelope, b"payload");
+    let frame = try_encode_transport_frame(TransportFrameKind::TaskEnvelope, b"payload").unwrap();
     let header: [u8; TRANSPORT_HEADER_LEN] = frame[..TRANSPORT_HEADER_LEN]
         .try_into()
         .expect("header length");

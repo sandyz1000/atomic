@@ -9,6 +9,12 @@ pub enum SchedulerError {
     #[error("operation not supported: {0}")]
     UnsupportedOperation(&'static str),
 
+    #[error("stage {0} is not registered with this scheduler")]
+    UnknownStage(usize),
+
+    #[error("shuffle {0} has no map stage registered with this scheduler")]
+    UnknownShuffle(usize),
+
     #[error("transport error: {0}")]
     Transport(String),
 

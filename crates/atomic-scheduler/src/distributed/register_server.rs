@@ -19,10 +19,9 @@ pub struct RegisterRequest {
 }
 
 fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .body(Full::new(body.into()))
-        .expect("static status/body response is always valid")
+    let mut response = Response::new(Full::new(body.into()));
+    *response.status_mut() = status;
+    response
 }
 
 /// Handle one `/register` request. Each failure stage (auth, route, body, JSON,

@@ -5,6 +5,7 @@
 //! same sink, and its committed output is compared with an uninterrupted run: no batch
 //! lost, none duplicated, and no state applied twice (the output is cumulative, so a
 //! double-applied batch changes every later row).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

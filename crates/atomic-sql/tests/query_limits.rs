@@ -1,4 +1,5 @@
 //! Per-query guardrails: row cap, timeout, memory pool with spill, and stage explain.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

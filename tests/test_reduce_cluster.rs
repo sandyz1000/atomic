@@ -4,6 +4,7 @@
 //!
 //! Invariant I1: a driver prints the oracle result or exits with a typed `driver error`,
 //! and never prints a different result.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::process::{Child, Command, Output, Stdio};

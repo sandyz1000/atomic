@@ -161,7 +161,7 @@ impl PyRdd {
             let fn_bytes = Self::pickle_fn(py, &sort_fn.unbind())?;
             self.stage_python_task(py, fn_bytes, TaskAction::Map)?;
 
-            let staged = self.staged.as_ref().unwrap();
+            let staged = self.staged_pipeline()?;
             let (source_partitions, ops) = (staged.source_partitions.clone(), staged.steps.clone());
             self.staged = saved_staged;
             let result_bytes = self

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Monte Carlo π estimation — numeric Atomic example.
 ///
 /// Each partition runs `SAMPLES_PER_PARTITION` point samples using a

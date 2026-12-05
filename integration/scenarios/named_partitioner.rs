@@ -8,7 +8,6 @@
 
 use atomic_compute::context::Context;
 use atomic_data::partitioner::{CustomPartitioner, NamedPartitioner};
-use std::any::Any;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -23,9 +22,15 @@ impl CustomPartitioner for ModPartitioner {
     fn num_partitions(&self) -> usize {
         self.n
     }
-    fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-        let k = key.downcast_ref::<i64>().copied().unwrap_or(0);
-        k.rem_euclid(self.n as i64) as usize
+    fn try_partition_for_key(
+        &self,
+        key: &dyn std::any::Any,
+    ) -> atomic_data::error::DataResult<usize> {
+        let k = key
+            .downcast_ref::<i64>()
+            .copied()
+            .ok_or_else(|| atomic_data::error::DataError::DowncastFailure("expected i64".into()))?;
+        Ok(k.rem_euclid(self.n as i64) as usize)
     }
 }
 

@@ -236,7 +236,7 @@ mod tests {
     use std::time::Duration;
 
     use atomic_data::distributed::{
-        TRANSPORT_HEADER_LEN, encode_error_frame, encode_transport_frame,
+        TRANSPORT_HEADER_LEN, encode_error_frame, try_encode_transport_frame,
     };
     use atomic_data::error::DataError;
     use tokio::io::AsyncReadExt;
@@ -341,8 +341,11 @@ mod tests {
                             None,
                         );
                         let bytes = reply.encode_wire().expect("encode reply");
-                        let frame =
-                            encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &bytes);
+                        let frame = try_encode_transport_frame(
+                            TransportFrameKind::TaskResultEnvelope,
+                            &bytes,
+                        )
+                        .unwrap();
                         if socket.write_all(&frame).await.is_err() {
                             return;
                         }
@@ -427,7 +430,8 @@ mod tests {
     #[tokio::test]
     async fn test_reply_oversized() {
         let addr = serve_once(|mut socket| async move {
-            let mut header = encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &[]);
+            let mut header =
+                try_encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &[]).unwrap();
             header[6..10].copy_from_slice(&u32::MAX.to_be_bytes());
             socket.write_all(&header).await.expect("write header");
             // Keep the socket open: a driver that allocated from the header would wait here.
@@ -460,7 +464,9 @@ mod tests {
     #[tokio::test]
     async fn test_reply_truncated() {
         let addr = serve_once(|mut socket| async move {
-            let frame = encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &[7; 64]);
+            let frame =
+                try_encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &[7; 64])
+                    .unwrap();
             socket
                 .write_all(&frame[..frame.len() - 10])
                 .await
@@ -473,7 +479,9 @@ mod tests {
     #[tokio::test]
     async fn test_reply_undecodable() {
         let addr = serve_once(|mut socket| async move {
-            let frame = encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &[0xAB; 40]);
+            let frame =
+                try_encode_transport_frame(TransportFrameKind::TaskResultEnvelope, &[0xAB; 40])
+                    .unwrap();
             socket.write_all(&frame).await.expect("write junk result");
         })
         .await;

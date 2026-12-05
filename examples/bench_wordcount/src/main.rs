@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Word count via distributed shuffle (`reduce_by_key`) — benchmark counterpart
 /// to `examples/wordcount` (which aggregates on the driver instead).
 ///

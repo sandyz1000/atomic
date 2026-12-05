@@ -10,6 +10,7 @@
 //! carries an `OwnerReference` to the driver pod (see [`DriverOwner`]), so deleting
 //! the driver cascades to its workers. Bare-process drivers (no owner) must rely on
 //! `release` or manual cleanup of `atomic.dev/role=worker` pods.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod driver_job;
 mod pod_spec;

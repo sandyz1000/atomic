@@ -1,4 +1,5 @@
 //! T6: code-execution policy tests, run for JavaScript and Python against the same fixtures.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 

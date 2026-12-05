@@ -13,3 +13,6 @@ path = "src/main.rs"
 atomic-compute.workspace = true
 # atomic-runtime.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

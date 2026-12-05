@@ -9,6 +9,7 @@
 //!
 //! Run as driver:
 //!   ./integration shuffle_wordcount --driver --workers 127.0.0.1:19201
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::{Context, start_worker};
 use atomic_compute::env::Config;

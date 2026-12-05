@@ -2,6 +2,7 @@
 //! and through split + serialize + `LocalStageRunner`.
 //!
 //! `ATOMIC_SIM_CASES` sets the case count (default 128).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod differential;
 

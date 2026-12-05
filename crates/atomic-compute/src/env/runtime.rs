@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
 use atomic_data::shuffle::config::ShuffleConfig;
+use atomic_data::shuffle::error::ShuffleError;
 use once_cell::sync::Lazy;
 use tokio::runtime::{Handle, Runtime};
+
+use crate::error::{ComputeError, ComputeResult};
 
 pub const THREAD_PREFIX: &str = "_ATOMIC";
 
@@ -12,14 +15,16 @@ static ASYNC_RT: Lazy<Option<Runtime>> = Lazy::new(Env::build_async_executor);
 /// status-checker task. Unlike [`ASYNC_RT`], this is always built — the shuffle server
 /// must outlive any per-job or per-test runtime that happens to be ambient when
 /// `init_shuffle` runs. Hosting the server here keeps it responsive across concurrent
-/// `Context`s whose own runtimes may be parked or torn down.
-static SHUFFLE_RT: Lazy<Runtime> = Lazy::new(|| {
+/// `Context`s whose own runtimes may be parked or torn down. `None` when the OS refused the
+/// threads; callers report that as a local resource failure.
+static SHUFFLE_RT: Lazy<Option<Runtime>> = Lazy::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .thread_name("atomic-shuffle")
         .build()
-        .expect("failed to build dedicated shuffle runtime")
+        .inspect_err(|e| log::error!("failed to build the dedicated shuffle runtime: {e}"))
+        .ok()
 });
 
 /// Minimal env handle — only provides the async-runtime helper.
@@ -27,22 +32,23 @@ pub struct Env;
 
 impl Env {
     /// Run a function inside the existing Tokio context (or the internal one).
-    pub fn run_in_async_rt<F, R>(func: F) -> R
+    ///
+    /// # Errors
+    ///
+    /// [`ComputeError::NoAsyncRuntime`] when the caller is outside a Tokio context and the
+    /// internal runtime was not built.
+    pub fn run_in_async_rt<F, R>(func: F) -> ComputeResult<R>
     where
         F: FnOnce() -> R,
     {
         if let Ok(handle) = Handle::try_current() {
             let _guard = handle.enter();
-            func()
+            Ok(func())
         } else if let Some(rt) = &*ASYNC_RT {
             let _guard = rt.enter();
-            func()
+            Ok(func())
         } else {
-            panic!(
-                "no Tokio runtime available: \
-                 call Env::run_in_async_rt from within a Tokio context \
-                 or before the ASYNC_RT lazy was initialised"
-            )
+            Err(ComputeError::NoAsyncRuntime)
         }
     }
 
@@ -56,17 +62,27 @@ impl Env {
     /// case too. Spawning the fetch on `SHUFFLE_RT` (whose worker threads also host the shuffle
     /// HTTP server, so a reactor is guaranteed) and only *waiting* here sidesteps both: this
     /// thread never drives the fetch, so its own runtime flavor is irrelevant.
-    pub fn block_on_shuffle_rt<F>(fut: F) -> F::Output
+    ///
+    /// # Errors
+    ///
+    /// [`ShuffleError::LocalResourceExhausted`] when the shuffle runtime could not be built,
+    /// [`ShuffleError::InternalError`] when the fetch task ended without a result.
+    pub fn block_on_shuffle_rt<F, T>(fut: F) -> Result<T, ShuffleError>
     where
-        F: std::future::Future + Send + 'static,
-        F::Output: Send + 'static,
+        F: std::future::Future<Output = Result<T, ShuffleError>> + Send + 'static,
+        T: Send + 'static,
     {
+        let rt = SHUFFLE_RT.as_ref().ok_or_else(|| {
+            ShuffleError::LocalResourceExhausted("the shuffle runtime could not be built".into())
+        })?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        SHUFFLE_RT.spawn(async move {
+        rt.spawn(async move {
             let _ = tx.send(fut.await);
         });
-        rx.recv()
-            .expect("shuffle fetch task dropped without producing a result")
+        rx.recv().map_err(|_| {
+            log::error!("shuffle fetch task dropped without producing a result");
+            ShuffleError::InternalError
+        })?
     }
 
     fn build_async_executor() -> Option<Runtime> {
@@ -77,10 +93,18 @@ impl Env {
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
                     .build()
-                    .expect("failed to build Tokio multi-thread runtime for Atomic"),
+                    .inspect_err(|e| log::error!("failed to build the Tokio runtime: {e}"))
+                    .ok()?,
             )
         }
     }
+}
+
+/// [`init_shuffle`] on the ambient Tokio runtime, or the internal one when there is none.
+pub fn init_shuffle_in_async_rt(
+    config: &super::Config,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    Env::run_in_async_rt(|| init_shuffle(config))?
 }
 
 /// Initialise the shuffle infrastructure: starts the `ShuffleManager` HTTP server and
@@ -158,8 +182,11 @@ pub fn init_shuffle(
     // runtime rather than whatever runtime is ambient here — otherwise the server dies
     // when a per-test/per-job runtime is parked or dropped (which deadlocks concurrent
     // reduce-stage fetches).
+    let shuffle_rt = SHUFFLE_RT
+        .as_ref()
+        .ok_or("failed to start ShuffleManager: the shuffle runtime could not be built")?;
     let mgr = {
-        let _guard = SHUFFLE_RT.enter();
+        let _guard = shuffle_rt.enter();
         ShuffleManager::new(shuffle_config.clone(), cache)
             .map_err(|e| format!("failed to start ShuffleManager: {e}"))?
     };
@@ -169,4 +196,35 @@ pub fn init_shuffle(
     log::info!("shuffle service started at {uri}");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shuffle_rt_outcome() {
+        let ok = Env::block_on_shuffle_rt(async { Ok::<_, ShuffleError>(5) });
+        assert_eq!(ok.unwrap(), 5);
+        let err = Env::block_on_shuffle_rt(async { Err::<u8, _>(ShuffleError::FailedFetchOp) });
+        assert!(matches!(err, Err(ShuffleError::FailedFetchOp)));
+    }
+
+    #[test]
+    fn test_shuffle_rt_dropped() {
+        // A fetch task that dies never sends a result; the caller gets an error, not a panic.
+        let err = Env::block_on_shuffle_rt(async {
+            let fail = std::hint::black_box(true);
+            if fail {
+                panic!("fetch task died");
+            }
+            Ok::<u8, ShuffleError>(1)
+        });
+        assert!(matches!(err, Err(ShuffleError::InternalError)));
+    }
+
+    #[test]
+    fn test_async_rt_outside() {
+        assert_eq!(Env::run_in_async_rt(|| 7).unwrap(), 7);
+    }
 }

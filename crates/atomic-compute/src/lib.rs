@@ -39,6 +39,7 @@
 //! - **Distributed** (`Config::distributed(workers)`) — partitions are dispatched as
 //!   [`TaskEnvelope`](atomic_data::distributed::TaskEnvelope)s over TCP to remote workers.
 //!   Workers run the same binary with `--worker --port N`.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 // `atomic-runtime-macros`' proc-macros generate hardcoded `::atomic_compute::...` paths (see
 // `__macro_support` below). `builtin_tasks/*.rs` calls those macros from inside this crate
@@ -84,6 +85,7 @@ pub mod __macro_support {
     };
     pub use crate::task_traits::{AggregateTask, BinaryTask, PartitionTask, UnaryTask};
     pub use atomic_data::distributed::{TaskAction, WireDecode, WireEncode};
+    pub use atomic_data::error::DataResult;
     pub use atomic_data::partitioner::{NamedPartitioner, Partitioner, TypedPartitioner};
     pub use inventory;
 }

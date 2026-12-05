@@ -23,6 +23,7 @@
 //! Randomised tests read their seed with [`SimSeed::from_env`] and hold a
 //! [`SimSeed::report_on_failure`] guard, so a failing run prints `ATOMIC_SIM_SEED=<n>`.
 //! Re-run with that variable set to replay the same fault schedule.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod chaos_proxy;
 #[cfg(unix)]

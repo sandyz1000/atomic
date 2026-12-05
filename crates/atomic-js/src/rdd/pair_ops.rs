@@ -514,18 +514,17 @@ impl JsRdd {
         let left_map = Self::build_pair_multimap(&self.elements, "full_outer_join")?;
         let right_map = Self::build_pair_multimap(&other.elements, "full_outer_join")?;
         let mut all_keys: HashMap<String, (JsonValue, bool)> = HashMap::new();
+        let not_pairs =
+            |_| Error::from_reason("full_outer_join requires [key, value] arrays".to_string());
         for elem in &self.elements {
-            let pair = elem.as_array().unwrap();
-            all_keys.insert(
-                Self::key_to_string(&pair[0]).unwrap_or_default(),
-                (pair[0].clone(), true),
-            );
+            let (key, _) = Self::split_pair(elem).map_err(not_pairs)?;
+            all_keys.insert(Self::key_to_string(&key).unwrap_or_default(), (key, true));
         }
         for elem in &other.elements {
-            let pair = elem.as_array().unwrap();
+            let (key, _) = Self::split_pair(elem).map_err(not_pairs)?;
             all_keys
-                .entry(Self::key_to_string(&pair[0]).unwrap_or_default())
-                .or_insert_with(|| (pair[0].clone(), true));
+                .entry(Self::key_to_string(&key).unwrap_or_default())
+                .or_insert_with(|| (key, true));
         }
         let mut elements = Vec::new();
         for (key_str, (key_obj, _)) in &all_keys {

@@ -227,9 +227,10 @@ impl ShuffleManager {
         if let Some(token) = crate::env::get_auth_token() {
             builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
         }
-        let request = builder
-            .body(Body::default())
-            .expect("invariant: status-check request is well-formed");
+        let request = builder.body(Body::default()).map_err(|e| {
+            log::error!("Status-check request could not be built: {e}");
+            ShuffleError::InternalError
+        })?;
 
         match tls {
             Some(tls) => {
@@ -299,41 +300,35 @@ impl ShuffleService {
             [_, endpoint] if *endpoint == "status" => Ok(ShuffleResponse::Status(StatusCode::OK)),
             // Lightweight liveness probe used by the driver's heartbeat loop.
             [_, endpoint] if *endpoint == "health" => Ok(ShuffleResponse::Status(StatusCode::OK)),
-            [_, endpoint, shuffle_id, input_id, reduce_id] if *endpoint == "shuffle" => Ok(
-                ShuffleResponse::CachedData(
-                    self.get_cached_data(uri, &[*shuffle_id, *input_id, *reduce_id])?,
-                ),
-            ),
+            [_, endpoint, shuffle_id, input_id, reduce_id] if *endpoint == "shuffle" => {
+                Ok(ShuffleResponse::CachedData(
+                    self.get_cached_data(uri, [shuffle_id, input_id, reduce_id])?,
+                ))
+            }
             _ => Err(ShuffleError::UnexpectedUri(uri.path().to_string())),
         }
     }
 
-    fn get_cached_data(&self, uri: &Uri, parts: &[&str]) -> LibResult<Vec<u8>> {
+    fn get_cached_data(&self, uri: &Uri, parts: [&str; 3]) -> LibResult<Vec<u8>> {
         // the path is: .../{shuffleid}/{inputid}/{reduceid}
-        let parts: Vec<_> = match parts
-            .iter()
-            .map(|part| ShuffleService::parse_path_part(part))
-            .collect::<LibResult<_>>()
-        {
-            Err(_err) => {
-                return Err(ShuffleError::UnexpectedUri(format!("{}", uri)));
-            }
-            Ok(parts) => parts,
+        let [shuffle_id, input_id, reduce_id] = match parts.map(ShuffleService::parse_path_part) {
+            [Ok(shuffle_id), Ok(input_id), Ok(reduce_id)] => [shuffle_id, input_id, reduce_id],
+            _ => return Err(ShuffleError::UnexpectedUri(format!("{}", uri))),
         };
         // Resolve the reduce partition's bytes from either the consolidated (sort-shuffle)
         // layout or the legacy per-bucket layout — transparent to the reduce client.
         if let Some(cached_data) = crate::shuffle::cache::get_consolidated_or_bucket(
             self.cache.as_ref(),
-            parts[0],
-            parts[1],
-            parts[2],
+            shuffle_id,
+            input_id,
+            reduce_id,
         ) {
             log::debug!(
                 "got a request @ `{}`, params: {:?}, returning data",
                 uri,
-                (parts[0], parts[1], parts[2])
+                (shuffle_id, input_id, reduce_id)
             );
-            Ok(Vec::from(&cached_data[..]))
+            Ok(cached_data)
         } else {
             Err(ShuffleError::RequestedCacheNotFound)
         }
@@ -390,5 +385,47 @@ impl Service<Request<Incoming>> for ShuffleService {
                 Err(err) => Ok(err.into()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shuffle::cache::DashMapShuffleCache;
+
+    fn service() -> ShuffleService {
+        let cache = Arc::new(DashMapShuffleCache::default());
+        cache.insert((1, 2, 3), vec![9, 9]);
+        ShuffleService::new(cache)
+    }
+
+    fn fetch(path: &str) -> LibResult<ShuffleResponse> {
+        service().response_type(&path.parse::<Uri>().unwrap())
+    }
+
+    #[test]
+    fn test_hostile_paths() {
+        assert!(matches!(
+            fetch("/shuffle/1/2/3"),
+            Ok(ShuffleResponse::CachedData(data)) if data == vec![9, 9]
+        ));
+        for path in [
+            "/shuffle/1/2/18446744073709551615",
+            "/shuffle/18446744073709551615/2/3",
+            "/shuffle/1/2/4",
+        ] {
+            assert!(
+                matches!(fetch(path), Err(ShuffleError::RequestedCacheNotFound)),
+                "{path}"
+            );
+        }
+        for path in ["/shuffle/a/2/3", "/shuffle/1/2/-1", "/shuffle/1/2", "/nope"] {
+            assert!(
+                matches!(fetch(path), Err(ShuffleError::UnexpectedUri(_))),
+                "{path}"
+            );
+        }
+        // The service keeps answering after the hostile requests.
+        assert!(fetch("/shuffle/1/2/3").is_ok());
     }
 }

@@ -6,6 +6,7 @@
 //! Fault tests act between steps: the driver prints `EVENT wait <label>` and blocks until the
 //! test has killed or restarted a worker and answers on its stdin. Invariant: a driver prints
 //! the oracle's answer or a typed error, never a different answer.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};

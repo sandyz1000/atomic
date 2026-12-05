@@ -517,14 +517,16 @@ impl DefaultPartitionCoalescer {
 
             // if we don't have a partition assigned to every group first try to fill them
             // with the partitions with preferred locations
-            let mut part_iter = partition_locs.parts_with_locs.drain(..).peekable();
+            let mut part_iter = partition_locs.parts_with_locs.drain(..);
             for pg in self
                 .group_arr
                 .iter()
                 .filter(|pg| pg.lock().num_partitions() == 0)
             {
-                while part_iter.peek().is_some() && pg.lock().num_partitions() == 0 {
-                    let (_, nxt_part) = part_iter.next().unwrap();
+                while pg.lock().num_partitions() == 0 {
+                    let Some((_, nxt_part)) = part_iter.next() else {
+                        break;
+                    };
                     if !self.initial_hash.contains(&nxt_part.get_index()) {
                         self.initial_hash.insert(nxt_part.get_index());
                         pg.lock().partitions.push(nxt_part);
@@ -534,14 +536,16 @@ impl DefaultPartitionCoalescer {
 
             // if we didn't get one partitions per group from partitions with preferred locations
             // use partitions without preferred locations
-            let mut part_no_loc_iter = partition_locs.parts_without_locs.drain(..).peekable();
+            let mut part_no_loc_iter = partition_locs.parts_without_locs.drain(..);
             for pg in self
                 .group_arr
                 .iter()
                 .filter(|pg| pg.lock().num_partitions() == 0)
             {
-                while part_no_loc_iter.peek().is_some() && pg.lock().num_partitions() == 0 {
-                    let nxt_part = part_no_loc_iter.next().unwrap();
+                while pg.lock().num_partitions() == 0 {
+                    let Some(nxt_part) = part_no_loc_iter.next() else {
+                        break;
+                    };
                     if !self.initial_hash.contains(&nxt_part.get_index()) {
                         self.initial_hash.insert(nxt_part.get_index());
                         pg.lock().partitions.push(nxt_part);
@@ -567,10 +571,9 @@ impl DefaultPartitionCoalescer {
             .into_iter()
             .filter(|pg| pg.lock().num_partitions() > 0)
             .map(|pg: Arc<PSyncGroup>| {
-                let pg: PSyncGroup = Arc::try_unwrap(pg)
-                    .map_err(|_| "Not unique reference.")
-                    .unwrap();
-                pg.0.into_inner()
+                let mut group = pg.lock();
+                let id = group.id;
+                std::mem::replace(&mut *group, PartitionGroup::new(None, id))
             })
             .collect()
     }

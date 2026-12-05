@@ -1,5 +1,6 @@
 //! Registry integrity: hand-registered ops fingerprint with a real hash (C12) and shuffle keys
 //! stay distinct for types that share a name (C14).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::any::TypeId;
 

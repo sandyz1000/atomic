@@ -15,6 +15,7 @@
 //!
 //! Fix B9: implement the `stop_sc` and `gracefully` paths.
 //! Fix B10: write a `Checkpoint` file after each batch in `JobScheduler::run_batch_loop()`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;

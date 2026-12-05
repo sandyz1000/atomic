@@ -1,6 +1,7 @@
 //! The driver API of distributed SQL without a cluster: local contexts run the staged plan on
 //! the driver, RDD-backed tables are refused with a clear error, and file scans split across
 //! tasks by file group.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

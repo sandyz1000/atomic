@@ -10,6 +10,7 @@
 //! shape-to-trait-to-macro table. This test dispatches each through the same
 //! `TASK_REGISTRY` path a worker uses, proving end-to-end that a type defined outside
 //! `atomic-compute` (this crate) registers and dispatches identically to a built-in.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::register_binary_task;
 use atomic_compute::registry::TASK_REGISTRY;

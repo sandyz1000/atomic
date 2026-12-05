@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
 /// atomic-worker — standalone deployable worker binary.
 ///
 /// This exists as a separate binary so worker nodes can be provisioned without

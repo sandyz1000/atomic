@@ -1,5 +1,6 @@
 //! Column-type handling in windowed aggregation: exact integer sums, NULL min/max,
 //! timestamp event times and unsupported grouping types.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

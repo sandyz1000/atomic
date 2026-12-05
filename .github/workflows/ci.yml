@@ -161,6 +161,11 @@ jobs:
             --all-targets \
             -- -D warnings
 
+      # Clippy only type-checks, so these crates lint without linking Python; the workspace
+      # `unwrap_used` / `expect_used` / `panic` lints apply to them like any other crate.
+      - name: Run Clippy (Python bindings and worker)
+        run: cargo clippy -p atomic-py -p atomic-worker --all-targets -- -D warnings
+
   # ── Job 6: Python bindings (atomic-py) ────────────────────────────────────────
   python:
     name: Test (Python bindings)

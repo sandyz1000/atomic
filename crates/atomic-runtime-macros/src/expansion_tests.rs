@@ -313,5 +313,7 @@ fn test_fn_hash_capture() {
 fn test_fn_capture_encode() {
     let out = text(&expand_task_fn(quote!([k: i32] |x: i32| -> i32 { x * k })));
     assert!(!out.contains("unwrap_or_default"), "{out}");
-    assert!(out.contains("encoding the captured values failed"), "{out}");
+    // A failed encode reaches the caller as an error; it neither ships an empty payload nor panics.
+    assert!(!out.contains("panic"), "{out}");
+    assert!(out.contains("DataResult"), "{out}");
 }

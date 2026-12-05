@@ -1,4 +1,5 @@
 //! C2 — session window engine tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -1,6 +1,7 @@
 //! A registered SQL UDF (scalar or aggregate) is part of the registry fingerprint: a worker built
 //! without it advertises another fingerprint and the driver refuses it at registration. A script
 //! UDF is data in the plan, so registering one leaves the fingerprint alone.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

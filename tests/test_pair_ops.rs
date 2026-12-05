@@ -1,6 +1,7 @@
 // `task_fn!(|x| -> T { .. })` requires block bodies (return-typed closures);
 // clippy's unused_braces is a false positive on these macro inputs.
 #![allow(unused_braces)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::task;
@@ -221,13 +222,13 @@ async fn test_partitioner_assign() {
     use atomic_data::partitioner::Partitioner;
     use std::any::Any;
     // bounds = [3, 7]: partition 0 = keys < 3, partition 1 = 3..7, partition 2 = >= 7
-    let p = Partitioner::range(vec![3i32, 7i32], true);
+    let p = Partitioner::try_range(vec![3i32, 7i32], true).unwrap();
     assert_eq!(p.num_partitions(), 3);
-    assert_eq!(p.get_partition(&1i32 as &dyn Any), 0);
-    assert_eq!(p.get_partition(&3i32 as &dyn Any), 1);
-    assert_eq!(p.get_partition(&6i32 as &dyn Any), 1);
-    assert_eq!(p.get_partition(&7i32 as &dyn Any), 2);
-    assert_eq!(p.get_partition(&100i32 as &dyn Any), 2);
+    assert_eq!(p.try_get_partition(&1i32 as &dyn Any).unwrap(), 0);
+    assert_eq!(p.try_get_partition(&3i32 as &dyn Any).unwrap(), 1);
+    assert_eq!(p.try_get_partition(&6i32 as &dyn Any).unwrap(), 1);
+    assert_eq!(p.try_get_partition(&7i32 as &dyn Any).unwrap(), 2);
+    assert_eq!(p.try_get_partition(&100i32 as &dyn Any).unwrap(), 2);
 }
 
 #[tokio::test]
@@ -687,9 +688,15 @@ impl atomic_data::partitioner::CustomPartitioner for ModPartitioner {
     fn num_partitions(&self) -> usize {
         self.n
     }
-    fn get_partition_for_key(&self, key: &dyn std::any::Any) -> usize {
-        let k = key.downcast_ref::<i64>().copied().unwrap_or(0);
-        k.rem_euclid(self.n as i64) as usize
+    fn try_partition_for_key(
+        &self,
+        key: &dyn std::any::Any,
+    ) -> atomic_data::error::DataResult<usize> {
+        let k = key
+            .downcast_ref::<i64>()
+            .copied()
+            .ok_or_else(|| atomic_data::error::DataError::DowncastFailure("expected i64".into()))?;
+        Ok(k.rem_euclid(self.n as i64) as usize)
     }
 }
 

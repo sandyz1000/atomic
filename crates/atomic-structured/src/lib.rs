@@ -17,6 +17,7 @@
 //!     .start(&ssc)?;
 //! query.await_termination()?;
 //! ```
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 // cfg_kafka!/cfg_not_kafka! are defined once in `atomic_data` and shared workspace-wide.
 pub use atomic_data::{cfg_kafka, cfg_not_kafka};

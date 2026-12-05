@@ -8,6 +8,7 @@
 //! format, the RDD shuffle hash and the SQL bucket hash are defined for that set. A driver and
 //! its workers may run different CPU architectures and operating systems within it; they must run
 //! the same `atomic` build, as the worker handshake checks. Other targets fail to compile.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 #[cfg(not(target_endian = "little"))]
 compile_error!(

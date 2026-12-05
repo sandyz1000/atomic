@@ -6,13 +6,13 @@
 //! that the rows it yields equal what the driver-side reduce of the same shuffle yields.
 //! Shuffles that a reduce handler is not registered for, and closure reducers, must plan no
 //! worker stage and still give the same rows.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::rdd::TypedRdd;
 use atomic_compute::task;
 use atomic_data::distributed::{JoinKind, ReduceKind};
 use atomic_data::partitioner::{CustomPartitioner, NamedPartitioner};
-use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 atomic_compute::register_sort_shuffle_map!(i64, i64);
@@ -29,9 +29,15 @@ impl CustomPartitioner for ModTwo {
         self.n
     }
 
-    fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-        let k = key.downcast_ref::<i64>().copied().unwrap_or(0);
-        k.rem_euclid(self.n as i64) as usize
+    fn try_partition_for_key(
+        &self,
+        key: &dyn std::any::Any,
+    ) -> atomic_data::error::DataResult<usize> {
+        let k = key
+            .downcast_ref::<i64>()
+            .copied()
+            .ok_or_else(|| atomic_data::error::DataError::DowncastFailure("expected i64".into()))?;
+        Ok(k.rem_euclid(self.n as i64) as usize)
     }
 }
 

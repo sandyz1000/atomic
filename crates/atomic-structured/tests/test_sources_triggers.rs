@@ -1,4 +1,5 @@
 //! Tier B: rate source, AvailableNow trigger, and query naming.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

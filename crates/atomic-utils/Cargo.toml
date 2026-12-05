@@ -11,3 +11,6 @@ rand_pcg={ workspace = true }
 log={ workspace = true }
 rand_distr={ workspace = true }
 thiserror={ workspace = true }
+
+[lints]
+workspace = true

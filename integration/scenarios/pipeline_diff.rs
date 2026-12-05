@@ -19,7 +19,6 @@ use atomic_simtest::pipeline_gen::{
 use atomic_simtest::{
     Combine, Dataset, Expand, GroupFold, IntFn, IntPredicate, JoinKind, Op, join_value,
 };
-use std::any::Any;
 use std::error::Error;
 use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -43,9 +42,15 @@ impl CustomPartitioner for PdMod {
         self.n
     }
 
-    fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-        let k = key.downcast_ref::<i64>().copied().unwrap_or(0);
-        k.rem_euclid(self.n as i64) as usize
+    fn try_partition_for_key(
+        &self,
+        key: &dyn std::any::Any,
+    ) -> atomic_data::error::DataResult<usize> {
+        let k = key
+            .downcast_ref::<i64>()
+            .copied()
+            .ok_or_else(|| atomic_data::error::DataError::DowncastFailure("expected i64".into()))?;
+        Ok(k.rem_euclid(self.n as i64) as usize)
     }
 }
 

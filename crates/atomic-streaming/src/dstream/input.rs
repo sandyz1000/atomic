@@ -84,8 +84,8 @@ impl<T: Data + Clone> DStream<T> for QueueInputDStream<T> {
         if rdds.is_empty() {
             let id = ctx.new_rdd_id();
             Some(Arc::new(ParallelCollection::<T>::new(id, vec![], 1)))
-        } else if rdds.len() == 1 {
-            Some(rdds.into_iter().next().unwrap())
+        } else if let [only] = rdds.as_slice() {
+            Some(only.clone())
         } else {
             ctx.union(&rdds)
                 .ok()
@@ -282,7 +282,7 @@ impl DStreamBase for SocketInputDStream {
         let buffer = self.buffer.clone();
         let stop = self.stop_flag.clone();
 
-        let handle = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("socket-receiver-{}", self.state.stream_id))
             .spawn(move || {
                 let stream = match TcpStream::connect(&addr) {
@@ -305,10 +305,12 @@ impl DStreamBase for SocketInputDStream {
                         }
                     }
                 }
-            })
-            .expect("failed to spawn socket receiver thread");
+            });
 
-        *self.reader_handle.lock() = Some(handle);
+        match spawned {
+            Ok(handle) => *self.reader_handle.lock() = Some(handle),
+            Err(e) => log::error!("SocketInputDStream: failed to spawn the receiver thread: {e}"),
+        }
     }
 
     fn stop(&self) {

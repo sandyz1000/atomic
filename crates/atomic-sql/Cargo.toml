@@ -41,3 +41,6 @@ atomic-sql = { path = ".", features = ["js"] }
 tempfile = { workspace = true }
 atomic-simtest = { workspace = true }
 proptest = "1.12"
+
+[lints]
+workspace = true

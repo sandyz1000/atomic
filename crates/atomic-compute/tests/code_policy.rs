@@ -3,6 +3,7 @@
 //!
 //! The policy is process-global (environment and auth token), so the whole sequence runs in
 //! one test, in order.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::runtimes::ComputeEngine;
 use atomic_data::distributed::{

@@ -1,6 +1,7 @@
 //! Differential check: about 100 typical agent transformations per language, run through the
 //! sandbox and through plain direct evaluation (no harness, no limits), compared as JSON.
 //! This catches serialization drift such as tuple/list and int/float changes.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 

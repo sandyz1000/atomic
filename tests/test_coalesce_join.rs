@@ -3,6 +3,7 @@
 //! Coalescing sizes each shuffle on its own bytes, so a large and a small side coalesce to
 //! different partition counts; `CoGroupedRdd` merges its parents by partition index and would
 //! pair unrelated buckets.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;

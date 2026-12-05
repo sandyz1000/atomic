@@ -6,6 +6,7 @@
 //!
 //! Only diagnostics written by these macros are snapshotted, plus one stable rustc error
 //! (duplicate definitions), so a compiler upgrade rewords as little as possible.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[test]
 fn test_ui() {

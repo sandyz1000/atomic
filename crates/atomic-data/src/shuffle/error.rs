@@ -100,21 +100,24 @@ pub enum NetworkError {
     InvalidUri(#[from] http::uri::InvalidUri),
 }
 
+fn response(status: StatusCode, body: Bytes) -> Response<Body> {
+    let mut response = Response::new(Full::new(body));
+    *response.status_mut() = status;
+    response
+}
+
 impl From<ShuffleError> for Response<Body> {
     fn from(err: ShuffleError) -> Response<Body> {
         match err {
-            ShuffleError::UnexpectedUri(uri) => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from(format!("Failed to parse: {}", uri))))
-                .unwrap(),
-            ShuffleError::RequestedCacheNotFound => Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Full::new(Bytes::new()))
-                .unwrap(),
-            _ => Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(Full::new(Bytes::from(err.to_string())))
-                .unwrap(),
+            ShuffleError::UnexpectedUri(uri) => response(
+                StatusCode::BAD_REQUEST,
+                Bytes::from(format!("Failed to parse: {}", uri)),
+            ),
+            ShuffleError::RequestedCacheNotFound => response(StatusCode::NOT_FOUND, Bytes::new()),
+            _ => response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::from(err.to_string()),
+            ),
         }
     }
 }
@@ -169,6 +172,24 @@ mod tests {
             }
             other => panic!("expected FetchFailed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_error_status() {
+        use http::{Response, StatusCode};
+        let status = |err: ShuffleError| Response::from(err).status();
+        assert_eq!(
+            status(ShuffleError::UnexpectedUri("/x".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(ShuffleError::RequestedCacheNotFound),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(ShuffleError::InternalError),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

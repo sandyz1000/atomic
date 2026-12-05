@@ -10,6 +10,7 @@
 //!
 //!   ATOMIC_FETCH_URL=s3://bucket/prefix/app ATOMIC_FETCH_DEST=/atomic/app \
 //!   ATOMIC_FETCH_SHA256=<64 hex chars> atomic-bootstrap
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::Client;

@@ -1,6 +1,7 @@
 //! Aggregate UDFs named in distributed plans: registered at compile time, encoded as a name,
 //! rebuilt from the registry on decode. The partial state columns cross the stage boundary as
 //! Arrow, and the final stage merges them.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

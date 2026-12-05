@@ -12,6 +12,7 @@
 //!   • persist(MemoryOnly) equivalence with cache()
 //!   • Union + reduce
 //!   • Repartition (coalesce and repartition) element preservation
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;
@@ -319,8 +320,8 @@ async fn test_actions_empty_rdd() {
 #[tokio::test]
 async fn test_broadcast_snapshot() {
     let ctx = ctx();
-    let bcast_i = ctx.broadcast(99i32);
-    let bcast_s = ctx.broadcast("hello".to_string());
+    let bcast_i = ctx.broadcast(99i32).unwrap();
+    let bcast_s = ctx.broadcast("hello".to_string()).unwrap();
     let snap = ctx.broadcast_snapshot();
     assert_eq!(snap.len(), 2);
     assert!(snap.iter().any(|(id, _)| *id == bcast_i.id));
@@ -339,11 +340,11 @@ async fn test_broadcast_read() {
     // First send caches the bytes on this (process-global) worker cache.
     cache_broadcast_values(&[(9000usize, bytes)]);
     assert!(ensure_broadcasts_cached(&[9000]).is_ok());
-    assert_eq!(var.value(), 42i32);
+    assert_eq!(var.try_value().unwrap(), 42i32);
 
     // A later task carrying only the id (no bytes) still resolves from cache.
     cache_broadcast_values(&[]);
-    assert_eq!(var.value(), 42i32);
+    assert_eq!(var.try_value().unwrap(), 42i32);
 
     // An id that was never cached is a miss — the dispatcher would fail and the
     // driver would re-send.
@@ -358,29 +359,43 @@ async fn test_broadcast_read() {
 async fn test_accumulator_basic() {
     use atomic_data::accumulator::Accumulator;
     let ctx = ctx();
-    let acc: Accumulator<i64> = ctx.accumulator(0i64, |a, b| a + b);
+    let acc: Accumulator<i64> = ctx.accumulator(0i64, |a, b| a + b).unwrap();
     // Simulate adding deltas from two tasks via drain_deltas path
-    acc.add(10i64);
+    acc.try_add(10i64).unwrap();
     let deltas = atomic_data::accumulator::drain_deltas();
     ctx.merge_accumulator_deltas(&deltas);
-    acc.add(5i64);
+    acc.try_add(5i64).unwrap();
     let deltas2 = atomic_data::accumulator::drain_deltas();
     ctx.merge_accumulator_deltas(&deltas2);
-    assert_eq!(ctx.accumulator_value(&acc), 15i64);
+    assert_eq!(ctx.accumulator_value(&acc).unwrap(), 15i64);
 }
 
 #[tokio::test]
 async fn test_accumulator_string_concat() {
     use atomic_data::accumulator::Accumulator;
     let ctx = ctx();
-    let acc: Accumulator<String> = ctx.accumulator(String::new(), |a, b| a + &b);
-    acc.add("hello".to_string());
+    let acc: Accumulator<String> = ctx.accumulator(String::new(), |a, b| a + &b).unwrap();
+    acc.try_add("hello".to_string()).unwrap();
     let d = atomic_data::accumulator::drain_deltas();
     ctx.merge_accumulator_deltas(&d);
-    acc.add(" world".to_string());
+    acc.try_add(" world".to_string()).unwrap();
     let d2 = atomic_data::accumulator::drain_deltas();
     ctx.merge_accumulator_deltas(&d2);
-    assert_eq!(ctx.accumulator_value(&acc), "hello world");
+    assert_eq!(ctx.accumulator_value(&acc).unwrap(), "hello world");
+}
+
+#[tokio::test]
+async fn test_accumulator_foreign() {
+    use atomic_compute::error::ComputeError;
+    use atomic_data::accumulator::Accumulator;
+    let ctx = ctx();
+    let err = ctx
+        .accumulator_value(&Accumulator::<i64>::new(987_654_321))
+        .unwrap_err();
+    assert!(
+        matches!(err, ComputeError::UnknownAccumulator(987_654_321)),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -388,7 +403,7 @@ async fn test_broadcast_pipeline() {
     // Broadcasts are cached per worker (process-global) keyed by id. Once cached, the
     // value persists across tasks — the driver need only send the bytes once per worker.
     let ctx = ctx();
-    let bcast = ctx.broadcast(10i32);
+    let bcast = ctx.broadcast(10i32).unwrap();
     let bcast_id = bcast.id;
 
     // Simulate the first task on a worker caching the broadcast bytes.
@@ -398,11 +413,15 @@ async fn test_broadcast_pipeline() {
     };
     atomic_data::broadcast::cache_broadcast_values(&[(bcast_id, bytes)]);
 
-    let threshold = atomic_data::broadcast::BroadcastVar::<i32>::new(bcast_id).value();
+    let threshold = atomic_data::broadcast::BroadcastVar::<i32>::new(bcast_id)
+        .try_value()
+        .unwrap();
     assert_eq!(threshold, 10i32);
 
     // The value stays cached for subsequent tasks (no per-task clear) — read again.
-    let again = atomic_data::broadcast::BroadcastVar::<i32>::new(bcast_id).value();
+    let again = atomic_data::broadcast::BroadcastVar::<i32>::new(bcast_id)
+        .try_value()
+        .unwrap();
     assert_eq!(again, 10i32);
 
     // The driver snapshot still holds the broadcast for first-send to other workers.

@@ -266,7 +266,10 @@ where
         );
 
         let splits = self.rdd.get_rdd_base().splits();
-        let split = splits[partition].clone();
+        let Some(split) = splits.get(partition).cloned() else {
+            log::error!("shuffle map task: partition {partition} does not exist");
+            return "".to_string();
+        };
         let num_output_splits = self.partitioner.num_partitions();
 
         log::debug!("is cogroup rdd: {}", self.is_cogroup_flag);
@@ -297,7 +300,16 @@ where
                             return "".to_string();
                         }
                     };
-                    buckets[bucket_id].push((k, v));
+                    match buckets.get_mut(bucket_id) {
+                        Some(bucket) => bucket.push((k, v)),
+                        None => {
+                            log::error!(
+                                "shuffle map task: partitioner returned bucket {bucket_id} of \
+                                 {num_output_splits}"
+                            );
+                            return "".to_string();
+                        }
+                    }
                 }
             }
             Err(e) => {

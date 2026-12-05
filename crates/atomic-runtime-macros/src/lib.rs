@@ -12,6 +12,7 @@
 //! same shape `thiserror-impl` and `syn`'s derive macros use. The 9 `register_*!` macros' `expand` fns live under
 //! `register/` (grouped by their shared prefix); `task`/`task_fn` stay at the top
 //! level since they don't share that prefix with anything else.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use proc_macro::TokenStream;
 

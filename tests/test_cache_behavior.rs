@@ -15,6 +15,7 @@
 //!
 //! Fix B6: log a warning or return `Err` when the stored type does not match.
 //! Fix B7: implement LRU eviction in `PartitionStore` with a configurable cap.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;

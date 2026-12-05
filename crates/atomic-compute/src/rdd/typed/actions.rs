@@ -310,7 +310,7 @@ impl<T: Data + Clone> TypedRdd<T> {
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::Foreach),
             runtime: TaskRuntime::Native,
-            payload: task.encode_params(),
+            payload: task.encode_params()?,
         });
         self.context
             .dispatch_pipeline(self.rdd.clone(), source_partitions, steps)

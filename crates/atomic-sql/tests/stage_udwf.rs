@@ -1,5 +1,6 @@
 //! Window UDFs named in distributed plans: registered at compile time, encoded as a name,
 //! rebuilt from the registry on decode.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

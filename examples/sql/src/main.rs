@@ -15,6 +15,7 @@
 //! Atomic materializes each RDD partition. To scale the *scan*, split the input
 //! into more `RecordBatch`es and raise the partition count passed to
 //! `parallelize_typed` (each partition must hold at least one batch).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::sync::Arc;
 
 use atomic_compute::context::Context;

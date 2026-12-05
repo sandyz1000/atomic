@@ -318,7 +318,8 @@ impl NativeScheduler for LocalScheduler {
         jt: Arc<JobTracker<F, U, T, L>>,
         failed_vals: FetchFailedVals,
         stage_id: usize,
-    ) where
+    ) -> LibResult<()>
+    where
         F: PartitionTask<T, U>,
         L: JobListener,
     {
@@ -331,7 +332,7 @@ impl NativeScheduler for LocalScheduler {
 
         let m = self.state();
         // The stage that hit the fetch failure re-runs once recovery is done.
-        let failed_stage = m.fetch_from_stage_cache(stage_id);
+        let failed_stage = m.fetch_from_stage_cache(stage_id)?;
         jt.running.lock().remove(&failed_stage);
         jt.failed.lock().insert(failed_stage);
 
@@ -343,7 +344,7 @@ impl NativeScheduler for LocalScheduler {
                     "fetch failed: shuffle {shuffle_id} map {map_id} already re-registered \
                      at {current:?}; retrying the fetching stage only"
                 );
-                return;
+                return Ok(());
             }
             m.unregister_map_output(shuffle_id, map_id, server_uri.clone());
             if recover(shuffle_id, map_id) {
@@ -351,7 +352,7 @@ impl NativeScheduler for LocalScheduler {
                     "fetch failed: shuffle {shuffle_id} map {map_id} on {server_uri} — \
                      recomputed on a live worker; retrying the fetching stage"
                 );
-                return;
+                return Ok(());
             }
             // No local fallback: an unfilled tracker slot is silently skipped by the
             // reduce fetch, so completing the job would drop that partition's data.
@@ -362,16 +363,17 @@ impl NativeScheduler for LocalScheduler {
                      could not be recomputed on any live worker"
                 ),
             );
-            return;
+            return Ok(());
         }
 
         log::warn!(
             "fetch failed: shuffle {shuffle_id} map {map_id} on {server_uri} — \
              invalidating the lost map output and resubmitting its stage for recompute"
         );
-        m.remove_stage_output_loc(shuffle_id, map_id, &server_uri);
+        m.remove_stage_output_loc(shuffle_id, map_id, &server_uri)?;
         m.unregister_map_output(shuffle_id, map_id, server_uri);
-        jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id));
+        jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id)?);
+        Ok(())
     }
 
     fn max_task_failures(&self) -> usize {
@@ -456,7 +458,7 @@ impl StagePlanner for LocalScheduler {
             Some(id) => {
                 // Return the up-to-date copy from stage_cache — shuffle_to_map_stage holds a
                 // stale clone that never sees add_stage_output_loc updates.
-                Ok(self.state.stage_cache.get(&id).unwrap().clone())
+                self.state.fetch_from_stage_cache(id)
             }
             None => {
                 log::debug!("started creating shuffle map stage before");
@@ -482,11 +484,11 @@ impl StagePlanner for LocalScheduler {
                     // staged pipelines). Only populate as many slots as the stage has.
                     for (partition, uri) in uris.into_iter().enumerate().take(stage.num_partitions)
                     {
-                        self.state.add_stage_output_loc(stage.id, partition, uri);
+                        self.state.add_stage_output_loc(stage.id, partition, uri)?;
                     }
                 }
                 // Re-fetch from stage_cache so output_locs mutations are reflected.
-                let updated = self.state.stage_cache.get(&stage.id).unwrap().clone();
+                let updated = self.state.fetch_from_stage_cache(stage.id)?;
                 self.state
                     .shuffle_to_map_stage
                     .insert(shuffle_id, updated.clone());

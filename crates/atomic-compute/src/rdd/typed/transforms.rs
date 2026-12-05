@@ -39,11 +39,17 @@ impl<T: Data> TypedRdd<T> {
         T: Clone,
     {
         let id = self.context.new_rdd_id();
+        let num_partitions = self.rdd.number_of_splits() + other.rdd.number_of_splits();
         let rdds = vec![self.rdd, other.rdd];
-        // Two non-empty RDDs are always passed; UnionRdd::new only errors on empty input.
-        let union_rdd =
-            UnionRdd::new(id, &rdds).expect("UnionRdd::new with two RDDs should never fail");
-        TypedRdd::new(Arc::new(union_rdd), self.context)
+        match UnionRdd::new(id, &rdds) {
+            Ok(union_rdd) => TypedRdd::new(Arc::new(union_rdd), self.context),
+            Err(e) => failed_rdd(
+                &self.context,
+                "union",
+                &DataError::Other(e.to_string()),
+                num_partitions,
+            ),
+        }
     }
 
     /// Cartesian product with another RDD - all pairs (a, b).
@@ -293,8 +299,16 @@ impl<T: Data + Clone> TypedRdd<T> {
             fn num_partitions(&self) -> usize {
                 self.0
             }
-            fn get_partition_for_key(&self, key: &dyn std::any::Any) -> usize {
-                *key.downcast_ref::<usize>().unwrap_or(&0) % self.0
+            fn try_partition_for_key(
+                &self,
+                key: &dyn std::any::Any,
+            ) -> Result<usize, atomic_data::error::DataError> {
+                let bucket = key.downcast_ref::<usize>().ok_or_else(|| {
+                    atomic_data::error::DataError::DowncastFailure(
+                        "bucket partitioner expects a usize key".into(),
+                    )
+                })?;
+                Ok(bucket % self.0.max(1))
             }
         }
 

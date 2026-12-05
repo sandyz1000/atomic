@@ -1,5 +1,6 @@
 //! Hostile-function corpus: every function must fail with a typed error (or finish) within
 //! its limits, and the next job must still run.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
 

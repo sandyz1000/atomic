@@ -1,5 +1,6 @@
 //! 4b — event-time windowed aggregation: watermark, state merge, output modes,
 //! and checkpoint recovery.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

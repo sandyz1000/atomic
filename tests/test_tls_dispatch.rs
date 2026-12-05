@@ -5,6 +5,7 @@
 //! Both the scheduler and the executor take their TLS identity explicitly here, and the
 //! process-wide identity is never set, so every case controls exactly which side has TLS.
 //! The cluster token is process-global and set for all tests.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
@@ -170,10 +171,11 @@ async fn test_no_client_cert() {
     let reply = async {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = connector.connect(name, tcp).await?;
-        let frame = atomic_data::distributed::encode_transport_frame(
+        let frame = atomic_data::distributed::try_encode_transport_frame(
             atomic_data::distributed::TransportFrameKind::WorkerCapabilities,
             &[],
-        );
+        )
+        .unwrap();
         stream.write_all(&frame).await?;
         stream.flush().await?;
         let mut buf = [0_u8; 10];

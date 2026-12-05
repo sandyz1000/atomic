@@ -6,6 +6,7 @@
 //! that map task from the recipe it recorded for shuffle `k`, whose own tasks read shuffle
 //! `k - 1`, so the same step repeats down the chain. These tests script the worker's replies
 //! and count the dispatches.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 

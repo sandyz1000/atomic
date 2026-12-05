@@ -1,5 +1,6 @@
 //! `Context::cancel_job`: a running job's caller gets a cancellation error, and the context
 //! stays usable for the next job.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::task;

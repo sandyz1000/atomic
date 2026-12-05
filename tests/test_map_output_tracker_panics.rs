@@ -16,6 +16,7 @@
 //!
 //! Fix: replace `.unwrap()` calls with `?` or `if let Some(...)` guards and
 //! change the affected method signatures to return `Result<(), MapOutputError>`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_data::shuffle::MapOutputTracker;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -37,3 +37,6 @@ kafka = ["dep:rdkafka", "dep:serde_json", "atomic-streaming/kafka"]
 name = "atomic_structured"
 path = "src/lib.rs"
 doctest = false
+
+[lints]
+workspace = true

@@ -1,4 +1,5 @@
 //! Narrow transforms applied after a shuffle must still see the shuffle's output.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 

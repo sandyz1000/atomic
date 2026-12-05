@@ -21,11 +21,13 @@ pub fn hash<T: Hash + ?Sized>(t: &T) -> u64 {
 /// The partition of `key` among `num_partitions`, as used by hash partitioners and by the
 /// worker-side shuffle writers.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `num_partitions` is zero.
-pub fn hash_partition<T: Hash + ?Sized>(key: &T, num_partitions: usize) -> usize {
-    (hash(key) as usize) % num_partitions
+/// Fails if `num_partitions` is zero.
+pub fn hash_partition<T: Hash + ?Sized>(key: &T, num_partitions: usize) -> DataResult<usize> {
+    (hash(key) as usize)
+        .checked_rem(num_partitions)
+        .ok_or_else(|| DataError::Other("cannot hash-partition a key into zero partitions".into()))
 }
 
 /// Trait for user-defined partitioners, used with `TypedRdd::partition_by()`.
@@ -35,23 +37,20 @@ pub fn hash_partition<T: Hash + ?Sized>(key: &T, num_partitions: usize) -> usize
 /// struct ModPartitioner { buckets: usize }
 /// impl CustomPartitioner for ModPartitioner {
 ///     fn num_partitions(&self) -> usize { self.buckets }
-///     fn get_partition_for_key(&self, key: &dyn std::any::Any) -> usize {
-///         let k = key.downcast_ref::<i32>().unwrap();
-///         (*k as usize) % self.buckets
+///     fn try_partition_for_key(&self, key: &dyn std::any::Any) -> DataResult<usize> {
+///         let k = key
+///             .downcast_ref::<i32>()
+///             .ok_or_else(|| DataError::DowncastFailure("expected i32".into()))?;
+///         Ok((*k as usize) % self.buckets)
 ///     }
 /// }
 /// ```
 pub trait CustomPartitioner: Send + Sync {
     fn num_partitions(&self) -> usize;
-    fn get_partition_for_key(&self, key: &dyn Any) -> usize;
 
-    /// Fallible form of [`get_partition_for_key`](Self::get_partition_for_key). The engine
-    /// calls this one, so a partitioner that can detect a wrong key type reports it as an
-    /// error and fails the job instead of panicking a worker thread. The default delegates
-    /// to the infallible method.
-    fn try_partition_for_key(&self, key: &dyn Any) -> DataResult<usize> {
-        Ok(self.get_partition_for_key(key))
-    }
+    /// The partition index for `key`. A key of the wrong type is reported as an error, which
+    /// fails the job instead of panicking a worker thread.
+    fn try_partition_for_key(&self, key: &dyn Any) -> DataResult<usize>;
 }
 
 /// A `CustomPartitioner` that can be **shipped to workers** by name instead of by
@@ -67,8 +66,11 @@ pub trait CustomPartitioner: Send + Sync {
 /// struct ModPartitioner { n: usize }
 /// impl CustomPartitioner for ModPartitioner {
 ///     fn num_partitions(&self) -> usize { self.n }
-///     fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-///         (*key.downcast_ref::<i64>().unwrap() as usize) % self.n
+///     fn try_partition_for_key(&self, key: &dyn Any) -> DataResult<usize> {
+///         let k = key
+///             .downcast_ref::<i64>()
+///             .ok_or_else(|| DataError::DowncastFailure("expected i64".into()))?;
+///         Ok((*k as usize) % self.n)
 ///     }
 /// }
 /// impl NamedPartitioner for ModPartitioner {
@@ -90,7 +92,7 @@ pub trait NamedPartitioner: CustomPartitioner + 'static {
 /// [`CustomPartitioner`] directly.
 ///
 /// `Partitioner` itself is stored in the type-erased dependency DAG, so its
-/// [`get_partition`](Partitioner::get_partition) seam must accept `&dyn Any`.
+/// [`try_get_partition`](Partitioner::try_get_partition) seam must accept `&dyn Any`.
 /// `TypedPartitioner` keeps that erasure out of *user* code: implement
 /// [`partition`](TypedPartitioner::partition) with a concrete `Key` and the
 /// blanket impl below performs the single, localized downcast.
@@ -121,12 +123,6 @@ pub trait TypedPartitioner: Send + Sync + 'static {
 impl<P: TypedPartitioner> CustomPartitioner for P {
     fn num_partitions(&self) -> usize {
         TypedPartitioner::num_partitions(self)
-    }
-    fn get_partition_for_key(&self, key: &dyn Any) -> usize {
-        // The engine goes through `try_partition_for_key`; this infallible form exists for
-        // callers that hold a typed partitioner and cannot supply a wrong key.
-        self.try_partition_for_key(key)
-            .unwrap_or_else(|err| panic!("{err}"))
     }
     fn try_partition_for_key(&self, key: &dyn Any) -> DataResult<usize> {
         let k = key.downcast_ref::<P::Key>().ok_or_else(|| {
@@ -191,7 +187,7 @@ impl Partitioner {
     pub fn hash<K: Data + Hash + Eq>(num_partitions: usize) -> Self {
         let get_partition_fn = Arc::new(move |key: &dyn Any| -> DataResult<usize> {
             let key = key.downcast_ref::<K>().ok_or_else(key_mismatch::<K>)?;
-            Ok(hash_partition(key, num_partitions))
+            hash_partition(key, num_partitions)
         });
 
         Partitioner::Hash {
@@ -208,19 +204,6 @@ impl Partitioner {
     /// - last partition: key >= bounds[last]
     ///
     /// Pass `ascending = false` to reverse the ordering (largest keys to partition 0).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the bounds cannot be encoded. Use [`try_range`](Self::try_range) to get
-    /// the error instead.
-    pub fn range<K>(bounds: Vec<K>, ascending: bool) -> Self
-    where
-        K: Data + Ord + Clone + WireSerde,
-    {
-        Self::try_range(bounds, ascending).unwrap_or_else(|err| panic!("{err}"))
-    }
-
-    /// Fallible form of [`range`](Self::range).
     ///
     /// # Errors
     ///
@@ -319,18 +302,6 @@ impl Partitioner {
     }
 
     /// The partition index for `key`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `key` is not of the type this partitioner was built for. The engine's
-    /// shuffle paths use [`try_get_partition`](Self::try_get_partition) and fail the task
-    /// instead.
-    pub fn get_partition(&self, key: &dyn Any) -> usize {
-        self.try_get_partition(key)
-            .unwrap_or_else(|err| panic!("{err}"))
-    }
-
-    /// Fallible form of [`get_partition`](Self::get_partition).
     ///
     /// # Errors
     ///
@@ -488,13 +459,13 @@ mod tests {
             println!(
                 "value: {:?}-index: {:?}",
                 i,
-                hash_partitioner.get_partition(i as &dyn Any)
+                hash_partitioner.try_get_partition(i as &dyn Any)
             );
         }
 
         let mut partition = vec![Vec::new(); num_partition];
         for i in &data {
-            let index = hash_partitioner.get_partition(i as &dyn Any);
+            let index = hash_partitioner.try_get_partition(i as &dyn Any).unwrap();
             partition[index].push(i)
         }
         assert_eq!(partition.len(), 3)
@@ -532,5 +503,41 @@ mod tests {
         assert!(!p1.clone().is_some_and(|p| p.equals(p1.as_ref().unwrap())));
         assert!(!p1.clone().is_some_and(|p| p.equals(&p2_1)));
         assert!(!p1.is_some_and(|p| p.equals(&p2_2)));
+    }
+
+    #[test]
+    fn test_zero_partitions() {
+        let err = super::hash_partition(&1i32, 0).unwrap_err();
+        assert!(err.to_string().contains("zero partitions"), "{err}");
+        let p = Partitioner::hash::<i32>(0);
+        assert!(p.try_get_partition(&1i32 as &dyn Any).is_err());
+    }
+
+    #[test]
+    fn test_wrong_key_type() {
+        let p = Partitioner::hash::<i32>(4);
+        let err = p.try_get_partition(&"x" as &dyn Any).unwrap_err();
+        assert!(matches!(err, DataError::DowncastFailure(_)), "{err}");
+        let range = Partitioner::try_range(vec![3i32, 7], true).unwrap();
+        assert!(range.try_get_partition(&1i64 as &dyn Any).is_err());
+        assert_eq!(range.try_get_partition(&7i32 as &dyn Any).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_typed_wrong_key() {
+        struct Mod(usize);
+        impl TypedPartitioner for Mod {
+            type Key = i64;
+            fn num_partitions(&self) -> usize {
+                self.0
+            }
+            fn partition(&self, key: &i64) -> usize {
+                key.rem_euclid(self.0 as i64) as usize
+            }
+        }
+        let p = Partitioner::from_custom(Mod(3));
+        assert_eq!(p.try_get_partition(&7i64 as &dyn Any).unwrap(), 1);
+        let err = p.try_get_partition(&7i32 as &dyn Any).unwrap_err();
+        assert!(matches!(err, DataError::DowncastFailure(_)), "{err}");
     }
 }

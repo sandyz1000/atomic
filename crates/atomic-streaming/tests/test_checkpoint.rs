@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use atomic_streaming::checkpoint::Checkpoint;
 use std::time::Duration;
 

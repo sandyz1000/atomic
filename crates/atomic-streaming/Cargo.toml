@@ -38,3 +38,6 @@ tempfile = { workspace = true }
 name = "atomic_streaming"
 path = "src/lib.rs"
 doctest = false
+
+[lints]
+workspace = true

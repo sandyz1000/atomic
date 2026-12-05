@@ -1,5 +1,6 @@
 //! Distributed-capable `sort_by_task` — sort a non-pair RDD by a registered
 //! key-value task (`T -> (K, T)`) instead of a driver-collecting closure.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::task;

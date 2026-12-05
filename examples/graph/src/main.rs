@@ -16,6 +16,7 @@
 //! ```bash
 //! cargo run -p graph
 //! ```
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::HashMap;
 
 use atomic_compute::context::Context;

@@ -17,6 +17,7 @@
 //! [`StaticAllocator`] is the default (uses a fixed worker list).
 //! The `atomic-k8s` crate provides [`KubeWorkerAllocator`](atomic_k8s::KubeWorkerAllocator)
 //! for per-job pod creation.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod base;
 mod completed_set;

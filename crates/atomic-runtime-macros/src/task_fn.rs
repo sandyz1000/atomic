@@ -208,15 +208,14 @@ pub(crate) fn expand_tokens(input: TokenStream2) -> TokenStream2 {
     };
     let cap_encode_params = if has_captures {
         quote! {
-            fn encode_params(&self) -> ::std::vec::Vec<u8> {
+            fn encode_params(
+                &self,
+            ) -> ::atomic_compute::__macro_support::DataResult<::std::vec::Vec<u8>> {
                 // An empty payload would run the worker's task with garbage or missing
                 // captures, so a failed encode must stop the job here.
                 ::atomic_compute::__macro_support::WireEncode::encode_wire(
                     &( #(self.#cap_names.clone(),)* )
                 )
-                .unwrap_or_else(|err| {
-                    ::std::panic!("task_fn!: encoding the captured values failed: {err}")
-                })
             }
         }
     } else {

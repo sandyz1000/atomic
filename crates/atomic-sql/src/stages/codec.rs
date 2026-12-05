@@ -23,7 +23,7 @@ use prost::Message;
 
 use super::reader::StageReaderExec;
 use super::table_scan::{KIND_TABLE_SCAN, TableScanExec};
-use super::writer::{IpcCompression, OutputPartitioning, StageWriterExec};
+use super::writer::{IpcCompression, MAX_OUTPUT_BUCKETS, OutputPartitioning, StageWriterExec};
 use crate::script_udf::{ScriptPolicy, ScriptScalarUdf, wire as script_wire};
 use crate::udf_registry::{
     UdfError, UdfKind, lookup_aggregate_udf, lookup_scalar_udf, lookup_window_udf,
@@ -190,7 +190,15 @@ impl PhysicalExtensionCodec for AtomicPhysicalCodec {
                 .first()
                 .ok_or_else(|| internal("stage writer has no input"))?
                 .clone();
-            let buckets = message.buckets as usize;
+            let buckets = usize::try_from(message.buckets)
+                .ok()
+                .filter(|buckets| *buckets <= MAX_OUTPUT_BUCKETS)
+                .ok_or_else(|| {
+                    internal(format!(
+                        "stage writer declares {} buckets; at most {MAX_OUTPUT_BUCKETS}",
+                        message.buckets
+                    ))
+                })?;
             let output = match message.output_kind {
                 OUT_HASH => {
                     let parsed = parse_protobuf_partitioning(

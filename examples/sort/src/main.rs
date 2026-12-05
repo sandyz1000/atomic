@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Per-partition sort + k-way merge on the driver.
 ///
 /// Each partition sorts its own elements independently (narrow transformation).

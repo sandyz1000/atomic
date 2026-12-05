@@ -1,5 +1,6 @@
 //! Reduce-side shuffle behavior in local mode: the reduce stage runs as `ShuffleReduce` tasks,
 //! empty partitions reduce to nothing, and a coalesce after a shuffle reads its parent.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::task;

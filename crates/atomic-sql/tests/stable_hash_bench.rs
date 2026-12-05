@@ -1,6 +1,7 @@
 //! Cost of the stable stage hash against the DataFusion hashing it replaced, on 1M rows.
 //!
 //! Run with `cargo test --release -p atomic-sql --test stable_hash_bench -- --ignored --nocapture`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
