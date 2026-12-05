@@ -319,6 +319,11 @@ pub struct ShuffleMapPayload {
 }
 
 /// What a [`EngineAction::ShuffleReduce`] step does with the rows it fetched.
+///
+/// The task's output is encoded rows whose type follows from the kind and from the registered
+/// handler: `Merge` yields `(K, V)`, `Group` yields `(K, Vec<V>)`, `Passthrough` yields every
+/// fetched `(K, V)`, `Sort` yields `(K, V)` or `V` in key order, `Keys` yields the distinct
+/// `K`, and `Join` yields the rows of [`JoinKind`].
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum ReduceKind {
     /// Merge the values of each key with the registered binary task `merge_task`.
@@ -329,12 +334,62 @@ pub enum ReduceKind {
     },
     /// Gather the values of each key into a `Vec`.
     Group,
+    /// Keep every fetched row. Used by `partition_by`, whose shuffle only moves rows.
+    Passthrough,
+    /// Sort the fetched rows by key; equal keys keep an unspecified relative order. With
+    /// `values_only` the keys are dropped from the output.
+    Sort { ascending: bool, values_only: bool },
+    /// One row per distinct key: the key alone.
+    Keys,
+    /// Combine two shuffles key by key. The step carries the left input in the payload's own
+    /// fields and the right input in [`ShuffleReducePayload::others`].
+    Join(JoinKind),
+}
+
+/// How a two-input reduce combines the values of one key from both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum JoinKind {
+    /// `(K, Vec<V>, Vec<W>)` for every key on either side.
+    CoGroup,
+    /// `(K, (V, W))` for every pair of values under a key present on both sides.
+    Inner,
+    /// `(K, (V, Option<W>))`: every left value, paired with each right value or `None`.
+    LeftOuter,
+    /// `(K, (Option<V>, W))`: every right value, paired with each left value or `None`.
+    RightOuter,
+    /// `(K, (Option<V>, Option<W>))` for every key on either side.
+    FullOuter,
+    /// `(K, V)`: the left rows whose key has no right row.
+    SubtractRows,
+    /// `K`: the key of each left row whose key has no right row. Set difference of elements
+    /// that keeps duplicates, so it matches filtering the left side by the right.
+    SubtractKeys,
+    /// `K`: the key of each left row whose key also occurs on the right.
+    IntersectKeys,
+}
+
+/// One shuffle a reduce task reads: its id, the number of reduce partitions the map side
+/// wrote, and where each map output lives.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ReduceInput {
+    #[rkyv(with = WireUsize)]
+    pub shuffle_id: usize,
+    /// Number of reduce partitions the map side wrote.
+    #[rkyv(with = WireUsize)]
+    pub num_reduce_partitions: usize,
+    /// Number of reduce tasks after adaptive coalescing, when it ran for this shuffle.
+    #[rkyv(with = Map<WireUsize>)]
+    pub coalesced_partitions: Option<usize>,
+    /// Shuffle-server URI of each map output, indexed by `map_id`; `None` is a lost output.
+    /// Empty means the executing process resolves the locations from its own tracker.
+    pub locations: Vec<Option<String>>,
 }
 
 /// Payload for one `EngineAction::ShuffleReduce` pipeline op.
 ///
 /// One payload serves every reduce task of the stage; the task's `partition_id` picks the
-/// bucket. `locations` is the only field the scheduler rewrites at dispatch.
+/// bucket. The `locations` of each input are the only fields the scheduler rewrites at
+/// dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct ShuffleReducePayload {
     pub kind: ReduceKind,
@@ -347,6 +402,8 @@ pub struct ShuffleReducePayload {
     /// Shuffle-server URI of each map output, indexed by `map_id`; `None` is a lost output.
     /// Empty means the executing process resolves the locations from its own tracker.
     pub locations: Vec<Option<String>>,
+    /// The shuffles read besides the one named by the step. A join has one, its right side.
+    pub others: Vec<ReduceInput>,
 }
 
 impl ShuffleReducePayload {

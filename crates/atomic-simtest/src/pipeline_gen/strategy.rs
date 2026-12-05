@@ -130,18 +130,22 @@ impl OpSeed {
         self.literals.iter().take(3).map(|(a, _)| *a).collect()
     }
 
+    fn join_kind(&self) -> JoinKind {
+        [
+            JoinKind::Inner,
+            JoinKind::Left,
+            JoinKind::Right,
+            JoinKind::Full,
+        ][self.small % 4]
+    }
+
     /// Every op the seed can describe on data of `kind`, valid or not.
     fn all_ops(&self, kind: Kind) -> Vec<Op> {
         let literal_rows = match kind {
             Kind::Ints => Dataset::Ints(self.int_literals()),
             Kind::Pairs => Dataset::Pairs(self.literals.clone()),
         };
-        let join_kind = [
-            JoinKind::Inner,
-            JoinKind::Left,
-            JoinKind::Right,
-            JoinKind::Full,
-        ][self.small % 4];
+        let join_kind = self.join_kind();
         let mut ops = vec![
             Op::Map(self.f),
             Op::Filter(self.pred),
@@ -171,6 +175,9 @@ impl OpSeed {
                 other: self.literals.clone(),
             },
             Op::SubtractByKeyLiteral(self.literals.iter().map(|(k, _)| *k).collect()),
+            Op::PartitionBy,
+            Op::Subtract(self.int_literals()),
+            Op::Intersect(self.int_literals()),
             Op::Keys,
             Op::Values,
             Op::PairSum,
@@ -212,7 +219,9 @@ impl Builder {
             Op::UnionSelf(_) | Op::RandomSplitRejoin { .. } => self.partitions * 2,
             Op::Coalesce(n) => self.partitions.min((*n).max(1)),
             // Reduce-side partitions come from the default parallelism, one per core.
-            Op::ReduceByKey(_) | Op::GroupFold(_) => return Some(reduce_partitions()),
+            Op::ReduceByKey(_) | Op::GroupFold(_) | Op::PartitionBy => {
+                return Some(reduce_partitions());
+            }
             _ => self.partitions,
         };
         (next <= MAX_PARTITIONS).then_some(next)
@@ -247,6 +256,10 @@ impl Builder {
                         | Op::Distinct
                         | Op::GroupFold(_)
                         | Op::Join { .. }
+                        | Op::SubtractByKeyLiteral(_)
+                        | Op::PartitionBy
+                        | Op::Subtract(_)
+                        | Op::Intersect(_)
                 );
                 self.ops.push(op);
                 true
@@ -274,6 +287,56 @@ impl Builder {
                 return;
             }
         }
+    }
+
+    /// A narrow step to run between two shuffles. It is a `_task` step in distributed mode,
+    /// so a chain of shuffles stays on workers.
+    fn push_between(&mut self, seed: &OpSeed) {
+        let ops = match self.data.kind() {
+            Kind::Ints => vec![
+                Op::Map(seed.f),
+                Op::Filter(seed.pred),
+                Op::FlatMap(seed.expand),
+                Op::KeyBy(seed.f),
+            ],
+            Kind::Pairs => vec![Op::MapValues(seed.f), Op::PairSum, Op::MapValues(seed.f)],
+        };
+        let start = usize::from(seed.pick) % ops.len();
+        for offset in 0..ops.len() {
+            if self.try_push(ops[(start + offset) % ops.len()].clone()) {
+                return;
+            }
+        }
+    }
+
+    /// A shuffle of any kind the workers reduce; `true` when one was added.
+    fn push_wide(&mut self, seed: &OpSeed) -> bool {
+        let wide = match self.data.kind() {
+            Kind::Ints => vec![
+                Op::Distinct,
+                Op::Sort,
+                Op::Subtract(seed.int_literals()),
+                Op::Intersect(seed.int_literals()),
+            ],
+            Kind::Pairs => vec![
+                Op::ReduceByKey(seed.combine),
+                Op::GroupFold(if seed.small.is_multiple_of(2) {
+                    GroupFold::Sum
+                } else {
+                    GroupFold::Count
+                }),
+                Op::Join {
+                    kind: seed.join_kind(),
+                    other: seed.literals.clone(),
+                },
+                Op::Sort,
+                Op::PartitionBy,
+                Op::SubtractByKeyLiteral(seed.literals.iter().map(|(k, _)| *k).collect()),
+                Op::Distinct,
+            ],
+        };
+        let start = usize::from(seed.pick.rotate_left(3)) % wide.len();
+        (0..wide.len()).any(|offset| self.try_push(wide[(start + offset) % wide.len()].clone()))
     }
 
     fn action(&self, seed: &ActionSeed) -> Action {
@@ -495,10 +558,41 @@ fn chained() -> impl Strategy<Value = Case> {
     )
 }
 
+/// Two to four shuffles back to back, mixing every reduce the workers run (merge, group,
+/// sort, join and cogroup, partition, set operations) with `_task` steps in between, so a
+/// reduce task continues into the next shuffle's map side.
+fn shuffle_chain() -> impl Strategy<Value = Case> {
+    (
+        source(),
+        prop::collection::vec(op_seed(), 4..=8),
+        2usize..=4,
+        action_seed(),
+    )
+        .prop_map(|(source, seeds, wanted, action)| {
+            let mut builder = Builder::new(&source);
+            let mut shuffles = 0;
+            for seed in &seeds {
+                if shuffles == wanted {
+                    break;
+                }
+                builder.push_between(seed);
+                if builder.push_wide(seed) {
+                    shuffles += 1;
+                }
+            }
+            let action = builder.action(&action);
+            Case {
+                source,
+                ops: builder.ops,
+                action,
+            }
+        })
+}
+
 /// The strategy the differential tests draw from: mostly free-form pipelines, with a
 /// share of `_task`-then-narrow ones and of chained shuffles.
 pub fn case() -> impl Strategy<Value = Case> {
-    prop_oneof![3 => general(), 1 => crossed(), 1 => chained()]
+    prop_oneof![3 => general(), 1 => crossed(), 1 => chained(), 4 => shuffle_chain()]
 }
 
 /// Every `_task` op followed by every narrow op, on one fixed multi-partition dataset.
@@ -578,6 +672,51 @@ mod tests {
             Oracle
                 .evaluate_case(&case)
                 .expect("generated case is well-typed");
+        }
+    }
+
+    #[test]
+    fn test_chains_mix() {
+        let mut runner = TestRunner::deterministic();
+        let strategy = shuffle_chain();
+        let wide = |op: &Op| {
+            matches!(
+                op,
+                Op::ReduceByKey(_)
+                    | Op::GroupFold(_)
+                    | Op::Join { .. }
+                    | Op::Sort
+                    | Op::PartitionBy
+                    | Op::SubtractByKeyLiteral(_)
+                    | Op::Distinct
+                    | Op::Subtract(_)
+                    | Op::Intersect(_)
+            )
+        };
+        let mut lengths = std::collections::BTreeSet::new();
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..400 {
+            let case = strategy.new_tree(&mut runner).expect("tree").current();
+            Oracle.evaluate_case(&case).expect("well-typed chain");
+            lengths.insert(case.ops.iter().filter(|op| wide(op)).count());
+            names.extend(case.ops.iter().filter(|op| wide(op)).map(Op::name));
+        }
+        assert!(
+            lengths.contains(&2) && lengths.contains(&3) && lengths.contains(&4),
+            "chain lengths: {lengths:?}"
+        );
+        for name in [
+            "reduce_by_key",
+            "group_fold",
+            "join",
+            "sort",
+            "partition_by",
+            "subtract_by_key_literal",
+            "distinct",
+            "subtract",
+            "intersect",
+        ] {
+            assert!(names.contains(name), "no chain used {name}: {names:?}");
         }
     }
 

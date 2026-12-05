@@ -213,6 +213,7 @@ impl ShuffleFetcher {
                             }
                         };
 
+                        super::traffic::record_decoded(data_bytes.len());
                         match Vec::<(K, V)>::decode_wire(&data_bytes) {
                             Ok(deser_data) => {
                                 shuffle_chunks.push(deser_data);
@@ -324,6 +325,7 @@ impl ShuffleFetcher {
                                 });
                             }
                         };
+                        super::traffic::record_decoded(data_bytes.len());
                         match SpilledRunIter::<K, V>::spill(&data_bytes) {
                             Ok(run) => runs.push(run),
                             Err(e) => {

@@ -6,14 +6,20 @@ use crate::rdd::flatmapper::FlatMapperRdd;
 use crate::rdd::map_partitions::{MapPartitionsPairRdd, MapPartitionsRdd};
 use crate::rdd::mapper::MapperRdd;
 use crate::rdd::partitionwise_sampled::PartitionwiseSampledRdd;
-use crate::rdd::staged::{StagedPlan, StagedRdd};
+use crate::rdd::staged::{ShuffleSource, StagedPlan, StagedRdd};
+use crate::rdd::worker_reduced::WorkerReducedRdd;
+use crate::registry::{
+    COUNT_KEYS_SUFFIX, KEY_UNIT_SUFFIX, KEYS_SUFFIX, PASSTHROUGH_SUFFIX, SAMPLE_SUFFIX,
+    SORT_SUFFIX, TASK_REGISTRY,
+};
+use atomic_data::rdd::{ShuffleReduceInput, ShuffleReduceStage};
 
 use crate::task_traits::{AggregateTask, BinaryTask, UnaryTask};
 use atomic_data::cache::StorageLevel;
 use atomic_data::dependency::Dependency;
 use atomic_data::distributed::{
-    EngineAction, ReduceKind, Step, StepKind, TaskAction, TaskRuntime, WireDecode, WireEncode,
-    WireSerde,
+    EngineAction, JoinKind, ReduceKind, Step, StepKind, TaskAction, TaskRuntime, WireDecode,
+    WireEncode, WireSerde,
 };
 use atomic_data::error::DataError;
 use atomic_data::partitioner::Partitioner;
@@ -105,6 +111,19 @@ impl<T: Clone> TypedRdd<T> {
         let id = self.context.new_rdd_id();
         let ctx = self.context.clone();
         TypedRdd::new(Arc::new(rdd_fn(id, self.rdd)), ctx)
+    }
+}
+
+impl<T: Data + Clone> TypedRdd<T> {
+    /// This RDD with `stage` as the reduce a distributed action runs on workers in place of
+    /// computing its rows on the driver. The caller guarantees both yield the same rows.
+    pub(crate) fn reduced_on_workers(self, stage: ShuffleReduceStage) -> Self {
+        Self {
+            rdd: Arc::new(WorkerReducedRdd::new(self.rdd, stage)),
+            context: self.context,
+            staged: None,
+            _marker: PhantomData,
+        }
     }
 }
 

@@ -126,6 +126,14 @@ Local mode runs them in-process; distributed mode accumulates them into a `Stage
 dispatches the whole chain as one `TaskEnvelope` per partition when an action fires. The
 closure variants (`map`, `filter`, …) run only on the driver and cannot dispatch to workers.
 
+- **Chained shuffles run on workers.** The reduce side of `reduce_by_key_task`, `group_by_key`,
+  `partition_by_named`, `sort_by_key`/`sort_by_task`, the joins and `cogroup`, `distinct`,
+  `subtract` and `intersection` runs as `ShuffleReduce` tasks, and a reduce task continues into
+  the next `_task` steps and the next shuffle's `ShuffleMap` on the same worker, so a chain of
+  registered tasks never routes intermediate rows through the driver. Closure reducers
+  (`reduce_by_key`, `combine_by_key`, an unnamed `partition_by`) stay on the driver by design.
+  Joins need `register_join!(K, V, W)` and sorts `register_sort_shuffle_map!(K, V)`.
+
 ### Registering a task
 
 ```rust

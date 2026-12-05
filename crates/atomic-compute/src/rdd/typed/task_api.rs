@@ -389,7 +389,7 @@ where
     ///
     /// Nothing is encoded here: the source is encoded when an action dispatches the plan,
     /// or when another transform first reads the result through the [`StagedRdd`] node.
-    fn stage<U>(self, op: Step) -> TypedRdd<U>
+    pub(super) fn stage<U>(self, op: Step) -> TypedRdd<U>
     where
         U: Data + Clone + WireSerde,
     {

@@ -19,9 +19,11 @@ use std::sync::{Arc, LazyLock, Weak};
 use parking_lot::Mutex;
 
 use atomic_data::data::Data;
-use atomic_data::dependency::{Dependency, reduce_side_shuffles};
+use atomic_data::dependency::{
+    DeferredInput, Dependency, ResolvedInput, ShuffleDependency, reduce_side_shuffles,
+};
 use atomic_data::distributed::{Step, WireDecode, WireSerde};
-use atomic_data::error::DataError;
+use atomic_data::error::{DataError, DataResult};
 use atomic_data::split::{Split, SplitStruct};
 
 use crate::context::Context;
@@ -48,6 +50,27 @@ trait PipelineSource: Send + Sync {
     fn has_upstream_shuffle(&self) -> bool {
         !reduce_side_shuffles(&self.base()).is_empty()
     }
+
+    /// Whether the source is the reduce side of a shuffle that workers read.
+    fn reads_on_workers(&self) -> bool;
+
+    /// The source partitions and the leading `ShuffleReduce` step of a source that
+    /// [`reads_on_workers`](Self::reads_on_workers), without running any stage.
+    fn reduce_lead(&self) -> DataResult<PipelineInput>;
+}
+
+/// The source partitions of a pipeline and the steps that run before the plan's own.
+pub(crate) type PipelineInput = (Vec<Vec<u8>>, Vec<Step>);
+
+/// The partitions and leading step of a shuffle read that workers run, or `None` when the
+/// reduce of `rdd` happens on the driver. Nothing runs here: the caller dispatches the map
+/// stage first.
+pub(crate) fn reduce_lead(rdd: &dyn RddBase) -> Option<DataResult<PipelineInput>> {
+    let stage = rdd.shuffle_reduce_stage()?;
+    let sources = (0..rdd.number_of_splits() as u64)
+        .map(|partition| partition.to_le_bytes().to_vec())
+        .collect();
+    Some(stage.step().map(|step| (sources, vec![step])))
 }
 
 struct RddSource<S: Data> {
@@ -86,6 +109,18 @@ impl<S: Data + Clone + WireSerde> PipelineSource for RddSource<S> {
     ) -> ComputeResult<Vec<Vec<u8>>> {
         context.dispatch_pipeline(self.rdd.clone(), partitions, steps)
     }
+
+    fn reads_on_workers(&self) -> bool {
+        self.rdd.shuffle_reduce_stage().is_some()
+    }
+
+    fn reduce_lead(&self) -> DataResult<PipelineInput> {
+        reduce_lead(&*self.rdd).unwrap_or_else(|| {
+            Err(DataError::Other(
+                "the source of this plan does not read a shuffle on workers".to_string(),
+            ))
+        })
+    }
 }
 
 /// Source RDD plus the steps to run over each of its partitions.
@@ -115,6 +150,20 @@ impl StagedPlan {
         }
     }
 
+    /// A plan with no step of its own over `source`: it forwards the source's partitions.
+    pub(crate) fn bare<S>(source: Arc<dyn Rdd<Item = S>>) -> Self
+    where
+        S: Data + Clone + WireSerde,
+    {
+        Self {
+            source: Arc::new(RddSource {
+                rdd: source,
+                encoded: Mutex::new(None),
+            }),
+            steps: Vec::new(),
+        }
+    }
+
     /// A new plan with `step` appended; `self` is unchanged.
     pub(crate) fn then(&self, step: Step) -> Self {
         let mut steps = self.steps.clone();
@@ -136,21 +185,88 @@ impl StagedPlan {
         })
     }
 
-    /// The plan resolved now, for a shuffle whose map stage ships the source bytes with the
-    /// steps. `None` when the source sits behind another shuffle (its bytes only exist after
-    /// that stage runs) or cannot be encoded; the shuffle then reads its parent
-    /// [`StagedRdd`], and the action reports any failure.
-    pub(crate) fn resolve_ahead(&self, context: &Arc<Context>) -> Option<ResolvedPlan> {
+    /// The input of a shuffle whose map stage runs this plan on workers, or `None` when the
+    /// plan has to run on the driver first.
+    ///
+    /// A plan over a source with no shuffle upstream is resolved now and its encoded
+    /// partitions ship with the steps. A plan over the reduce side of another shuffle that
+    /// workers read stays deferred: the scheduler resolves it once that shuffle's stage has
+    /// finished, and each map task reads its reduce partition on the worker itself. A plan
+    /// behind a shuffle the driver reduces, or one that cannot be encoded, has no worker-side
+    /// input; the shuffle then reads its parent [`StagedRdd`] and the action reports any
+    /// failure.
+    pub(crate) fn shuffle_source(&self, context: &Arc<Context>) -> Option<ShuffleSource> {
+        if self.source.reads_on_workers() {
+            return Some(ShuffleSource::Deferred(self.clone()));
+        }
         if self.source.has_upstream_shuffle() {
             return None;
         }
         match self.resolve(context) {
-            Ok(resolved) => Some(resolved),
+            Ok(resolved) => Some(ShuffleSource::Encoded {
+                partitions: resolved.source_partitions,
+                steps: resolved.steps,
+            }),
             Err(e) => {
                 log::debug!("staged source not encoded ahead of the shuffle: {e}");
                 None
             }
         }
+    }
+}
+
+/// What feeds the map stage of a shuffle whose input steps run on workers.
+pub(crate) enum ShuffleSource {
+    /// Source rows the driver encoded already, with the steps that run on them.
+    Encoded {
+        partitions: Vec<Vec<u8>>,
+        steps: Vec<Step>,
+    },
+    /// A plan over the reduce side of another shuffle, resolved when the stage dispatches.
+    Deferred(StagedPlan),
+}
+
+impl ShuffleSource {
+    /// This source with `step` appended to the steps that run before the shuffle write.
+    pub(crate) fn then(self, step: Step) -> Self {
+        match self {
+            Self::Encoded {
+                partitions,
+                mut steps,
+            } => {
+                steps.push(step);
+                Self::Encoded { partitions, steps }
+            }
+            Self::Deferred(plan) => Self::Deferred(plan.then(step)),
+        }
+    }
+
+    /// `dep` fed by this source.
+    pub(crate) fn feed(self, dep: ShuffleDependency) -> ShuffleDependency {
+        match self {
+            Self::Encoded { partitions, steps } => dep.with_staged_pipeline(partitions, steps),
+            Self::Deferred(plan) => dep.with_deferred_input(Arc::new(DeferredPlan { plan })),
+        }
+    }
+}
+
+/// A plan resolved when its shuffle's map stage dispatches.
+struct DeferredPlan {
+    plan: StagedPlan,
+}
+
+impl DeferredInput for DeferredPlan {
+    fn num_partitions(&self) -> usize {
+        self.plan.source.base().number_of_splits()
+    }
+
+    fn resolve(&self) -> DataResult<ResolvedInput> {
+        let (partitions, mut steps) = self.plan.source.reduce_lead()?;
+        steps.extend(self.plan.steps.iter().cloned());
+        Ok(ResolvedInput {
+            partitions: Arc::new(partitions),
+            steps,
+        })
     }
 }
 
@@ -184,15 +300,26 @@ fn collect_post_order(rdd: &Arc<dyn RddBase>, seen: &mut HashSet<usize>, out: &m
         return;
     }
     for dependency in rdd.get_dependencies() {
-        match dependency {
-            Dependency::OneToOne { rdd_base } | Dependency::Range { rdd_base, .. } => {
-                collect_post_order(&rdd_base, seen, out)
-            }
-            Dependency::CoalescedSplitDep { prev, .. } => collect_post_order(&prev, seen, out),
-            Dependency::Shuffle(shuffle) => collect_post_order(&shuffle.get_rdd_base(), seen, out),
-        }
+        collect_dependency(&dependency, seen, out);
     }
     out.push(rdd.get_rdd_id());
+}
+
+fn collect_dependency(dependency: &Dependency, seen: &mut HashSet<usize>, out: &mut Vec<usize>) {
+    match dependency {
+        Dependency::OneToOne { rdd_base } | Dependency::Range { rdd_base, .. } => {
+            collect_post_order(rdd_base, seen, out)
+        }
+        Dependency::CoalescedSplitDep { prev, .. } => collect_post_order(prev, seen, out),
+        // Workers compute a deferred input. Running its plan here would pull the rows of an
+        // intermediate stage through the driver, so only what lies behind the plan runs.
+        Dependency::Shuffle(shuffle) if shuffle.is_deferred() => {
+            for upstream in shuffle.get_rdd_base().get_dependencies() {
+                collect_dependency(&upstream, seen, out);
+            }
+        }
+        Dependency::Shuffle(shuffle) => collect_post_order(&shuffle.get_rdd_base(), seen, out),
+    }
 }
 
 /// RDD node for a staged pipeline; `T` is the element type after the last step.
@@ -245,6 +372,9 @@ impl<T: Data + Clone + WireSerde> StagedCore<T> {
             self.plan
                 .source
                 .dispatch(&self.context, resolved.source_partitions, resolved.steps)?;
+        if self.plan.source.has_upstream_shuffle() {
+            atomic_data::shuffle::traffic::record_decoded(raw.iter().map(Vec::len).sum());
+        }
         let parts = raw
             .iter()
             .map(|bytes| Ok(Arc::new(Vec::<T>::decode_wire(bytes)?)))

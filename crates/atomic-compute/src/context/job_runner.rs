@@ -163,11 +163,8 @@ impl Context {
     where
         T: Data + Clone + WireSerde,
     {
-        if let Some(stage) = rdd.shuffle_reduce_stage() {
-            let sources = (0..rdd.number_of_splits() as u64)
-                .map(|partition| partition.to_le_bytes().to_vec())
-                .collect();
-            return Ok((sources, vec![stage.step()?]));
+        if let Some(lead) = crate::rdd::staged::reduce_lead(&*rdd) {
+            return Ok(lead?);
         }
         Ok((self.encode_with_recovery(rdd)?, Vec::new()))
     }
@@ -218,13 +215,18 @@ impl Context {
     where
         T: Data + Clone + WireSerde,
     {
-        rdd.splits()
+        let encoded: Vec<Vec<u8>> = rdd
+            .splits()
             .iter()
             .map(|split| {
                 let items: Vec<T> = rdd.compute(split.clone())?.collect();
                 Ok(items.encode_wire()?)
             })
-            .collect()
+            .collect::<ComputeResult<_>>()?;
+        if !atomic_data::dependency::reduce_side_shuffles(&rdd.get_rdd_base()).is_empty() {
+            atomic_data::shuffle::traffic::record_encoded(encoded.iter().map(Vec::len).sum());
+        }
+        Ok(encoded)
     }
 
     /// Run all pending `ShuffleDependency` map stages and register outputs with
@@ -458,6 +460,25 @@ impl Context {
         }
     }
 
+    /// Counters of the shuffle-map stages the workers of this context ran, by shuffle id:
+    /// how many map tasks each stage has, how often one was dispatched, and how many lost
+    /// outputs were recomputed. Empty on a local context.
+    pub fn map_stage_stats(&self) -> Vec<atomic_scheduler::MapStageStats> {
+        match &self.scheduler {
+            Schedulers::Distributed(scheduler) => scheduler.map_stage_stats(),
+            Schedulers::Local(_) => Vec::new(),
+        }
+    }
+
+    /// Shuffle-server URIs that readers reported unreachable, one per lost worker. Empty on
+    /// a local context.
+    pub fn lost_map_servers(&self) -> Vec<String> {
+        match &self.scheduler {
+            Schedulers::Distributed(scheduler) => scheduler.lost_map_servers(),
+            Schedulers::Local(_) => Vec::new(),
+        }
+    }
+
     /// Report the stages of every SQL job on this context to `observer`; a no-op on a local
     /// context. See [`SqlJobObserver`](atomic_scheduler::SqlJobObserver).
     pub fn set_sql_observer(&self, observer: atomic_scheduler::SqlJobObserver) {
@@ -510,13 +531,13 @@ fn rerun_lost_map_output(
             return false;
         }
     };
-    let partition = match dep.encode_partitions() {
-        Ok(mut parts) if map_id < parts.len() => parts.swap_remove(map_id),
-        Ok(parts) => {
+    let partition = match dep.resolve_input() {
+        Ok(input) if map_id < input.partitions.len() => input.partitions[map_id].clone(),
+        Ok(input) => {
             log::error!(
                 "map-output recovery: map {map_id} out of bounds for shuffle {shuffle_id} \
                  ({} partitions)",
-                parts.len()
+                input.partitions.len()
             );
             return false;
         }

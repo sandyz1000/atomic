@@ -1,7 +1,8 @@
 use crate::rdd::rdd_val::RddVals;
+use crate::rdd::staged::ShuffleSource;
 use crate::rdd::{Rdd, RddBase};
-use crate::registry::SHUFFLE_KEY_REGISTRY;
 use crate::registry::{GROUP_SUFFIX, MERGE_SUFFIX};
+use crate::registry::{SHUFFLE_KEY_REGISTRY, TASK_REGISTRY};
 use atomic_data::aggregator::{Aggregator, CreateCombinerFn, MergeValueFn};
 use atomic_data::data::Data;
 use atomic_data::dependency::{Dependency, KeyComparator, ShuffleDependency, TypedShuffle};
@@ -162,14 +163,14 @@ where
     ///
     /// The shuffle wire type is `(K, V)` and the dispatch key is looked up for `(K, V)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_staged(
+    pub(crate) fn new_with_staged(
         id: usize,
         shuffle_id: usize,
         parent: Arc<dyn Rdd<Item = (K, V)>>,
         aggregator: Arc<Aggregator<K, V, C>>,
         part: Partitioner,
         fetcher: Arc<ShuffleFetcher>,
-        staged: Option<(Vec<Vec<u8>>, Vec<atomic_data::distributed::Step>)>,
+        staged: Option<ShuffleSource>,
         comparator: Option<atomic_data::dependency::KeyComparator<K>>,
     ) -> Self {
         Self::build(
@@ -191,14 +192,14 @@ where
     /// the dispatch key is looked up for `(K, C)` and `map_side_combined` is set so the reduce
     /// side fetches `(K, C)` and merges via `merge_combiners`.
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_staged_combined(
+    pub(crate) fn new_with_staged_combined(
         id: usize,
         shuffle_id: usize,
         parent: Arc<dyn Rdd<Item = (K, V)>>,
         aggregator: Arc<Aggregator<K, V, C>>,
         part: Partitioner,
         fetcher: Arc<ShuffleFetcher>,
-        staged: Option<(Vec<Vec<u8>>, Vec<atomic_data::distributed::Step>)>,
+        staged: Option<ShuffleSource>,
     ) -> Self {
         Self::build(
             id,
@@ -225,7 +226,7 @@ where
         aggregator: Arc<Aggregator<K, V, C>>,
         part: Partitioner,
         fetcher: Arc<ShuffleFetcher>,
-        staged: Option<(Vec<Vec<u8>>, Vec<atomic_data::distributed::Step>)>,
+        staged: Option<ShuffleSource>,
         comparator: Option<atomic_data::dependency::KeyComparator<K>>,
         shuffle_value_type_id: TypeId,
         map_side_combined: bool,
@@ -258,10 +259,9 @@ where
                 )
             });
         let dep_box = ShuffleDependency::from_typed_with_key(shuffle_dep, shuffle_key);
-        let dep_box = if let Some((src_parts, steps)) = staged {
-            dep_box.with_staged_pipeline(src_parts, steps)
-        } else {
-            dep_box
+        let dep_box = match staged {
+            Some(source) => source.feed(dep_box),
+            None => dep_box,
         };
         vals.dependencies
             .push(Dependency::Shuffle(Arc::new(dep_box)));
@@ -278,6 +278,21 @@ where
             shuffle_key,
             reduce_kind: None,
         }
+    }
+
+    /// The stage that reduces this shuffle on workers with the handler registered under
+    /// `suffix`, or `None` when the binary registered no such handler (a sort needs
+    /// `register_sort_shuffle_map!`). The caller guarantees the handler's rows equal what
+    /// the RDD it builds from this shuffle computes on the driver.
+    pub(crate) fn worker_stage(
+        &self,
+        suffix: &str,
+        kind: ReduceKind,
+    ) -> Option<ShuffleReduceStage> {
+        let key = format!("{}{suffix}", self.shuffle_key);
+        TASK_REGISTRY.contains_key(key.as_str()).then(|| {
+            ShuffleReduceStage::single(self.shuffle_id, key, kind, self.part.num_partitions())
+        })
     }
 
     /// Run this shuffle's reduce on workers as `ShuffleReduce` tasks, using `kind`.
@@ -331,13 +346,14 @@ where
         let suffix = match kind {
             ReduceKind::Merge { .. } => MERGE_SUFFIX,
             ReduceKind::Group => GROUP_SUFFIX,
+            _ => return None,
         };
-        Some(ShuffleReduceStage {
-            shuffle_id: self.shuffle_id,
-            reduce_key: format!("{}{suffix}", self.shuffle_key),
+        Some(ShuffleReduceStage::single(
+            self.shuffle_id,
+            format!("{}{suffix}", self.shuffle_key),
             kind,
-            num_reduce_partitions: self.part.num_partitions(),
-        })
+            self.part.num_partitions(),
+        ))
     }
 
     fn iterator_any(

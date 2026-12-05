@@ -15,6 +15,7 @@ pub mod shuffled;
 pub(crate) mod staged;
 pub mod typed;
 pub mod union_rdd;
+pub(crate) mod worker_reduced;
 pub mod zip;
 
 pub use crate::context::Context;

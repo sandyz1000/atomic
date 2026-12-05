@@ -42,6 +42,17 @@ const EXCLUDED: &[&str] = &[
     "reduce_partitions",
     "reduce_by_key_local",
     "map_partitions_to_pair",
+    // Plumbing shared by the shuffle and set-operation builders, `pub(super)` or
+    // `pub(crate)`, not API.
+    "cogroup_sides",
+    "joined_on_workers",
+    "reduced_on_workers",
+    "registered_set_step",
+    "shuffle_by",
+    "sort_shuffle",
+    "stage",
+    "staged_shuffle_input",
+    "subtract_by_key_shuffle",
 ];
 
 /// Known gaps: they need compiled partitioners, partition indexes, lineage or cache state

@@ -12,12 +12,14 @@ use atomic_compute::context::Context;
 use atomic_compute::rdd::TypedRdd;
 use atomic_compute::task;
 use atomic_compute::task_traits::UnaryTask;
+use atomic_data::partitioner::{CustomPartitioner, NamedPartitioner};
 use atomic_simtest::pipeline_gen::{
     Action, Case, EngineFailure, Outcome, REPLY_PREFIX, Reply, Source,
 };
 use atomic_simtest::{
     Combine, Dataset, Expand, GroupFold, IntFn, IntPredicate, JoinKind, Op, join_value,
 };
+use std::any::Any;
 use std::error::Error;
 use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,6 +30,34 @@ use std::sync::Arc;
 atomic_compute::register_sort_shuffle_map!(i64, i64);
 atomic_compute::register_shuffle_map!(i64, ());
 atomic_compute::register_shuffle_map!((i64, i64), ());
+// The two-input reduce of every join, cogroup and `subtract_by_key` the grammar produces.
+atomic_compute::register_join!(i64, i64, i64);
+
+/// Partitions an `i64` key by `key mod n`, for `partition_by_named`.
+struct PdMod {
+    n: usize,
+}
+
+impl CustomPartitioner for PdMod {
+    fn num_partitions(&self) -> usize {
+        self.n
+    }
+
+    fn get_partition_for_key(&self, key: &dyn Any) -> usize {
+        let k = key.downcast_ref::<i64>().copied().unwrap_or(0);
+        k.rem_euclid(self.n as i64) as usize
+    }
+}
+
+impl NamedPartitioner for PdMod {
+    const NAME: &'static str = "pd_mod";
+
+    fn create(n: usize) -> Self {
+        PdMod { n }
+    }
+}
+
+atomic_compute::register_partitioner!(PdMod);
 
 #[task]
 fn pd_sum(a: i64, b: i64) -> i64 {
@@ -126,6 +156,22 @@ fn int_fn_task(f: IntFn) -> impl UnaryTask<i64, i64> {
     })
 }
 
+fn key_by_fn_task(f: IntFn) -> impl UnaryTask<i64, (i64, i64)> {
+    let (kind, n) = match f {
+        IntFn::Add(n) => (0u8, n),
+        IntFn::Mul(n) => (1u8, n),
+        IntFn::Negate => (2u8, 0),
+    };
+    atomic_compute::task_fn!([kind: u8, n: i64] |x: i64| -> (i64, i64) {
+        let key = match kind {
+            0 => x.wrapping_add(n),
+            1 => x.wrapping_mul(n),
+            _ => x.wrapping_neg(),
+        };
+        (key, x)
+    })
+}
+
 fn predicate_task(p: IntPredicate) -> impl UnaryTask<i64, bool> {
     let (kind, n) = match p {
         IntPredicate::Even => (0u8, 0),
@@ -163,14 +209,6 @@ enum Live {
     Pairs(TypedRdd<(i64, i64)>),
 }
 
-fn apply_int(f: IntFn, x: i64) -> i64 {
-    match f {
-        IntFn::Add(n) => x.wrapping_add(n),
-        IntFn::Mul(n) => x.wrapping_mul(n),
-        IntFn::Negate => x.wrapping_neg(),
-    }
-}
-
 fn start(ctx: &Arc<Context>, source: &Source) -> Live {
     let slices = source.partitions.max(1);
     match &source.data {
@@ -185,10 +223,7 @@ fn step(ctx: &Arc<Context>, live: Live, op: &Op) -> Result<Live, String> {
         (Op::Map(f), Ints(r)) => Ints(r.map_task(int_fn_task(*f))),
         (Op::Filter(p), Ints(r)) => Ints(r.filter_task(predicate_task(*p))),
         (Op::FlatMap(e), Ints(r)) => Ints(r.flat_map_task(expand_task(*e))),
-        (Op::KeyBy(f), Ints(r)) => {
-            let f = *f;
-            Pairs(r.key_by(move |x| apply_int(f, *x)))
-        }
+        (Op::KeyBy(f), Ints(r)) => Pairs(r.map_task(key_by_fn_task(*f))),
         (Op::MapValues(f), Pairs(r)) => Pairs(r.map_values_task(int_fn_task(*f))),
         (Op::ReduceByKey(c), Pairs(r)) => Pairs(match c {
             Combine::Sum => r.reduce_by_key_task(PdSum),
@@ -265,6 +300,15 @@ fn step(ctx: &Arc<Context>, live: Live, op: &Op) -> Result<Live, String> {
             let keyed: Vec<(i64, i64)> = keys.iter().map(|k| (*k, 0)).collect();
             Pairs(r.subtract_by_key(ctx.parallelize_typed(keyed, 1)))
         }
+        (Op::PartitionBy, Pairs(r)) => Pairs(r.partition_by_named(PdMod { n: 3 })),
+        (Op::Subtract(rows), Ints(r)) => Ints(
+            r.subtract(ctx.parallelize_typed(rows.clone(), 2))
+                .map_err(|e| e.to_string())?,
+        ),
+        (Op::Intersect(rows), Ints(r)) => Ints(
+            r.intersection(ctx.parallelize_typed(rows.clone(), 2))
+                .map_err(|e| e.to_string())?,
+        ),
         (Op::Keys, Pairs(r)) => Ints(r.keys()),
         (Op::Values, Pairs(r)) => Ints(r.values()),
         (Op::PairSum, Pairs(r)) => Ints(r.map_task(PdPairSum)),

@@ -168,6 +168,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FileStreamSource`.
 - `StreamingContext` checkpoints record batch timing only; the type documentation says so.
 
+### Chained shuffles on workers
+
+- A shuffle whose input is the reduce side of an earlier shuffle no longer encodes that input
+  on the driver. `ShuffleDependency` takes a `ShuffleInput`: the parent RDD, rows the driver
+  encoded, or a `DeferredInput` that the scheduler resolves when the stage dispatches. The map
+  tasks of stage `k + 1` are `ShuffleReduce(k)`, the `_task` steps in between and `ShuffleMap(k + 1)`,
+  one task per reduce partition of `k`, so every stage of a chain of registered tasks runs on
+  workers and only the final action's result returns to the driver.
+- Reduce kinds that run on workers, in addition to merge and group: passthrough
+  (`partition_by_named`), sort (`sort_by_key`, `sort_by_task`, `repartition_and_sort`, with
+  `register_sort_shuffle_map!`), the two-input join (`join`, `left_outer_join`,
+  `right_outer_join`, `full_outer_join`, `cogroup`, `subtract_by_key`, with the new
+  `register_join!(K, V, W)`), and the keyed set operations (`distinct`, `subtract`,
+  `intersection`, with `register_shuffle_map!(T, ())`). `count_by_value` counts each partition
+  on its worker. Closure reducers (`reduce_by_key`, `combine_by_key`, an unnamed
+  `partition_by`, the closure `sort_by`) stay on the driver.
+- Wire schema 6. `ShuffleReducePayload` carries the extra inputs of a join (`others`);
+  `ReduceKind` gains `Passthrough`, `Sort`, `Keys` and `Join(JoinKind)`. The golden bytes in
+  `crates/atomic-data/tests/wire_golden.rs` were regenerated for the new layout.
+- A sort samples its keys on the workers when a `_task` pipeline or an earlier shuffle feeds
+  it; only the sampled keys reach the driver.
+- A map task that reads a lost output of an earlier shuffle no longer fails its stage. The
+  scheduler reruns the lost map tasks from the recipe it recorded for that shuffle, which
+  repeats down the chain when those tasks read lost outputs too, then runs the reader again.
+  A lost output reruns once however many readers failed on it.
+  `Context::map_stage_stats()` and `lost_map_servers()` report tasks, dispatches and reruns.
+- `atomic_data::shuffle::traffic` counts the bytes of shuffle data a process decodes and
+  encodes. A job whose shuffles all run on workers leaves both counters at zero on the driver.
+- `partition_by` and `partition_by_named` keep every row; they merged rows with equal keys
+  before.
+- `subtract_by_key` requires `V: WireSerde`.
+
 ### Distributed SQL
 
 - `AtomicSqlContext::sql_distributed` runs a query as stages of tasks on the workers of a

@@ -18,25 +18,72 @@ shuffle boundary into a map stage and a reduce stage.
 ## Distributed flow
 
 ```text
-1. Driver detects a ShuffleDependency in the RDD DAG.
-2. Driver encodes each parent partition as rkyv-encoded (K, V) bytes.
-3. Driver sends one ShuffleMap task per input partition to the workers, after any
-   staged steps that precede the shuffle.
-4. Worker: decode (K, V) → partition by key → write buckets to the shuffle cache.
+1. Driver detects every ShuffleDependency in the RDD DAG and dispatches the stages map
+   side first.
+2. For each stage the driver builds the map tasks' input. A source the driver owns
+   (parallelize, closures) is encoded as rkyv (K, V) bytes. The reduce side of an earlier
+   shuffle is not encoded: each map task's input is its reduce partition number.
+3. Driver sends one task per input partition: the staged steps, then ShuffleMap.
+4. Worker: [ShuffleReduce] → staged steps → decode (K, V) → partition by key → write
+   buckets to the shuffle cache.
 5. Worker returns its shuffle server address in the task result.
 6. Driver registers the addresses with the MapOutputTracker.
-7. Driver runs the reduce stage: ShuffledRdd::compute → ShuffleFetcher reads
-   each bucket over HTTP and merges them through the Aggregator.
+7. The reduce stage is one ShuffleReduce task per reduce partition. The scheduler binds the
+   map output locations into each task when it dispatches it. The worker fetches its bucket
+   from every map output through its own ShuffleFetcher and applies the registered reduce.
 ```
 
 Shuffle data is stored in the worker's in-memory shuffle cache and served by a
-per-worker HTTP server. The map side runs on workers. The reduce side runs where
-`ShuffledRdd::compute` runs, which is the driver: it pulls the buckets from each map
-worker and merges them in the driver process. There is no direct worker-to-worker
-push, and workers do not run a reduce task. With an auth token configured, the shuffle
-server requires `Authorization: Bearer <token>`; with TLS configured, the server requires a
-client certificate and fetches use `https`, and a fetch from an `http://` peer is refused.
-The map-output lookup is secured the same way.
+per-worker HTTP server. A reduce task that a worker runs pulls its buckets from the other
+workers over their shuffle servers; there is no push. With an auth token configured, the
+shuffle server requires `Authorization: Bearer <token>`; with TLS configured, the server
+requires a client certificate and fetches use `https`, and a fetch from an `http://` peer is
+refused. The map-output lookup is secured the same way.
+
+## Reduce kinds on workers
+
+The registered reduce of a shuffle is selected by `ReduceKind` in the `ShuffleReduce` step
+and run by a handler in the task registry, so it is part of the registry fingerprint.
+
+| Kind | Operations | Registration |
+|---|---|---|
+| `Merge` | `reduce_by_key_task`, `fold_by_key_task`, `aggregate_by_key_task` (map-side combined form) | `register_shuffle_map!(K, V)` |
+| `Group` | `group_by_key`, `group_by_key_n` | `register_shuffle_map!(K, V)` |
+| `Passthrough` | `partition_by_named` | `register_shuffle_map!(K, V)` |
+| `Sort` | `sort_by_key`, `sort_by_task`, `repartition_and_sort` | `register_sort_shuffle_map!(K, V)` |
+| `Keys` | `distinct` | `register_shuffle_map!(T, ())` |
+| `Join` | `join`, `left_outer_join`, `right_outer_join`, `full_outer_join`, `cogroup`, `subtract_by_key` | `register_join!(K, V, W)` |
+| `Join` (set kinds) | `subtract`, `intersection` | `register_shuffle_map!(T, ())` |
+
+A join task carries two inputs: the left shuffle in the payload's own fields and the right
+shuffle in `others`. Both sides are hash-partitioned alike, so task `r` reads bucket `r` of
+each and combines the values key by key.
+
+Everything else reduces on the driver, in `ShuffledRdd::compute`: closure reducers
+(`reduce_by_key`, `combine_by_key`, `aggregate_by_key` with closures), an unnamed
+`partition_by`, the closure `sort_by`, joins of a type pair without `register_join!`, and
+reducers whose registered task carries bound parameters. A closure cannot be shipped, so these
+are on the driver by design.
+
+## Chained shuffles
+
+A shuffle whose input is the reduce side of an earlier shuffle, possibly through `_task`
+steps, has a deferred input: `ShuffleDependency` holds a plan instead of encoded rows, and the
+scheduler resolves it when it dispatches the stage, after the earlier stage has finished. The
+map tasks of the later stage are `ShuffleReduce(k)`, the `_task` steps in between, and
+`ShuffleMap(k + 1)`, one per reduce partition of `k`. They run on any worker, which fetches
+the buckets it needs from the others. The rows of the intermediate stages never reach the
+driver. Source rows the driver owns are still encoded on the driver, and a closure transform
+between two shuffles puts that hop back on the driver.
+
+`atomic_data::shuffle::traffic::snapshot()` counts the bytes of shuffle data a process
+decodes and encodes. On the driver of a chain that stays on workers both counters stay at
+zero; `tests/test_chain_cluster.rs` asserts it for a chain of three `reduce_by_key_task` shuffles and for a merge, join and sort chain.
+
+A sort needs the key distribution before its map stage runs, so it samples up to 20 keys per
+partition first. When a `_task` pipeline or an earlier shuffle feeds it, the workers sample
+and return only those keys (`sampled` in the traffic counters); otherwise the driver reads
+the partitions' heads.
 
 Fetches reuse HTTP/1.1 keep-alive connections. A connection whose response was read
 completely goes back to a process-wide pool keyed by server, up to 64 idle per server and
@@ -72,11 +119,12 @@ shuffle cache serves a partition's slice with a ranged read, so the reduce
 client is unchanged.
 
 When the key type is `Ord` (for example through `sort_by_key`), the map side
-writes sorted runs and the reduce side does a k-way sort-merge instead of
+writes sorted runs and the reduce side sorts or k-way merges them instead of
 building a hash map. For distributed sort, register the sorted handler with
 `register_sort_shuffle_map!(K, V)`; the partitioner is shipped to workers as a
 serializable spec, so workers partition with the RDD's real partitioner and the
-output is globally ordered.
+output is globally ordered. The same registration adds the sort reduce, so each
+range partition is also sorted on the worker that reduces it.
 
 ## Adaptive coalescing
 
@@ -87,12 +135,22 @@ and `ShuffledRdd` uses it when computing the reduce stage.
 
 ## Fault recovery
 
-A reduce task that cannot fetch a bucket from a dead worker surfaces a
-`FetchFailed` error for that map id. The scheduler invalidates that map output, marks the
-producing map stage failed, and recomputes only the lost partition on a live worker.
+A reduce task that cannot fetch a bucket from a dead worker reports `FetchFailed` for that
+map id. A reduce task of the final stage reaches the scheduler's event loop, which
+invalidates the map output, marks the producing map stage failed, and recomputes only the
+lost partition on a live worker. A map task that starts with a `ShuffleReduce` (the later
+stage of a chain) is handled inside the scheduler: it reruns every map output the dead server
+held for the shuffle it was reading, from the recipe (steps and sources) recorded when that
+stage was dispatched, then runs the reader again with fresh locations. A rerun task reads a
+still earlier shuffle, so a lost output there is recovered the same way, down to the first
+shuffle. A lost output reruns once however many readers failed on it, and a stage does not
+restart as a whole. `Context::map_stage_stats()` reports, for each shuffle, its map tasks,
+dispatches, recovered outputs and stage restarts.
+
 When a heartbeat detects a worker death, the scheduler proactively unregisters every
 map output that worker held, so the next reduce attempt recomputes from lineage
 rather than retrying a dead address. Each map partition has one failure budget,
 `max_task_failures`, shared by task retries and stage resubmits. A partition that spends
-it fails the stage with `MaxTaskFailures`. If no live worker can recompute a lost
-partition, the job fails with `JobAborted`.
+it fails the stage with `MaxTaskFailures`. A reader that keeps losing outputs gives up
+after eight recoveries. If no live worker can recompute a lost partition, the job fails with
+`JobAborted`.

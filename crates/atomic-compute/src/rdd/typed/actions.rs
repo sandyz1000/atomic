@@ -320,12 +320,33 @@ impl<T: Data + Clone> TypedRdd<T> {
 
     /// Count the number of occurrences of each unique value.
     ///
-    /// Each partition's counts are folded in one at a time (bounded memory), then merged.
+    /// When the binary registered `register_shuffle_map!(T, ())`, each partition is counted
+    /// on the worker that holds it and the driver merges one row per distinct value of every
+    /// partition. Otherwise each partition's elements reach the driver, which folds their
+    /// counts in one at a time (bounded memory), then merges.
     pub fn count_by_value(&self) -> Result<std::collections::HashMap<T, u64>, DataError>
     where
         T: Eq + std::hash::Hash + Clone + WireSerde,
     {
         use std::collections::HashMap;
+
+        if let Some(step) = Self::registered_set_step(COUNT_KEYS_SUFFIX) {
+            let (source, mut steps) = self.resolve_pipeline()?;
+            steps.push(step);
+            let partials = self
+                .context
+                .dispatch_pipeline(self.rdd.clone(), source, steps)
+                .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
+            let mut counts: HashMap<T, u64> = HashMap::new();
+            for bytes in partials {
+                let rows = Vec::<(T, u64)>::decode_wire(&bytes)
+                    .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
+                for (value, n) in rows {
+                    *counts.entry(value).or_insert(0) += n;
+                }
+            }
+            return Ok(counts);
+        }
 
         self.reduce_partitions(HashMap::new(), |mut acc: HashMap<T, u64>, part| {
             for item in part {

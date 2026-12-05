@@ -16,6 +16,7 @@
 //! other subsystem's registry end to end.
 
 pub mod combine;
+pub mod join;
 pub mod partitioner;
 pub mod reduce;
 pub mod shuffle;
@@ -25,11 +26,15 @@ pub use combine::{
     COMBINE_KEY_REGISTRY, CombineKeyEntry, combine_handler, combine_handler_registered,
     combine_lift_handler,
 };
+pub use join::{JOIN_KEY_REGISTRY, JoinKeyEntry, join_handler_registered, reduce_join_handler};
 pub use partitioner::{
     PARTITIONER_REGISTRY, PartitionerEntry, PartitionerFactoryFn, lookup_partitioner,
 };
 pub use reduce::{
-    GROUP_SUFFIX, MERGE_SUFFIX, ShuffleReduceCtx, reduce_group_handler, reduce_merge_handler,
+    COUNT_KEYS_SUFFIX, GROUP_SUFFIX, KEY_UNIT_SUFFIX, KEYS_SUFFIX, MERGE_SUFFIX,
+    PASSTHROUGH_SUFFIX, SAMPLE_SUFFIX, SORT_SUFFIX, ShuffleReduceCtx, count_keys_handler,
+    key_unit_handler, reduce_group_handler, reduce_keys_handler, reduce_merge_handler,
+    reduce_passthrough_handler, reduce_sort_handler, sort_sample_handler,
 };
 pub use shuffle::{
     HashShuffleWriter, SHUFFLE_KEY_REGISTRY, ShuffleKeyEntry, ShuffleWriteCtx, SortShuffleWriter,

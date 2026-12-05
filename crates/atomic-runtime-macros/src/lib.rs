@@ -44,6 +44,11 @@ pub fn register_sort_shuffle_map(input: TokenStream) -> TokenStream {
 }
 
 #[proc_macro]
+pub fn register_join(input: TokenStream) -> TokenStream {
+    register::join::expand(input)
+}
+
+#[proc_macro]
 pub fn register_combine(input: TokenStream) -> TokenStream {
     register::combine_by_key::expand(input)
 }

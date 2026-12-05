@@ -249,6 +249,12 @@ pub enum Op {
     },
     /// `Pairs -> Pairs`, dropping rows whose key is in the list.
     SubtractByKeyLiteral(Vec<i64>),
+    /// `Pairs -> Pairs`, the same rows after a shuffle that repartitions them by key.
+    PartitionBy,
+    /// `Ints -> Ints`, dropping the elements that appear in the literal list.
+    Subtract(Vec<i64>),
+    /// `Ints -> Ints`, keeping only the elements that appear in the literal list.
+    Intersect(Vec<i64>),
     /// `Pairs -> Ints`, the keys.
     Keys,
     /// `Pairs -> Ints`, the values.
@@ -282,6 +288,9 @@ impl Op {
             Self::GroupFold(_) => "group_fold",
             Self::Join { .. } => "join",
             Self::SubtractByKeyLiteral(_) => "subtract_by_key_literal",
+            Self::PartitionBy => "partition_by",
+            Self::Subtract(_) => "subtract",
+            Self::Intersect(_) => "intersect",
             Self::Keys => "keys",
             Self::Values => "values",
             Self::PairSum => "pair_sum",
@@ -327,7 +336,11 @@ impl Op {
             (Self::UnionSelf(_), k) => Some((k, keep_exact)),
             (Self::CartesianLiteral(_), Ints) => Some((Pairs, Order::Unordered)),
             (Self::ZipWithIndex, Ints) if order == Order::Exact => Some((Pairs, Order::Exact)),
-            (Self::SubtractByKeyLiteral(_), Pairs) => Some((Pairs, order)),
+            // A shuffle reads the rows back in no promised order.
+            (Self::SubtractByKeyLiteral(_) | Self::PartitionBy, Pairs) => {
+                Some((Pairs, Order::Unordered))
+            }
+            (Self::Subtract(_) | Self::Intersect(_), Ints) => Some((Ints, Order::Unordered)),
             (Self::Keys, Pairs) => {
                 let order = if order == Order::ByKey {
                     Order::Sorted
@@ -536,6 +549,13 @@ fn apply(index: usize, op: &Op, data: Dataset) -> Result<Dataset, OracleError> {
                 .filter(|(k, _)| !keys.contains(k))
                 .collect(),
         )),
+        (Op::PartitionBy, Dataset::Pairs(rows)) => Ok(Dataset::Pairs(rows)),
+        (Op::Subtract(drop), Dataset::Ints(xs)) => Ok(Dataset::Ints(
+            xs.into_iter().filter(|x| !drop.contains(x)).collect(),
+        )),
+        (Op::Intersect(keep), Dataset::Ints(xs)) => Ok(Dataset::Ints(
+            xs.into_iter().filter(|x| keep.contains(x)).collect(),
+        )),
         (Op::Keys, Dataset::Pairs(rows)) => {
             Ok(Dataset::Ints(rows.into_iter().map(|(k, _)| k).collect()))
         }
@@ -552,6 +572,8 @@ fn apply(index: usize, op: &Op, data: Dataset) -> Result<Dataset, OracleError> {
             | Op::KeyBy(_)
             | Op::ZipSelf(_)
             | Op::CartesianLiteral(_)
+            | Op::Subtract(_)
+            | Op::Intersect(_)
             | Op::ZipWithIndex,
             found,
         ) => Err(mismatch("ints", &found)),
@@ -561,6 +583,7 @@ fn apply(index: usize, op: &Op, data: Dataset) -> Result<Dataset, OracleError> {
             | Op::GroupFold(_)
             | Op::Join { .. }
             | Op::SubtractByKeyLiteral(_)
+            | Op::PartitionBy
             | Op::Keys
             | Op::Values
             | Op::PairSum,

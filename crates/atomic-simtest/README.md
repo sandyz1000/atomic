@@ -79,7 +79,11 @@ A failure prints the shrunk case and `ATOMIC_SIM_SEED=<n>`; set that variable to
 
 Sources have up to 16 partitions and reduce sides one per core, so shuffle stages usually hold
 more tasks than a worker has slots and the scheduler has to queue. A share of the cases chain two
-shuffles (`chained()` in `pipeline_gen/strategy.rs`), and `reduce_task` and `coalesce` after a
+shuffles (`chained()` in `pipeline_gen/strategy.rs`). Another share (`shuffle_chain()`) chains
+two to four shuffles that mix every reduce the workers run (merge, group, sort, join and
+cogroup, `partition_by_named`, `distinct`, `subtract`, `intersection`, `subtract_by_key`),
+with `_task` steps between them, so a reduce task continues into the next shuffle's map side.
+`reduce_task` and `coalesce` after a
 shuffle are generated like any other op. The one op pair the generator still keeps off a
 shuffle output is `zip` and `random_split`, which pair two reads of the same RDD by position: a
 shuffle output has no stable row order between two reads.

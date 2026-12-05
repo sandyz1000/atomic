@@ -7,6 +7,7 @@ pub mod manager;
 pub mod map_output;
 pub(crate) mod map_output_server;
 pub(crate) mod map_output_slots;
+pub mod traffic;
 
 use http_body_util::Full;
 use hyper::body::Bytes;

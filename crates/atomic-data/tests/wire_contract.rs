@@ -7,8 +7,8 @@ use atomic_data::distributed::{
     EngineAction, FetchFailedInfo, PlatformField, PlatformInfo, ReduceKind, ResultStatus,
     ShuffleReducePayload, SqlFailure, SqlFailureKind, SqlStageInputRef, SqlStagePayload,
     SqlTaskLimits, StepKind, TaskEnvelope, TaskResultEnvelope, TaskRuntime, WIRE_SCHEMA_V2,
-    WIRE_SCHEMA_V3, WIRE_SCHEMA_V4, WIRE_SCHEMA_V5, WIRE_SCHEMA_VERSION, WireDecode, WireEncode,
-    WorkerCapabilities,
+    WIRE_SCHEMA_V3, WIRE_SCHEMA_V4, WIRE_SCHEMA_V5, WIRE_SCHEMA_V6, WIRE_SCHEMA_VERSION,
+    WireDecode, WireEncode, WorkerCapabilities,
 };
 use atomic_data::error::DataError;
 use atomic_data::partitioner::{Partitioner, PartitionerSchema};
@@ -52,7 +52,13 @@ fn test_caps_version_checked() {
 
 #[test]
 fn test_old_schema_rejected() {
-    for old in [1, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3, WIRE_SCHEMA_V4] {
+    for old in [
+        1,
+        WIRE_SCHEMA_V2,
+        WIRE_SCHEMA_V3,
+        WIRE_SCHEMA_V4,
+        WIRE_SCHEMA_V5,
+    ] {
         let mut task = envelope();
         task.version = old;
         let bytes = task.encode_wire().expect("encode");
@@ -67,9 +73,9 @@ fn test_old_schema_rejected() {
 }
 
 #[test]
-fn test_current_schema_v5() {
-    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V5);
-    assert_eq!(envelope().version, 5);
+fn test_current_schema_v6() {
+    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V6);
+    assert_eq!(envelope().version, 6);
 }
 
 #[test]
@@ -82,6 +88,7 @@ fn test_reduce_step_roundtrip() {
         num_reduce_partitions: 8,
         coalesced_partitions: Some(3),
         locations: vec![Some("http://10.0.0.1:9000".into()), None],
+        others: Vec::new(),
     };
     let step = payload.clone().into_step(7, "K::V::reduce_merge").unwrap();
     let task = TaskEnvelope::new(1, 2, 3, 0, 4, "t".into(), vec![step], vec![]);
@@ -101,6 +108,48 @@ fn test_reduce_step_roundtrip() {
         ShuffleReducePayload::decode_wire(&decoded.steps[0].payload).unwrap(),
         payload
     );
+}
+
+#[test]
+fn test_join_step_roundtrip() {
+    use atomic_data::distributed::{JoinKind, ReduceInput};
+    let kinds = [
+        ReduceKind::Group,
+        ReduceKind::Passthrough,
+        ReduceKind::Keys,
+        ReduceKind::Sort {
+            ascending: true,
+            values_only: false,
+        },
+        ReduceKind::Join(JoinKind::CoGroup),
+        ReduceKind::Join(JoinKind::FullOuter),
+        ReduceKind::Join(JoinKind::SubtractRows),
+        ReduceKind::Join(JoinKind::IntersectKeys),
+    ];
+    for kind in kinds {
+        let payload = ShuffleReducePayload {
+            kind,
+            num_reduce_partitions: 6,
+            coalesced_partitions: None,
+            locations: vec![Some("http://10.0.0.1:9000".into())],
+            others: vec![ReduceInput {
+                shuffle_id: 9,
+                num_reduce_partitions: 6,
+                coalesced_partitions: Some(2),
+                locations: vec![None, Some("http://10.0.0.2:9000".into())],
+            }],
+        };
+        let step = payload
+            .clone()
+            .into_step(4, "K::V::W::reduce_join")
+            .unwrap();
+        let task = TaskEnvelope::new(1, 2, 3, 0, 4, "t".into(), vec![step], vec![]);
+        let decoded = TaskEnvelope::decode_wire(&task.encode_wire().unwrap()).unwrap();
+        assert_eq!(
+            ShuffleReducePayload::decode_wire(&decoded.steps[0].payload).unwrap(),
+            payload
+        );
+    }
 }
 
 #[test]

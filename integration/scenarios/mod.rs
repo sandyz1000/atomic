@@ -12,6 +12,9 @@ use std::error::Error;
 use std::sync::Arc;
 
 mod cache_locality;
+mod chain_kill;
+mod chain_mixed;
+mod chained_shuffles;
 mod combine_aggregate_by_key;
 mod combine_reduce_by_key;
 mod distributed_state;
@@ -49,6 +52,9 @@ pub enum Scenario {
     WideChain,
     SlowReduce,
     PanicTask,
+    ChainTraffic,
+    ChainKill,
+    ChainMixed,
     SqlCluster,
     UnpacedLoad,
 }
@@ -72,6 +78,9 @@ pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>>
         Scenario::WideChain => reduce_stage::run_wide_chain(ctx),
         Scenario::SlowReduce => reduce_stage::run_slow_reduce(ctx),
         Scenario::PanicTask => reduce_stage::run_panic_task(ctx),
+        Scenario::ChainTraffic => chained_shuffles::run_chain_traffic(ctx),
+        Scenario::ChainKill => chain_kill::run_driver(ctx),
+        Scenario::ChainMixed => chain_mixed::run_driver(ctx),
         Scenario::SqlCluster => sql_cluster::run_driver(ctx),
         Scenario::UnpacedLoad => unpaced_load::run_driver(ctx),
     }

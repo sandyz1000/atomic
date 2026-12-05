@@ -16,7 +16,9 @@ started with `--worker` (or the `atomic-worker` binary) that receive `TaskEnvelo
 |---|---|---|
 | RDD `_task` transforms (`map_task`, `filter_task`, `flat_map_task`, `map_partitions_task`) | The registered task steps, one `TaskEnvelope` per partition | Producing and encoding the source partitions; decoding results |
 | Closure transforms (`map`, `filter`, `map_partitions`, ...) | Nothing | The closure, inside RDD `compute` |
-| Shuffle ops (`reduce_by_key`, `group_by_key`, `aggregate_by_key_task`, `join`, `cogroup`, `sort_by_key`) | Map side: the preceding steps, then partitioning and writing buckets to the worker's shuffle cache | Reduce side: fetching buckets over HTTP and merging them with the aggregator |
+| Shuffle ops with a registered reduce (`reduce_by_key_task`, `fold_by_key_task`, `group_by_key`, `partition_by_named`, `sort_by_key`, `sort_by_task`, `join` and the other joins, `cogroup`, `subtract_by_key`, `distinct`, `subtract`, `intersection`) | Map side: the preceding steps, then partitioning and writing buckets to the worker's shuffle cache. Reduce side: one `ShuffleReduce` task per partition, which continues into the next `_task` steps and the next shuffle's map side on the same worker | Control messages and the final action's result |
+| Shuffle ops with a closure reducer (`reduce_by_key`, `combine_by_key`, an unnamed `partition_by`, closure `sort_by`) | Map side: the preceding steps, then partitioning and writing buckets | Reduce side: fetching buckets over HTTP and merging them with the closure, in `ShuffledRdd::compute` |
+| `count_by_value` | Counting each partition's elements, with `register_shuffle_map!(T, ())` | Merging one row per distinct element of every partition |
 | Actions with a task (`reduce_task`, `fold_task`, `for_each_task`, builtin `max`/`min`) | The per-partition reduction | Combining per-partition results |
 | Actions without a task (`collect`, `count`, `take`, `first`, `top`, closure `reduce`, `for_each`) | The preceding `_task` steps | Receiving every partition's bytes; counting, taking and closure bodies |
 | SQL, `sql_distributed` (`atomic-sql`) | Stage tasks: file scans, filters, partial aggregates, joins, sorts, windows; the final stage | Parsing, planning, stage splitting and plan serialization; receiving the final rows |
@@ -54,19 +56,43 @@ workers.
 
 ## Shuffle operations
 
-The driver runs each pending shuffle-map stage first: it dispatches the steps that
-precede the shuffle plus a `ShuffleMap` step to workers. Each worker partitions its
-output by key and keeps the buckets in its shuffle cache. The driver's
-`MapOutputTracker` records which worker holds which bucket.
+The driver runs each pending shuffle-map stage first, map side first: it dispatches the
+steps that precede the shuffle plus a `ShuffleMap` step to workers. Each worker partitions
+its output by key and keeps the buckets in its shuffle cache. The driver's `MapOutputTracker`
+records which worker holds which bucket.
 
-The reduce side is `ShuffledRdd::compute`. It runs in the process that computes the
-reduce partition, which is the driver: `ShuffleFetcher` pulls the buckets from each
-worker over HTTP and merges them with the aggregator, including a registered merge
-task's `call` for `reduce_by_key_task`. A `_task` transform after the shuffle then
-runs on workers over the partitions the driver encoded from that merged output.
+The reduce side runs where the registered reduce is: on workers, as one `ShuffleReduce` task
+per reduce partition, for every operation whose reduce is a registered task. The
+[Shuffle](/architecture/shuffle/) page lists the kinds and what each needs registered:
+merge (`reduce_by_key_task`, `fold_by_key_task`, `aggregate_by_key_task` in its map-side
+combined form), group (`group_by_key`), passthrough (`partition_by_named`), sort
+(`sort_by_key`, `sort_by_task`, `repartition_and_sort`, with `register_sort_shuffle_map!`),
+the two-input join (`join`, `left_outer_join`, `right_outer_join`, `full_outer_join`,
+`cogroup`, `subtract_by_key`, with `register_join!`), distinct keys (`distinct`) and the set
+operations (`subtract`, `intersection`). A reduce task fetches its buckets from every map
+output through its own `ShuffleFetcher`. The scheduler binds the map output locations when it
+dispatches the task, and a lost output fails the task with `FetchFailed`; the scheduler
+reruns only the lost map tasks and then the reader.
 
-`sort_by_key` samples keys with a job, builds a range partitioner, shuffles, and sorts
-each partition after the merge. See [Shuffle](/architecture/shuffle/).
+A reduce task continues into the steps that follow: further `_task` steps and the
+`ShuffleMap` of the next shuffle. A chain of registered tasks and shuffles therefore runs on
+workers from the first shuffle to the action, and the driver handles control messages and
+the final result only. Source rows from `parallelize_typed` or a closure transform are still
+encoded on the driver.
+
+Four things stay on the driver, because a closure cannot be shipped or a handler is not
+registered:
+
+- A closure reducer (`reduce_by_key`, `combine_by_key`, `aggregate_by_key` with closures,
+  `repartition_shuffle`) reduces in `ShuffledRdd::compute`. A `_task` transform after it
+  runs on workers over the partitions the driver encoded from the merged output.
+- A join of a type pair without `register_join!`, a sort without
+  `register_sort_shuffle_map!`, and a reducer whose registered task has bound parameters.
+- An unnamed `partition_by` (its partitioner is a closure) and the closure `sort_by`.
+- A closure transform between two shuffles: its rows are computed on the driver.
+
+`sort_by_key` samples keys first: on workers when a `_task` pipeline or an earlier shuffle
+feeds it, otherwise on the driver. It builds a range partitioner from the sample and shuffles.
 
 ## Actions
 
@@ -180,9 +206,11 @@ distributed `Context`; every other source reads on the driver. See
 
 The per-edge `send` function and the vertex program are registered tasks and run on
 workers. Each superstep then collects the merged messages to the driver
-(`collect`), re-parallelizes them, joins them with the vertices (a shuffle whose
-reduce side runs on the driver), and collects the new vertex set to the driver. The
-message merge is a `reduce_by_key_task`, so its reduce side runs on the driver.
+(`collect`), re-parallelizes them, joins them with the vertices, and collects the new
+vertex set to the driver. The message merge is a `reduce_by_key_task` and the join
+shuffles by key; where each reduce runs follows the rules in
+[Shuffle operations](#shuffle-operations), and each superstep's source rows are encoded on
+the driver.
 
 `map_vertices`, `map_edges` and `triplets` are closure transforms on the driver.
 Triangle count collects every vertex and edge to the driver and builds the neighbor

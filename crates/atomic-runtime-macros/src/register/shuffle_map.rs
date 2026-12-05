@@ -6,9 +6,9 @@ use syn::parse_macro_input;
 
 use super::KvPair;
 
-/// The reduce-side handlers for `(K, V)`: merge and group, keyed by the shuffle's dispatch
-/// key plus a suffix. A driver embeds `<key>::reduce_merge` or `<key>::reduce_group` in a
-/// `ShuffleReduce` step; the worker runs the handler registered here.
+/// The reduce-side handlers for `(K, V)`: merge, group, passthrough and distinct keys, keyed by
+/// the shuffle's dispatch key plus a suffix. A driver embeds `<key>::reduce_merge` (and so on)
+/// in a `ShuffleReduce` step; the worker runs the handler registered here.
 pub(super) fn reduce_tokens(k: &Type, v: &Type) -> TokenStream2 {
     quote! {
         ::atomic_compute::__macro_support::inventory::submit!(
@@ -25,6 +25,60 @@ pub(super) fn reduce_tokens(k: &Type, v: &Type) -> TokenStream2 {
                 handler: ::atomic_compute::__macro_support::reduce_group_handler::<#k, #v>,
             }
         );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::reduce_passthrough"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::reduce_passthrough_handler::<#k, #v>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::reduce_keys"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::reduce_keys_handler::<#k, #v>,
+            }
+        );
+    }
+}
+
+/// Whether `ty` is the unit type `()`, the value type of a set-like shuffle.
+fn is_unit(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(tuple) if tuple.elems.is_empty())
+}
+
+/// The steps that let `distinct`, `subtract`, `intersection` and `count_by_value` run on
+/// workers for elements of type `K`: pairing each element with `()`, counting elements, and
+/// the two-input reduce over `(K, ())` sides.
+fn set_op_tokens(k: &Type) -> TokenStream2 {
+    quote! {
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::()@", module_path!(), "::key_unit"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::key_unit_handler::<#k>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::()@", module_path!(), "::count_keys"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::count_keys_handler::<#k>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::()::()@", module_path!(), "::reduce_join"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::reduce_join_handler::<#k, (), ()>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::JoinKeyEntry {
+                type_id: || ::std::any::TypeId::of::<(#k, (), ())>(),
+                key: concat!(stringify!(#k), "::()::()@", module_path!(), "::reduce_join"),
+            }
+        );
     }
 }
 
@@ -38,8 +92,14 @@ pub(super) fn reduce_tokens(k: &Type, v: &Type) -> TokenStream2 {
 /// shuffle-specific registry/ABI.
 fn shuffle_map_tokens(k: &Type, v: &Type) -> TokenStream2 {
     let reduce = reduce_tokens(k, v);
+    let set_ops = if is_unit(v) {
+        set_op_tokens(k)
+    } else {
+        TokenStream2::new()
+    };
     quote! {
         #reduce
+        #set_ops
         ::atomic_compute::__macro_support::inventory::submit!(
             ::atomic_compute::__macro_support::TaskEntry {
                 task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!()),
@@ -102,6 +162,20 @@ pub(crate) fn expand_sort(input: TokenStream) -> TokenStream {
                 task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::sorted"),
                 body_hash: 0,
                 handler: ::atomic_compute::__macro_support::sort_shuffle_map_handler::<#k, #v>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::reduce_sort"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::reduce_sort_handler::<#k, #v>,
+            }
+        );
+        ::atomic_compute::__macro_support::inventory::submit!(
+            ::atomic_compute::__macro_support::TaskEntry {
+                task_name: concat!(stringify!(#k), "::", stringify!(#v), "@", module_path!(), "::sort_sample"),
+                body_hash: 0,
+                handler: ::atomic_compute::__macro_support::sort_sample_handler::<#k, #v>,
             }
         );
     })

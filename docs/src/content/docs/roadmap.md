@@ -31,7 +31,8 @@ Capabilities that may be built. None is committed.
   `sql_distributed`. Candidates: RDD-backed and cached tables on workers, user-defined
   functions by name, broadcast join promotion, per-job shuffle cleanup, and object-store
   registration on workers.
-- **Worker-side shuffle reduce.** The reduce side of a shuffle runs on the driver today.
+- **Placement of reduce tasks by input size.** The map tasks of a chained shuffle run on any
+  worker, which fetches the buckets it needs from the others.
 - **Broadcast join, sort-merge join, skew handling** for very large shuffles.
 - **Distributed graph state.** Graph algorithms keep the vertex set on the driver between
   supersteps.

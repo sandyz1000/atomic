@@ -150,7 +150,8 @@ where
         K: WireSerde,
     {
         let p = Partitioner::from_custom(partitioner);
-        self.combine_by_key_partitioned(|v| v, |_, v| v, |c, _| c, p, None)
+        let (rows, _) = self.repartitioned(p);
+        rows
     }
 
     /// Re-partition using a registered [`NamedPartitioner`] — the distributed-capable
@@ -160,6 +161,9 @@ where
     /// with `atomic_compute::register_partitioner!(P)`), the custom partitioning is
     /// applied on the workers rather than degrading to hash. `partitioner`'s only
     /// shipped state is its partition count; the worker rebuilds it via `P::create`.
+    ///
+    /// The reduce runs on workers too: each reduce task fetches its bucket and returns the
+    /// rows as they are, and a following stage starts from them on the same worker.
     pub fn partition_by_named<P>(self, partitioner: P) -> TypedRdd<(K, V)>
     where
         P: NamedPartitioner,
@@ -167,7 +171,38 @@ where
         K: WireSerde,
     {
         let p = Partitioner::from_named::<P>(partitioner.num_partitions());
-        self.combine_by_key_partitioned(|v| v, |_, v| v, |c, _| c, p, None)
+        let (rows, shuffled) = self.repartitioned(p);
+        match shuffled {
+            Some(stage) => rows.reduced_on_workers(stage),
+            None => rows,
+        }
+    }
+
+    /// Every row of this RDD in the partition `partitioner` picks for its key, and the
+    /// stage that reads those rows back on workers when the binary registered a handler.
+    fn repartitioned(
+        self,
+        partitioner: Partitioner,
+    ) -> (TypedRdd<(K, V)>, Option<ShuffleReduceStage>)
+    where
+        K: WireSerde,
+        V: WireSerde,
+    {
+        use atomic_data::aggregator::Aggregator;
+        let (shuffled, context) = self.shuffle_by(
+            Arc::new(Aggregator::<K, V, Vec<V>>::default()),
+            partitioner,
+            None,
+        );
+        let stage = shuffled.worker_stage(PASSTHROUGH_SUFFIX, ReduceKind::Passthrough);
+        let rows = TypedRdd::new(Arc::new(shuffled), context).map_partitions(|iter| {
+            Box::new(iter.flat_map(|(k, vs): (K, Vec<V>)| {
+                vs.into_iter()
+                    .map(move |v| (k.clone(), v))
+                    .collect::<Vec<_>>()
+            })) as Box<dyn Iterator<Item = (K, V)>>
+        });
+        (rows, stage)
     }
 
     /// Internal: `combine_by_key` with an explicit `Partitioner` instead of hash.
@@ -187,9 +222,7 @@ where
         K: WireSerde,
         V: WireSerde,
     {
-        use crate::rdd::shuffled::ShuffledRdd;
         use atomic_data::aggregator::Aggregator;
-        use atomic_data::shuffle::fetcher::ShuffleFetcher;
 
         let mv2 = merge_value.clone();
         let mc2 = merge_combiners.clone();
@@ -198,6 +231,26 @@ where
             Arc::new(move |c: &mut C, v: V| *c = mv2(c.clone(), v)),
             Arc::new(move |c1: &mut C, c2: C| *c1 = mc2(c1.clone(), c2)),
         ));
+        let (shuffled, context) = self.shuffle_by(aggregator, partitioner, comparator);
+        TypedRdd::new(Arc::new(shuffled), context)
+    }
+
+    /// The shuffle of this RDD by `partitioner`, reduced on the driver with `aggregator`.
+    /// The map stage runs on workers, fed by the staged pipeline or the earlier shuffle this
+    /// RDD reads, when there is one.
+    pub(crate) fn shuffle_by<C>(
+        self,
+        aggregator: Arc<atomic_data::aggregator::Aggregator<K, V, C>>,
+        partitioner: Partitioner,
+        comparator: Option<atomic_data::dependency::KeyComparator<K>>,
+    ) -> (crate::rdd::shuffled::ShuffledRdd<K, V, C>, Arc<Context>)
+    where
+        C: Data + Clone + WireSerde,
+        K: WireSerde,
+        V: WireSerde,
+    {
+        use crate::rdd::shuffled::ShuffledRdd;
+        use atomic_data::shuffle::fetcher::ShuffleFetcher;
 
         let shuffle_id = self.context.new_shuffle_id();
         let rdd_id = self.context.new_rdd_id();
@@ -217,7 +270,7 @@ where
             staged_info,
             comparator,
         );
-        TypedRdd::new(Arc::new(shuffled), self.context)
+        (shuffled, self.context)
     }
 
     /// Fold values for each key with an initial zero value.
@@ -243,26 +296,36 @@ where
         self.combine_by_key_with(move |v| f1(z1.clone(), v), f2, f3, num_partitions, reduce)
     }
 
-    /// The staged pipeline resolved to `(source partitions, steps)`, for a shuffle whose
-    /// map stage ships them to workers so the steps run before the shuffle write.
+    /// What feeds a shuffle's map stage when its input steps run on workers: the staged
+    /// pipeline resolved to encoded source rows or, over the reduce side of an earlier
+    /// shuffle, a plan that workers resolve themselves once that shuffle has finished.
     ///
-    /// `None` outside distributed mode, without a staged pipeline, or when the source cannot
-    /// be encoded yet (it reads another shuffle, or encoding failed): the shuffle then takes
-    /// its parent [`StagedRdd`] as input and the action that runs it reports any failure.
-    fn staged_shuffle_input(&self) -> Option<(Vec<Vec<u8>>, Vec<Step>)> {
+    /// `None` outside distributed mode, for a source that has to be computed on the driver,
+    /// or when it cannot be encoded yet: the shuffle then takes its parent as input and the
+    /// action that runs it reports any failure.
+    pub(super) fn staged_shuffle_input(&self) -> Option<ShuffleSource>
+    where
+        K: WireSerde,
+        V: WireSerde,
+    {
         if !self.context.is_distributed() {
             return None;
         }
-        let resolved = self.staged.as_ref()?.resolve_ahead(&self.context)?;
-        Some((resolved.source_partitions, resolved.steps))
+        match &self.staged {
+            Some(plan) => plan.shuffle_source(&self.context),
+            None if self.rdd.shuffle_reduce_stage().is_some() => {
+                Some(ShuffleSource::Deferred(StagedPlan::bare(self.rdd.clone())))
+            }
+            None => None,
+        }
     }
 
     /// Wiring for an opt-in map-side `CombineByKey` step: the step appended to the staged
     /// pipeline, plus whether it pre-combines into `(K, C)` (`map_side_combined`, `C != V`).
     fn combine_wiring_cv(&self, merge_task_name: &str) -> Option<CombineWiring>
     where
-        K: 'static,
-        V: 'static,
+        K: WireSerde + 'static,
+        V: WireSerde + 'static,
     {
         self.staged_shuffle_input()?;
         let key = crate::registry::combine_handler_registered(TypeId::of::<(K, V)>())?;
@@ -280,8 +343,8 @@ where
         merge_task_name: &str,
     ) -> Option<CombineWiring>
     where
-        K: 'static,
-        V: 'static,
+        K: WireSerde + 'static,
+        V: WireSerde + 'static,
         C: 'static,
     {
         self.staged_shuffle_input()?;
@@ -334,10 +397,9 @@ where
 
         let map_side_combined = combine.map_side_combined;
         // The gate guarantees the staged input resolves; append the combine step to it.
-        let staged_info = self.staged_shuffle_input().map(|(parts, mut steps)| {
-            steps.push(combine.step.clone());
-            (parts, steps)
-        });
+        let staged_info = self
+            .staged_shuffle_input()
+            .map(|source| source.then(combine.step.clone()));
 
         let shuffled = if map_side_combined {
             ShuffledRdd::<K, V, C>::new_with_staged_combined(
@@ -583,13 +645,19 @@ where
 
     /// Return elements whose key is NOT present in `other`.
     ///
-    /// Collects all keys from `other` to the driver, then filters `self` to exclude them.
+    /// When the binary registered `register_join!(K, V, U)`, both sides shuffle and each
+    /// reduce task keeps the rows whose key the other side lacks, on a worker. Otherwise the
+    /// keys of `other` are collected to the driver, which filters `self` to exclude them.
     pub fn subtract_by_key<U>(self, other: TypedRdd<(K, U)>) -> TypedRdd<(K, V)>
     where
         U: Data + Clone + WireSerde,
         K: std::hash::Hash + Eq + WireSerde,
+        V: WireSerde,
     {
         use std::collections::HashSet;
+        if let Some(rows) = self.clone().subtract_by_key_shuffle(other.clone()) {
+            return rows;
+        }
         let ctx = self.context.clone();
         let id = ctx.new_rdd_id();
 

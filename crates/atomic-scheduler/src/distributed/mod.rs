@@ -39,6 +39,7 @@ mod connection_pool;
 mod inflight;
 mod job_runner;
 pub(crate) mod locality;
+mod map_recovery;
 mod register_server;
 pub(crate) mod retry;
 mod shuffle_stage;
@@ -53,6 +54,7 @@ pub use allocator::{
     AllocatorError, AllocatorResult, ResourceProfile, StaticAllocator, WorkerAllocator,
 };
 pub use cache_dispatch::CacheDispatch;
+pub use map_recovery::MapStageStats;
 pub use register_server::{RegisterRequest, start_register_server};
 pub use shuffle_stage::ActiveShuffleStage;
 pub use sql_job::{
@@ -146,6 +148,8 @@ pub struct DistributedScheduler {
     pub(crate) tls: Option<Arc<TlsContext>>,
     /// Progress observer for SQL jobs, see [`SqlJobObserver`].
     pub(crate) sql_observer: Arc<std::sync::OnceLock<SqlJobObserver>>,
+    /// Recipes and counters for rerunning lost map outputs inside the scheduler.
+    pub(crate) recovery: map_recovery::MapRecovery,
 }
 
 impl DistributedScheduler {
@@ -177,6 +181,7 @@ impl DistributedScheduler {
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
             tls: None,
             sql_observer: Arc::new(std::sync::OnceLock::new()),
+            recovery: map_recovery::MapRecovery::default(),
         }
     }
 
@@ -322,17 +327,18 @@ impl DistributedScheduler {
                 "shuffle-map task missing shuffle dependency in task.dep".to_string(),
             )
         })?;
-        let partitions = shuffle_dep.encode_partitions().map_err(|e| {
+        let input = shuffle_dep.resolve_input().map_err(|e| {
             SchedulerError::TaskFailed(format!("shuffle map partition encode: {e}"))
         })?;
-        let data = partitions
+        let data = input
+            .partitions
             .get(task.meta.partition)
             .cloned()
             .ok_or_else(|| {
                 SchedulerError::TaskFailed(format!(
                     "shuffle map partition {} out of bounds ({} partitions)",
                     task.meta.partition,
-                    partitions.len()
+                    input.partitions.len()
                 ))
             })?;
 
@@ -343,7 +349,7 @@ impl DistributedScheduler {
         .encode_wire()
         .map_err(|e| SchedulerError::TaskFailed(format!("shuffle-map payload encode: {e}")))?;
 
-        let mut steps: Vec<Step> = shuffle_dep.preceding_steps.clone();
+        let mut steps: Vec<Step> = input.steps;
         steps.push(Step {
             task_name: format!("shuffle-map-{}", shuffle_dep.get_shuffle_id()),
             kind: StepKind::Engine(EngineAction::ShuffleMap {
@@ -443,7 +449,7 @@ impl DistributedScheduler {
                     }
                 }
                 atomic_data::distributed::ResultStatus::FetchFailed => {
-                    Self::fetch_failed_event(task_option, task.meta.partition, result.error)
+                    self.fetch_failed_event(task_option, task.meta.partition, result.error)
                 }
                 _ => Self::failed_event(
                     task_option,
@@ -463,22 +469,26 @@ impl DistributedScheduler {
     /// The event for a task that could not read a map output: the loop reruns that map task
     /// and then this one. A failure that names no map output is an ordinary task failure.
     fn fetch_failed_event(
+        &self,
         task: TaskOption,
         reduce_id: usize,
         error: Option<String>,
     ) -> CompletionEvent {
         let error = error.unwrap_or_default();
         match atomic_data::distributed::FetchFailedInfo::find_in(&error) {
-            Some(info) => CompletionEvent {
-                task,
-                reason: TaskEndReason::FetchFailed(crate::dag::FetchFailedVals {
-                    server_uri: info.server_uri,
-                    shuffle_id: info.shuffle_id,
-                    map_id: info.map_id,
-                    reduce_id,
-                }),
-                result: Some(Box::new(()) as Box<dyn Data>),
-            },
+            Some(info) => {
+                self.recovery.note_lost_server(&info.server_uri);
+                CompletionEvent {
+                    task,
+                    reason: TaskEndReason::FetchFailed(crate::dag::FetchFailedVals {
+                        server_uri: info.server_uri,
+                        shuffle_id: info.shuffle_id,
+                        map_id: info.map_id,
+                        reduce_id,
+                    }),
+                    result: Some(Box::new(()) as Box<dyn Data>),
+                }
+            }
             None => {
                 Self::failed_event(task, format!("fetch failure without a map output: {error}"))
             }
@@ -499,8 +509,18 @@ impl DistributedScheduler {
     /// map task, so a reduce task never carries locations from when its plan was built. The
     /// locations a lost output left behind stay `None`: the worker reports them as a fetch
     /// failure for that exact map id.
-    fn bind_reduce_locations(&self, mut envelope: TaskEnvelope) -> LibResult<TaskEnvelope> {
+    pub(crate) fn bind_reduce_locations(
+        &self,
+        mut envelope: TaskEnvelope,
+    ) -> LibResult<TaskEnvelope> {
         use atomic_data::distributed::{ShuffleReducePayload, WireEncode};
+        let slots = |shuffle_id: usize| {
+            self.state.map_output_slots(shuffle_id).ok_or_else(|| {
+                SchedulerError::TaskFailed(format!(
+                    "shuffle {shuffle_id} has no registered map outputs"
+                ))
+            })
+        };
         for step in &mut envelope.steps {
             let StepKind::Engine(EngineAction::ShuffleReduce { shuffle_id, .. }) = &step.kind
             else {
@@ -508,16 +528,36 @@ impl DistributedScheduler {
             };
             let mut payload: ShuffleReducePayload = decode_payload(&step.payload)
                 .map_err(|e| SchedulerError::TaskFailed(format!("shuffle-reduce payload: {e}")))?;
-            payload.locations = self.state.map_output_slots(*shuffle_id).ok_or_else(|| {
-                SchedulerError::TaskFailed(format!(
-                    "shuffle {shuffle_id} has no registered map outputs"
-                ))
-            })?;
+            payload.locations = slots(*shuffle_id)?;
+            for other in &mut payload.others {
+                other.locations = slots(other.shuffle_id)?;
+            }
             step.payload = payload.encode_wire().map_err(|e| {
                 SchedulerError::TaskFailed(format!("shuffle-reduce payload encode: {e}"))
             })?;
         }
         Ok(envelope)
+    }
+
+    /// `task` with the current map output locations bound into its reduce steps, borrowed
+    /// as it is when it reads no shuffle.
+    pub(crate) fn bound_task<'a>(
+        &self,
+        task: &'a TaskEnvelope,
+    ) -> LibResult<std::borrow::Cow<'a, TaskEnvelope>> {
+        let reads_shuffle = task.steps.iter().any(|step| {
+            matches!(
+                step.kind,
+                StepKind::Engine(EngineAction::ShuffleReduce { .. })
+            )
+        });
+        if reads_shuffle {
+            Ok(std::borrow::Cow::Owned(
+                self.bind_reduce_locations(task.clone())?,
+            ))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(task))
+        }
     }
 
     async fn execute_distributed_shuffle_task(
@@ -526,7 +566,10 @@ impl DistributedScheduler {
         task: ShuffleMapTask,
         target_executor: SocketAddrV4,
     ) -> CompletionEvent {
-        let envelope = match self.build_shuffle_task_envelope(&task) {
+        let envelope = match self
+            .build_shuffle_task_envelope(&task)
+            .and_then(|envelope| self.bind_reduce_locations(envelope))
+        {
             Ok(env) => env,
             Err(e) => {
                 return CompletionEvent {
@@ -544,6 +587,9 @@ impl DistributedScheduler {
             Ok((result, _worker_addr)) => match result.status {
                 atomic_data::distributed::ResultStatus::Success => {
                     self.merge_accumulator(&result.accumulator_deltas);
+                    self.recovery.count_stage_task(
+                        task.dep.get_shuffle_dep().map(|dep| dep.get_shuffle_id()),
+                    );
                     match result.shuffle_server_uri {
                         Some(uri) => CompletionEvent {
                             task: task_option,
@@ -561,7 +607,7 @@ impl DistributedScheduler {
                     }
                 }
                 atomic_data::distributed::ResultStatus::FetchFailed => {
-                    Self::fetch_failed_event(task_option, task.meta.partition, result.error)
+                    self.fetch_failed_event(task_option, task.meta.partition, result.error)
                 }
                 atomic_data::distributed::ResultStatus::RetryableFailure
                 | atomic_data::distributed::ResultStatus::FatalFailure

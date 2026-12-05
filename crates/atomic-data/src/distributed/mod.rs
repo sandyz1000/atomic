@@ -33,8 +33,13 @@ pub const WIRE_SCHEMA_V4: u16 = 4;
 /// driver checks at registration.
 pub const WIRE_SCHEMA_V5: u16 = 5;
 
+/// Wire schema 6: `ShuffleReducePayload` carries extra inputs (`others`), and `ReduceKind`
+/// gains `Passthrough`, `Sort`, `Keys` and `Join` with `JoinKind`, so a reduce task can read
+/// two shuffles and run sorts, joins and set operations on workers.
+pub const WIRE_SCHEMA_V6: u16 = 6;
+
 /// The schema version this build writes and the only one it accepts on decode.
-pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V5;
+pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V6;
 
 /// Decode an rkyv-encoded value from a byte slice.
 pub fn decode_payload<T: WireDecode>(bytes: &[u8]) -> crate::error::DataResult<T> {

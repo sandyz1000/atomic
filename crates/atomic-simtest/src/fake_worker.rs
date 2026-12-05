@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atomic_data::distributed::{
-    PlatformInfo, TaskEnvelope, TaskResultEnvelope, TransportFrameKind, WireDecode, WireEncode,
-    WorkerCapabilities,
+    FetchFailedInfo, PlatformInfo, TaskEnvelope, TaskResultEnvelope, TransportFrameKind,
+    WireDecode, WireEncode, WorkerCapabilities,
 };
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
@@ -50,6 +50,13 @@ pub enum Behavior {
     WrongFingerprint(u64),
     /// Write the first half of the result frame, then close the connection.
     CloseMidResponse,
+    /// Reply that a reduce task could not read map output `map_id` of `shuffle_id`, which
+    /// the driver last saw served at `server_uri`.
+    FetchFailed {
+        shuffle_id: usize,
+        map_id: usize,
+        server_uri: String,
+    },
 }
 
 impl Behavior {
@@ -343,6 +350,23 @@ async fn serve_task(stream: &mut TcpStream, shared: &Shared, payload: &[u8]) -> 
         Behavior::Succeed { shuffle_server_uri } => result_ok(shared, &task, shuffle_server_uri),
         Behavior::WrongFingerprint(_) => result_ok(shared, &task, None),
         Behavior::Fail { kind, message } => result_failure(shared, &task, kind, message),
+        Behavior::FetchFailed {
+            shuffle_id,
+            map_id,
+            server_uri,
+        } => TaskResultEnvelope::fetch_failed(
+            task.run_id,
+            task.stage_id,
+            task.task_id,
+            task.attempt_id,
+            task.partition_id,
+            shared.worker_id.clone(),
+            &FetchFailedInfo {
+                shuffle_id,
+                map_id,
+                server_uri,
+            },
+        ),
         Behavior::CloseMidResponse => {
             let frame = encode_result(&result_ok(shared, &task, None));
             let half = frame.len() / 2;

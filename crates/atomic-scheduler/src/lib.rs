@@ -37,9 +37,10 @@ use atomic_data::{data::Data, rdd::Rdd, task_context::PartitionTask};
 use std::sync::Arc;
 
 pub use crate::distributed::{
-    ActiveShuffleStage, AllocatorError, AllocatorResult, RegisterRequest, ResourceProfile, SqlJob,
-    SqlJobObserver, SqlJobOutput, SqlJobStage, SqlStageEvent, SqlStageStats, StaticAllocator,
-    TableHolder, TablePin, TableRecovery, WorkerAllocator, start_register_server,
+    ActiveShuffleStage, AllocatorError, AllocatorResult, MapStageStats, RegisterRequest,
+    ResourceProfile, SqlJob, SqlJobObserver, SqlJobOutput, SqlJobStage, SqlStageEvent,
+    SqlStageStats, StaticAllocator, TableHolder, TablePin, TableRecovery, WorkerAllocator,
+    start_register_server,
 };
 pub use crate::job::PipelineJobData;
 pub use crate::{

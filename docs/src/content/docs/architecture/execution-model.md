@@ -83,6 +83,27 @@ closure `map`, reads the plan's result on the driver, so the next `_task` transf
 starts a new plan. The source partitions of a plan are encoded on the driver when an
 action fires.
 
+### Chained shuffles
+
+A plan whose source is the reduce side of a shuffle does not read its result on the driver
+when another shuffle follows. The next shuffle takes the plan as a deferred input and the
+scheduler resolves it once the earlier stage has finished. The map tasks of the later
+stage are the earlier shuffle's `ShuffleReduce`, the plan's steps and the next
+`ShuffleMap`, one task per reduce partition:
+
+```text
+parallelize_typed(rows)      driver encodes the source rows once
+  └─ map_task(Key)           map stage 1: steps, then ShuffleMap(1)
+       └─ reduce_by_key_task
+            └─ map_task(Bump)    map stage 2: ShuffleReduce(1), Bump, ShuffleMap(2)
+                 └─ sort_by_task
+                      └─ collect()   final stage: ShuffleReduce(2), then the rows to the driver
+```
+
+Only the source rows and the final result cross the driver. A lost map output of any
+shuffle in the chain is rerun from the recipe the scheduler recorded for it, and the
+reduce task that failed runs again. See [Shuffle](/architecture/shuffle/#chained-shuffles).
+
 ## Failure handling
 
 A worker that panics inside a task fails that task only: the panic is caught and

@@ -39,6 +39,48 @@ pub trait ShuffleExecutor: Send + Sync {
     fn run_local(&self, partition_id: usize) -> String;
 }
 
+/// Where the map tasks of a shuffle take their input from.
+#[derive(Clone, Default)]
+pub enum ShuffleInput {
+    /// The parent RDD, computed and encoded by the driver when the stage is dispatched.
+    #[default]
+    Parent,
+    /// Rows the driver encoded when the shuffle was built, with the steps that run on them
+    /// before the shuffle write. Used for a `_task` pipeline over a driver-side source.
+    Encoded {
+        partitions: Arc<Vec<Vec<u8>>>,
+        steps: Vec<Step>,
+    },
+    /// A plan that workers compute. It is resolved when the stage dispatches, so the input
+    /// of this shuffle never passes through the driver. Used when the source is the reduce
+    /// side of an earlier shuffle.
+    Deferred(Arc<dyn DeferredInput>),
+}
+
+/// A shuffle input that is resolved when the map stage dispatches.
+///
+/// The plan reads the outputs of an earlier stage, so it must not run before that stage has
+/// finished. The scheduler dispatches stages map side first and resolves each one only then.
+pub trait DeferredInput: Send + Sync {
+    /// Map tasks the stage runs.
+    fn num_partitions(&self) -> usize;
+
+    /// The source of every map task and the steps that run before the shuffle write.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the plan cannot be turned into steps.
+    fn resolve(&self) -> DataResult<ResolvedInput>;
+}
+
+/// The work of a shuffle-map stage: one source per map task and the steps run over each.
+#[derive(Clone)]
+pub struct ResolvedInput {
+    pub partitions: Arc<Vec<Vec<u8>>>,
+    /// Steps that run before the `ShuffleMap` step; empty when the parent feeds it directly.
+    pub steps: Vec<Step>,
+}
+
 /// The shuffle dependency the RDD DAG holds: an erased [`ShuffleExecutor`] (behaviour +
 /// metadata of the typed source) plus the few bits the DAG attaches at erasure that the source
 /// can't provide. Built from a [`TypedShuffle`] whose `K`/`V`/`C` are erased behind the `dyn`.
@@ -48,12 +90,8 @@ pub struct ShuffleDependency {
     /// `register_shuffle_map!` key the worker looks up in `TASK_REGISTRY`. Required for
     /// distributed shuffle.
     pub type_id: &'static str,
-    /// Steps that run on workers *before* the ShuffleMap op, non-empty when a `_task` pipeline
-    /// precedes the shuffle. Paired with [`staged_partitions`](Self::staged_partitions).
-    pub preceding_steps: Vec<Step>,
-    /// Pre-encoded worker input for a staged-pipeline shuffle. When `Some`, these bytes are the
-    /// shuffle input instead of encoding the parent RDD through the executor.
-    pub staged_partitions: Option<Vec<Vec<u8>>>,
+    /// What feeds the map tasks of this shuffle in distributed mode.
+    pub input: ShuffleInput,
     pub exec: Arc<dyn ShuffleExecutor>,
 }
 
@@ -84,27 +122,44 @@ impl ShuffleDependency {
         self.exec.run_local(partition)
     }
 
-    /// Worker input for the distributed shuffle-map stage: the staged pipeline's pre-encoded
-    /// partitions when present, otherwise the parent RDD encoded on demand.
-    pub fn encode_partitions(&self) -> DataResult<Vec<Vec<u8>>> {
-        match &self.staged_partitions {
-            Some(parts) => Ok(parts.clone()),
-            None => self.exec.encode_parent_partitions(),
+    /// Whether workers compute this shuffle's input from an earlier stage, so no rows of it
+    /// are ever encoded on the driver.
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.input, ShuffleInput::Deferred(_))
+    }
+
+    /// The input of the distributed shuffle-map stage. A deferred input resolves now, so
+    /// call it only once every stage it reads has finished.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the parent RDD cannot be encoded or a deferred plan cannot be resolved.
+    pub fn resolve_input(&self) -> DataResult<ResolvedInput> {
+        match &self.input {
+            ShuffleInput::Parent => Ok(ResolvedInput {
+                partitions: Arc::new(self.exec.encode_parent_partitions()?),
+                steps: Vec::new(),
+            }),
+            ShuffleInput::Encoded { partitions, steps } => Ok(ResolvedInput {
+                partitions: Arc::clone(partitions),
+                steps: steps.clone(),
+            }),
+            ShuffleInput::Deferred(plan) => plan.resolve(),
         }
     }
 
     /// Number of map-side input partitions this shuffle actually reads: the staged pipeline's
-    /// real partition count when one is attached (`staged_partitions` is already-encoded — O(1)
-    /// to measure), otherwise the parent RDD's split count. `Stage::new` must size a shuffle-map
-    /// stage from this, not `rdd.number_of_splits()` alone — a staged shuffle's `get_rdd_base()`
-    /// is a 1-partition placeholder (`TypedRdd::map_task` et al. wrap the pipeline in
-    /// `ParallelCollection::new(id, Vec::new(), 1)`) that undercounts the real map-side
-    /// partitions.
+    /// real partition count when one is attached, otherwise the parent RDD's split count.
+    /// `Stage::new` must size a shuffle-map stage from this, not `rdd.number_of_splits()`
+    /// alone — a staged shuffle's `get_rdd_base()` can be a 1-partition placeholder
+    /// (`TypedRdd::map_task` et al. wrap the pipeline in `ParallelCollection::new(id,
+    /// Vec::new(), 1)`) that undercounts the real map-side partitions.
     pub fn num_map_partitions(&self) -> usize {
-        self.staged_partitions
-            .as_ref()
-            .map(|p| p.len())
-            .unwrap_or_else(|| self.exec.rdd_base().number_of_splits())
+        match &self.input {
+            ShuffleInput::Parent => self.exec.rdd_base().number_of_splits(),
+            ShuffleInput::Encoded { partitions, .. } => partitions.len(),
+            ShuffleInput::Deferred(plan) => plan.num_partitions(),
+        }
     }
 }
 
@@ -341,8 +396,7 @@ impl ShuffleDependency {
     {
         ShuffleDependency {
             type_id: shuffle_key,
-            preceding_steps: vec![],
-            staged_partitions: None,
+            input: ShuffleInput::Parent,
             exec: dep,
         }
     }
@@ -355,8 +409,16 @@ impl ShuffleDependency {
         source_partitions: Vec<Vec<u8>>,
         preceding_steps: Vec<Step>,
     ) -> Self {
-        self.staged_partitions = Some(source_partitions);
-        self.preceding_steps = preceding_steps;
+        self.input = ShuffleInput::Encoded {
+            partitions: Arc::new(source_partitions),
+            steps: preceding_steps,
+        };
+        self
+    }
+
+    /// Feed the map tasks from a plan that workers compute, resolved when the stage runs.
+    pub fn with_deferred_input(mut self, plan: Arc<dyn DeferredInput>) -> Self {
+        self.input = ShuffleInput::Deferred(plan);
         self
     }
 }
@@ -388,14 +450,19 @@ where
     }
 
     fn encode_parent_partitions(&self) -> DataResult<Vec<Vec<u8>>> {
-        self.rdd
+        let encoded: Vec<Vec<u8>> = self
+            .rdd
             .splits()
             .iter()
             .map(|split| {
                 let items: Vec<(K, V)> = self.rdd.compute(split.clone())?.collect();
                 items.encode_wire()
             })
-            .collect()
+            .collect::<DataResult<_>>()?;
+        if !super::reduce_side_shuffles(&self.rdd.get_rdd_base()).is_empty() {
+            crate::shuffle::traffic::record_encoded(encoded.iter().map(Vec::len).sum());
+        }
+        Ok(encoded)
     }
 
     fn run_local(&self, partition_id: usize) -> String {
