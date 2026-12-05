@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::distributed::{WireDecode, WireEncode};
 use crate::shuffle::error::NetworkError;
 use crate::shuffle::map_output_server::{MapOutputServerHandle, spawn_shuffling_server};
+use crate::shuffle::map_output_slots::{self, claim_fetch, fetch_pending};
 use crate::tls::TlsContext;
 use dashmap::{DashMap, DashSet};
 use http_body_util::{BodyExt, Full};
@@ -241,13 +242,10 @@ impl MapOutputTracker {
 
     pub fn register_shuffle(&self, shuffle_id: usize, num_maps: usize) {
         log::debug!("inside register shuffle");
-        if self.map_output_uris.get(&shuffle_id).is_some() {
-            // TODO: error handling
+        if !map_output_slots::register_shuffle(&*self.map_output_uris, shuffle_id, num_maps) {
             log::debug!("map tracker register shuffle none");
             return;
         }
-        self.map_output_uris
-            .insert(shuffle_id, vec![None; num_maps]);
         log::debug!(
             "map_output_uris after register_shuffle {:?}",
             self.map_output_uris
@@ -266,20 +264,7 @@ impl MapOutputTracker {
             map_id,
             server_uri
         );
-        let mut entry = self
-            .map_output_uris
-            .get_mut(&shuffle_id)
-            .ok_or(MapOutputError::ShuffleIdNotFound(shuffle_id))?;
-        let num_maps = entry.len();
-        let slot = entry
-            .get_mut(map_id)
-            .ok_or(MapOutputError::MapIdOutOfBounds {
-                shuffle_id,
-                map_id,
-                num_maps,
-            })?;
-        *slot = Some(server_uri);
-        Ok(())
+        map_output_slots::register_output(&*self.map_output_uris, shuffle_id, map_id, server_uri)
     }
 
     pub fn register_map_outputs(&self, shuffle_id: usize, locs: Vec<Option<String>>) {
@@ -288,7 +273,7 @@ impl MapOutputTracker {
             shuffle_id,
             locs
         );
-        self.map_output_uris.insert(shuffle_id, locs);
+        map_output_slots::SlotStore::replace(&*self.map_output_uris, shuffle_id, locs);
     }
 
     /// Remove all map output URIs for `shuffle_id`.
@@ -302,18 +287,10 @@ impl MapOutputTracker {
     }
 
     pub fn unregister_map_output(&self, shuffle_id: usize, map_id: usize, server_uri: String) {
-        if let Some(arr) = self.map_output_uris.get(&shuffle_id) {
-            // Bounds-safe: out-of-range map_id is treated as a no-op.
-            let should_clear = arr
-                .get(map_id)
-                .is_some_and(|slot| *slot == Some(server_uri));
-            drop(arr); // release read guard before acquiring write guard
-            if should_clear
-                && let Some(mut entry) = self.map_output_uris.get_mut(&shuffle_id)
-                && let Some(slot) = entry.get_mut(map_id)
-            {
-                *slot = None;
-            }
+        // Bounds-safe: an out-of-range map_id is a no-op.
+        if map_output_slots::clear_if_holds(&*self.map_output_uris, shuffle_id, map_id, &server_uri)
+            .is_some()
+        {
             self.increment_generation();
         }
     }
@@ -334,19 +311,9 @@ impl MapOutputTracker {
     }
 
     fn clear_outputs_where(&self, matches: impl Fn(&str, Option<u16>) -> bool) -> usize {
-        let mut cleared = 0;
-        for mut entry in self.map_output_uris.iter_mut() {
-            for slot in entry.value_mut().iter_mut() {
-                let hit = slot
-                    .as_deref()
-                    .and_then(split_host_port)
-                    .is_some_and(|(host, port)| matches(host, port));
-                if hit {
-                    *slot = None;
-                    cleared += 1;
-                }
-            }
-        }
+        let cleared = map_output_slots::clear_where(&*self.map_output_uris, |uri| {
+            split_host_port(uri).is_some_and(|(host, port)| matches(host, port))
+        });
         if cleared > 0 {
             self.increment_generation();
         }
@@ -372,26 +339,22 @@ impl MapOutputTracker {
             return Ok(slots);
         }
 
-        if !self.fetching.insert(shuffle_id) {
-            while self.fetching.contains(&shuffle_id) {
+        let Some(_fetching) = claim_fetch(&*self.fetching, shuffle_id) else {
+            while fetch_pending(&*self.fetching, shuffle_id) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             return self
                 .local_slots(shuffle_id)
                 .ok_or(MapOutputError::ShuffleIdNotFound(shuffle_id));
-        }
-        let _fetching = FetchingGuard {
-            fetching: &self.fetching,
-            shuffle_id,
         };
         let fetched = self.client(shuffle_id).await?;
         log::debug!("fetched locs from client: {:?}", fetched);
-        self.map_output_uris.insert(shuffle_id, fetched.clone());
+        map_output_slots::SlotStore::replace(&*self.map_output_uris, shuffle_id, fetched.clone());
         Ok(fetched)
     }
 
     fn local_slots(&self, shuffle_id: usize) -> Option<Vec<Option<String>>> {
-        self.map_output_uris.get(&shuffle_id).map(|s| s.clone())
+        map_output_slots::snapshot(&*self.map_output_uris, shuffle_id)
     }
 
     pub fn increment_generation(&self) {
@@ -407,19 +370,6 @@ impl MapOutputTracker {
             self.map_output_uris = Arc::new(DashMap::new());
             *self.generation.lock() = new_gen;
         }
-    }
-}
-
-/// Clears a shuffle's `fetching` mark when the fetch ends, including on error, so
-/// waiters never spin on a flag nobody will clear.
-struct FetchingGuard<'a> {
-    fetching: &'a DashSet<usize>,
-    shuffle_id: usize,
-}
-
-impl Drop for FetchingGuard<'_> {
-    fn drop(&mut self) {
-        self.fetching.remove(&self.shuffle_id);
     }
 }
 

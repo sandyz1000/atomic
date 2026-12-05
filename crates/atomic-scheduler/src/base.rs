@@ -1,3 +1,4 @@
+use crate::completed_set;
 use crate::dag::CompletionEvent;
 use crate::dag::FetchFailedVals;
 use crate::error::{LibResult, SchedulerError};
@@ -48,7 +49,7 @@ where
         TaskOption::PipelineTask(t) => t.output_id,
         TaskOption::ShuffleMapTask(_) => return false,
     };
-    jt.finished.lock().get(output_id).copied().unwrap_or(false)
+    completed_set::is_finished(&jt.finished, output_id)
 }
 
 /// Functionality of the library built-in schedulers
@@ -132,7 +133,7 @@ pub trait NativeScheduler: StagePlanner {
             TaskOption::ResultTask(rt) => {
                 // A stage resubmit or a duplicated frame can deliver a second result for
                 // an output that is already committed; counting it would end the job early.
-                if jt.finished.lock()[rt.output_id] {
+                if completed_set::is_finished(&jt.finished, rt.output_id) {
                     log::debug!(
                         "ignoring duplicate result for output partition {}",
                         rt.output_id
@@ -154,11 +155,12 @@ pub trait NativeScheduler: StagePlanner {
                     .clone();
 
                 results[rt.output_id] = Some(typed_result);
-                jt.finished.lock()[rt.output_id] = true;
-                *num_finished += 1;
+                if completed_set::mark_finished(&jt.finished, rt.output_id) {
+                    *num_finished += 1;
+                }
             }
             TaskOption::PipelineTask(pt) => {
-                if jt.finished.lock()[pt.output_id] {
+                if completed_set::is_finished(&jt.finished, pt.output_id) {
                     log::debug!(
                         "ignoring duplicate result for output partition {}",
                         pt.output_id
@@ -184,8 +186,9 @@ pub trait NativeScheduler: StagePlanner {
                     .clone();
 
                 results[pt.output_id] = Some(typed_result);
-                jt.finished.lock()[pt.output_id] = true;
-                *num_finished += 1;
+                if completed_set::mark_finished(&jt.finished, pt.output_id) {
+                    *num_finished += 1;
+                }
             }
             TaskOption::ShuffleMapTask(smt) => {
                 let shuffle_server_uri = completed_event

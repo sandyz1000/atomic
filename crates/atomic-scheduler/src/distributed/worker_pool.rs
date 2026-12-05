@@ -89,7 +89,7 @@ pub struct InflightGuard {
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
+        super::inflight::release(&*self.counter);
         self.freed.notify_waiters();
     }
 }
@@ -374,8 +374,7 @@ impl DistributedScheduler {
                     .entry(endpoint)
                     .or_insert_with(|| Arc::new(AtomicI16::new(0))),
             );
-            if (counter.load(Ordering::Relaxed).max(0) as u16) < max_tasks {
-                counter.fetch_add(1, Ordering::Relaxed);
+            if super::inflight::try_claim(&servers, &*counter, max_tasks) {
                 let guard = InflightGuard {
                     counter,
                     freed: Arc::clone(&self.capacity_freed),

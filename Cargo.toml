@@ -126,3 +126,5 @@ hex = "0.4"
 libc = "0.2"
 # Property-based pipeline generation for the simulation harness
 proptest = "1.12.0"
+# Concurrency models (cfg(loom) only) for the small shared structures
+loom = "0.7"

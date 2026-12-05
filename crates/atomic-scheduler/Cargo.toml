@@ -27,3 +27,10 @@ http-body-util = { workspace = true }
 atomic-simtest = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+
+# Concurrency models: RUSTFLAGS="--cfg atomic_loom" cargo test --release -p atomic-scheduler loom_
+[target.'cfg(atomic_loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(atomic_loom)'] }

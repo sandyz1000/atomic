@@ -34,6 +34,7 @@ use crate::{
 
 mod allocator;
 mod cache_dispatch;
+mod inflight;
 mod job_runner;
 pub(crate) mod locality;
 mod register_server;

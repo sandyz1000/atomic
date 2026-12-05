@@ -19,6 +19,7 @@
 //! for per-job pod creation.
 
 pub mod base;
+mod completed_set;
 pub mod dag;
 mod dispatch_rt;
 pub mod distributed;

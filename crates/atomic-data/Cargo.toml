@@ -43,3 +43,10 @@ rustls-pemfile = { workspace = true }
 [dev-dependencies]
 # Throwaway CAs and node certificates for the mutual-TLS tests.
 rcgen = { workspace = true }
+
+# Concurrency models: RUSTFLAGS="--cfg atomic_loom" cargo test --release -p atomic-data loom_
+[target.'cfg(atomic_loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(atomic_loom)'] }
