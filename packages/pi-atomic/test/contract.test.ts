@@ -35,6 +35,7 @@ const FIXTURES: Record<string, Fixture> = {
       schema: columnTypes,
       columns: z.array(z.string()),
       truncated: z.boolean(),
+      path: z.enum(["read_only", "distributed"]),
     }),
     invalid: [{}, { sql: 42 }],
   },
@@ -50,7 +51,7 @@ const FIXTURES: Record<string, Fixture> = {
   },
   atomic_explain: {
     input: () => ({ sql: "SELECT id FROM orders", stage: "optimized" }),
-    output: z.object({ stage: z.enum(["analyzed", "optimized", "physical"]), plan: z.string() }),
+    output: z.object({ stage: z.enum(["analyzed", "optimized", "physical", "stages"]), plan: z.string() }),
     invalid: [{}, { sql: "SELECT 1", stage: "bogus" }],
   },
   atomic_plan_tables: {
@@ -141,6 +142,22 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await connected.close();
+});
+
+describe("tool contracts with distributed SQL on", () => {
+  it("snapshots the descriptions and schemas that change", async () => {
+    const distributed = makeDeps({
+      ATOMIC_MCP_CLUSTER: JSON.stringify({ driver: "10.0.0.5", workers: ["atomic@10.0.0.6:10001"], token: "t".repeat(24) }),
+      ATOMIC_MCP_SQL_DISTRIBUTED: "1",
+    });
+    const session = await connectInMemory(distributed);
+    const tools = (await session.client.listTools()).tools
+      .filter((t) => t.name === "atomic_sql" || t.name === "atomic_explain")
+      .map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    await session.close();
+    expect(tools).toMatchSnapshot();
+  });
 });
 
 describe("tool contracts", () => {

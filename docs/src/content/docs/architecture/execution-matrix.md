@@ -20,6 +20,8 @@ started with `--worker` (or the `atomic-worker` binary) that receive `TaskEnvelo
 | Actions with a task (`reduce_task`, `fold_task`, `for_each_task`, builtin `max`/`min`) | The per-partition reduction | Combining per-partition results |
 | Actions without a task (`collect`, `count`, `take`, `first`, `top`, closure `reduce`, `for_each`) | The preceding `_task` steps | Receiving every partition's bytes; counting, taking and closure bodies |
 | SQL, `sql_distributed` (`atomic-sql`) | Stage tasks: file scans, filters, partial aggregates, joins, sorts, windows; the final stage | Parsing, planning, stage splitting and plan serialization; receiving the final rows |
+| SQL, `sqlDistributed` / `sql_distributed` (`atomic-js`, `atomic-py`) | The same stage tasks as the Rust `sql_distributed`, on the workers of the `Context` the SQL context was built with | Everything the Rust row says, plus converting the final rows to JSON or Python objects. Tables registered from an RDD are copied into driver memory and embedded in the stage plans |
+| SQL scalar UDFs by name (`register_scalar_udf!`) | The UDF, built from the worker binary's own registry | The same UDF, for planning and for the in-process fallback |
 | SQL, `sql()` and RDD-backed tables | Nothing | Planning, every DataFusion operator, file reads, `RddScanExec` |
 | DStream (`atomic-streaming`) | `DistributedSource` reads (file splits, Kafka offsets); `map_with_state` shard merges | The batch loop, closure transforms, windows, `update_state_by_key`, output operations |
 | Structured streaming (`atomic-structured`) | State merges when `.distributed(n)` is set; `KafkaDirectSource` reads when given a distributed context | Source reads, per-batch SQL, window and join engines (without `.distributed`), sinks, checkpoints |
@@ -108,8 +110,18 @@ partition of a stage, through the same dispatch path as every other task:
 Stays on the driver in distributed SQL: parsing, optimization, stage splitting, plan
 serialization, the stage scheduler and collection of the final rows. RDD-backed tables are
 refused by `sql_distributed` with `AtomicSqlError::DriverOnly`; they run through `sql()`.
-User-defined functions are not shipped to workers. Driver and workers must be the same
-build, because join and aggregate bucketing uses a build-specific hash.
+Scalar UDFs registered with `register_scalar_udf!` are available to workers by name: the
+plan carries the name and each worker builds the function from its own binary. The
+registration is part of `REGISTRY_FINGERPRINT`, so a worker without it is refused at
+registration. Other UDFs, aggregate and window UDFs, and Python or JavaScript UDFs are not
+shipped; a plan that names one fails on the worker with a typed error. Driver and workers must
+be the same build, because join and aggregate bucketing uses a build-specific hash.
+
+`@atomic-compute/js` (`SqlContext.sqlDistributed`) and `atomic-compute`
+(`SqlContext.sql_distributed`) call the same driver code. They always apply the read-only
+statement options, take a memory limit, a row cap and a timeout per call, and report failures
+with the Rust error kind. The binding test suites run without workers; the cluster path is
+covered by `tests/test_sql_cluster.rs`.
 
 ## DStream
 

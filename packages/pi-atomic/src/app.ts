@@ -43,7 +43,7 @@ export function nativeDeps(config: ServerConfig): ServerDeps {
   if (config.cluster !== undefined) applyCluster(config.cluster);
   return {
     config,
-    sql: new NativeSqlEngine(),
+    sql: new NativeSqlEngine({ distributed: config.sql.distributed }),
     tasks: new WorkerTaskRunner(),
     // Built only when the tool will be registered, so an older binding without the sandbox API
     // still serves everything else.

@@ -25,7 +25,17 @@ export interface ServerConfig {
   /** Directories the file tools may read from, as given (canonicalized by `DataRoots`). */
   dataRoots: string[];
   http: HttpConfig;
-  sql: { maxRows: number; timeoutMs: number };
+  sql: {
+    maxRows: number;
+    timeoutMs: number;
+    /**
+     * Run `atomic_sql` as stages on the cluster's workers. Opt-in (beta) and only meaningful
+     * with `cluster`; see `ATOMIC_MCP_SQL_DISTRIBUTED`.
+     */
+    distributed: boolean;
+    /** Memory pool of each distributed stage task, in bytes; `undefined` leaves it unlimited. */
+    taskMemoryBytes?: number;
+  };
   handles: { ttlMs: number; maxBytes: number };
   task: { timeoutMs: number };
   /** Agent-written code (`atomic_transform`). */
@@ -130,6 +140,11 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
   }
 
   const clusterRaw = env.ATOMIC_MCP_CLUSTER;
+  const cluster = clusterRaw === undefined || clusterRaw.trim() === "" ? undefined : parseClusterConfig(clusterRaw);
+  const distributedSql = boolVar(env, "ATOMIC_MCP_SQL_DISTRIBUTED") ?? false;
+  if (distributedSql && cluster === undefined) {
+    throw new ConfigError("ATOMIC_MCP_SQL_DISTRIBUTED=1 requires ATOMIC_MCP_CLUSTER: distributed SQL runs on the cluster's workers");
+  }
 
   // Agent code is on for a local client (stdio, or HTTP on loopback). A server reachable from
   // other hosts must be opted in explicitly with ATOMIC_MCP_AGENT_CODE=1.
@@ -155,6 +170,8 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     sql: {
       maxRows: intVar(env, "ATOMIC_MCP_SQL_MAX_ROWS", 10_000, 1, 10_000_000),
       timeoutMs: intVar(env, "ATOMIC_MCP_SQL_TIMEOUT_MS", 30_000, 1, 3_600_000),
+      distributed: distributedSql,
+      taskMemoryBytes: optionalIntVar(env, "ATOMIC_MCP_SQL_TASK_MEMORY_BYTES", 1, Number.MAX_SAFE_INTEGER),
     },
     handles: {
       ttlMs: intVar(env, "ATOMIC_MCP_HANDLE_TTL_MS", 15 * 60_000, 1, 7 * 24 * 3_600_000),
@@ -162,6 +179,6 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     },
     task: { timeoutMs: intVar(env, "ATOMIC_MCP_TASK_TIMEOUT_MS", 60_000, 1, 3_600_000) },
     agentCode,
-    cluster: clusterRaw === undefined || clusterRaw.trim() === "" ? undefined : parseClusterConfig(clusterRaw),
+    cluster,
   };
 }

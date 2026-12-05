@@ -94,16 +94,21 @@ Data tools, always registered:
 - `atomic_register_source({ name, path, format })` registers a CSV, Parquet, or JSON file
   or directory as a named SQL table. Table names are letters, digits and underscores.
 - `atomic_sql({ sql })` runs a read-only query against registered tables. It returns a
-  handle, the result schema, a preview of the first 20 rows, the row count, and whether
-  the result was truncated. The full result stays server-side.
+  handle, the result schema, a preview of the first 20 rows, the row count, whether
+  the result was truncated, and `path` (`read_only` or `distributed`). The full result stays
+  server-side. See [Distributed SQL](#distributed-sql-beta).
 - `atomic_collect_handle({ handle, offset?, limit? })` pages through the rows behind a
   handle, up to 1,000 rows per call. Handles expire after a period of disuse.
 
 Inspection tools, which let the agent reason about a query without running it:
 
-- `atomic_explain({ sql, stage })` returns the `analyzed`, `optimized`, or `physical` plan.
-  Plans come from `EXPLAIN VERBOSE`, and because DataFusion collapses an unchanged stage to
-  the literal `SAME TEXT AS ABOVE`, the previous stage's text is carried forward.
+- `atomic_explain({ sql, stage? })` returns the `analyzed`, `optimized`, `physical` or `stages`
+  plan, cut at 16 KiB (`truncated: true` when it was). Plans come from `EXPLAIN VERBOSE`, and
+  because DataFusion collapses an unchanged stage to the literal `SAME TEXT AS ABOVE`, the
+  previous stage's text is carried forward. `stages` is the distributed stage plan (each
+  stage's task count, inputs, output partitioning and operators) and the default when
+  distributed SQL is on. With distributed SQL off, `stages` falls back to the physical plan
+  with a `note`, and the default stays `optimized`.
 - `atomic_plan_tables({ sql })` lists the tables a query reads, from its logical plan.
 - `atomic_estimate_size({ sql })` estimates result rows and bytes from the physical plan's
   statistics. Read the caveat below.
@@ -372,6 +377,36 @@ points `HOME` at that directory for the process. `.atomic/cluster.toml` is read 
 `atomic` CLI, not by the engine, so it does not apply here. A live multi-process cluster is
 required to exercise the path; with no workers reachable, the first task fails with `worker
 handshake failed: no reachable workers found`.
+
+## Distributed SQL (beta)
+
+`atomic_sql` can run its query as stages on the cluster's workers instead of on the server.
+Both settings are required, and the server refuses to start with the first and not the second:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ATOMIC_MCP_CLUSTER` | none | The cluster, as above |
+| `ATOMIC_MCP_SQL_DISTRIBUTED` | `0` | `1` sends `SELECT`, `WITH`, `VALUES` and `TABLE` queries through the engine's `sqlDistributed` |
+| `ATOMIC_MCP_SQL_TASK_MEMORY_BYTES` | unlimited | Memory pool of each stage task, in bytes |
+
+It is off by default while it is in beta, for three reasons. Workers must run the same build as
+the server's addon, which a stock install does not guarantee. A result over
+`ATOMIC_MCP_SQL_MAX_ROWS` fails with an error that says to aggregate or add a `LIMIT`, instead
+of being truncated as on the default path. And a worker failure now surfaces as a query error.
+`EXPLAIN`, `DESCRIBE` and `SHOW` always run on the server.
+
+The result says which path ran. A distributed result adds
+`distributed: { placement, stageCount, stagePlan, stages }`: `placement` is `workers`, or
+`driver` when the engine has no workers; `stagePlan` is the `Stage N: tasks=..., inputs=[...],
+output=...` header of each stage; `stages` has `tasks`, `dispatched`, `reruns`, `workers` and
+`bytesToDriver` per stage. Both lists stop at 50 stages. Use `atomic_explain` for plan text.
+
+Every other safeguard applies to this path too: the statement check and the engine's read-only
+options, the row cap, the timeout, source registration confined to the data roots, and the
+handle budget. The tables are files, and every worker must be able to open the same paths. The
+npm addon registers no scalar UDFs for workers, so queries use built-in functions.
+`test/native.test.ts` runs this path against the real addon without workers (`placement:
+driver`); a live cluster needs workers built from the addon's binary and is not covered here.
 
 ## Scripts
 

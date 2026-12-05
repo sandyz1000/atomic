@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ServerDeps } from "./deps";
+import { boundText, isStageable, MAX_PLAN_BYTES } from "./distributed_summary";
 import type { PlanRow } from "./engine";
 import { errorMessage, fail, json } from "./result";
 import { assertReadOnlySql } from "./sql_policy";
@@ -21,7 +22,7 @@ function parseStatValue(raw: string): number | null {
 }
 
 export function registerIntrospectTools(server: McpServer, deps: ServerDeps) {
-  const { sql, roots } = deps;
+  const { sql, roots, config } = deps;
 
   function verbosePlan(query: string): PlanRow[] {
     assertReadOnlySql(query);
@@ -51,20 +52,40 @@ export function registerIntrospectTools(server: McpServer, deps: ServerDeps) {
     "atomic_explain",
     {
       description:
-        "Return a query's plan without executing it. `analyzed` is the resolved logical plan, `optimized` the plan after the optimizer, `physical` the execution plan.",
+        "Return a query's plan without executing it. `analyzed` is the resolved logical plan, `optimized` the plan after the optimizer, `physical` the execution plan, " +
+        "`stages` the distributed stage plan (each stage's task count, inputs, output partitioning and operators). " +
+        (config.sql.distributed
+          ? "The default is `stages`, the plan atomic_sql runs on the cluster. "
+          : "Distributed SQL is off on this server, so `stages` falls back to the physical plan. ") +
+        `Plan text is cut at ${MAX_PLAN_BYTES / 1024} KiB.`,
       inputSchema: {
         sql: z.string().describe("SQL query to explain"),
-        stage: z.enum(["analyzed", "optimized", "physical"]).default("optimized"),
+        stage: z.enum(["analyzed", "optimized", "physical", "stages"]).optional(),
       },
     },
     async ({ sql: query, stage }) => {
       try {
+        assertReadOnlySql(query);
+        const distributed = config.sql.distributed;
+        const asked = stage ?? (distributed ? "stages" : "optimized");
+        if (asked === "stages" && distributed && isStageable(query)) {
+          const bounded = boundText(sql.explainStages(query), MAX_PLAN_BYTES);
+          return json({ stage: "stages", plan: bounded.text, ...(bounded.truncated ? { truncated: true } : {}) });
+        }
+        // Not distributed, or a statement that does not split into stages (EXPLAIN, DESCRIBE).
+        const effective = asked === "stages" ? "physical" : asked;
         const rows = verbosePlan(query);
         const wanted =
-          stage === "analyzed" ? "analyzed_logical_plan" : stage === "optimized" ? "logical_plan" : "physical_plan";
+          effective === "analyzed" ? "analyzed_logical_plan" : effective === "optimized" ? "logical_plan" : "physical_plan";
         const found = rows.find((r) => r.plan_type === wanted);
         if (!found) return fail(`Plan stage '${wanted}' not produced. Stages seen: ${rows.map((r) => r.plan_type).join(", ")}`);
-        return json({ stage, plan: found.plan });
+        const bounded = boundText(found.plan, MAX_PLAN_BYTES);
+        return json({
+          stage: effective,
+          plan: bounded.text,
+          ...(bounded.truncated ? { truncated: true } : {}),
+          ...(asked === "stages" ? { note: "Showing the physical plan: this query does not run as distributed stages." } : {}),
+        });
       } catch (e) {
         return fail(errorMessage(e));
       }

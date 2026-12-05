@@ -1,4 +1,4 @@
-from typing import Callable, Generic, Iterable, Iterator, List, Optional, Tuple, TypeVar
+from typing import Callable, Dict, Generic, Iterable, Iterator, List, Optional, Tuple, TypedDict, TypeVar
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -376,12 +376,74 @@ class DataFrame:
     def to_arrow(self) -> "pyarrow.Table": ...  # requires pyarrow installed
 
 
+class SqlStageStats(TypedDict):
+    """One entry of ``SqlDistributedResult["stages"]``."""
+
+    stage_id: int
+    task_count: int
+    dispatched: int
+    reruns: int
+    workers: Dict[str, int]
+    bytes_to_driver: int
+
+
+class SqlDistributedResult(TypedDict):
+    """What ``SqlContext.sql_distributed`` returns."""
+
+    rows: List[dict]
+    schema: List[Tuple[str, str]]
+    row_count: int
+    placement: str  # "workers" or "driver"
+    plan: str
+    stages: List[SqlStageStats]
+
+
+class SqlError(Exception):
+    """Base class of every error ``SqlContext.sql_distributed`` raises."""
+
+    kind: str
+
+
+class SqlMemoryLimitError(SqlError): ...  # kind == "memory_limit"
+class SqlRowLimitError(SqlError): ...  # kind == "row_limit"
+class SqlTimeoutError(SqlError): ...  # kind == "timeout"
+class SqlDriverOnlyError(SqlError): ...  # kind == "driver_only"
+class SqlUnsupportedError(SqlError): ...  # kind == "unsupported"
+class SqlNotAllowedError(SqlError): ...  # kind == "not_allowed"
+class SqlCancelledError(SqlError): ...  # kind == "cancelled"
+class SqlStageError(SqlError): ...  # kind == "stage"
+class SqlDistributedError(SqlError): ...  # kind == "distributed"
+
+
 class SqlContext:
     """SQL execution context backed by DataFusion."""
 
-    def __init__(self) -> None: ...
+    def __init__(self, context: Optional["Context"] = None) -> None:
+        """``context`` lets ``sql_distributed`` run stages on that context's workers."""
+        ...
 
     def sql(self, query: str) -> DataFrame: ...
+
+    def sql_distributed(
+        self,
+        query: str,
+        *,
+        memory_bytes: Optional[int] = None,
+        max_rows: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> SqlDistributedResult:
+        """Run a read-only query as stages of tasks on the workers of ``context``.
+
+        Without workers the staged plan runs in this process (``placement == "driver"``).
+        DDL, DML, COPY and session statements raise ``SqlNotAllowedError``. ``memory_bytes``
+        is the pool of each stage task; ``max_rows`` fails the query instead of truncating it;
+        ``timeout_ms`` bounds the whole query.
+        """
+        ...
+
+    def explain_stages(self, query: str) -> str:
+        """The stage plan of a read-only query as text. Nothing is executed."""
+        ...
     def register_csv(self, name: str, path: str) -> None: ...
     def register_parquet(self, name: str, path: str) -> None: ...
     def register_json(self, name: str, path: str) -> None: ...

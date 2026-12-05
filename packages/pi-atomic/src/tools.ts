@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ServerDeps } from "./deps";
+import { distributedSummary, isStageable } from "./distributed_summary";
+import { SqlQueryError } from "./engine";
 import { errorMessage, fail, json, PREVIEW_ROWS, rowsPayload } from "./result";
 import { assertReadOnlySql } from "./sql_policy";
 
@@ -35,12 +37,17 @@ export function registerFixedTools(server: McpServer, deps: ServerDeps) {
     },
   );
 
+  const distributed = config.sql.distributed;
+
   server.registerTool(
     "atomic_sql",
     {
       description:
         "Run a read-only SQL query (SELECT, WITH, EXPLAIN) against registered tables. DDL, COPY, INSERT and SET statements are rejected. " +
         "Returns a handle plus a small preview, not the full result set; the server caps the rows kept and the time spent. " +
+        (distributed
+          ? "SELECT and WITH queries run as stages on the cluster's workers (beta) and fail, rather than truncate, when the result exceeds the row cap, so aggregate or add LIMIT; the result says which path ran and lists the stages. EXPLAIN, DESCRIBE and SHOW run on the server. "
+          : "") +
         "Prefer SQL for filtering, projection, joins and aggregates; " +
         (config.agentCode.enabled
           ? "use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name."
@@ -52,6 +59,21 @@ export function registerFixedTools(server: McpServer, deps: ServerDeps) {
     async ({ sql: query }) => {
       try {
         assertReadOnlySql(query);
+        if (distributed && isStageable(query)) {
+          const result = await sql.queryDistributed(query, {
+            maxRows: config.sql.maxRows,
+            timeoutMs: config.sql.timeoutMs,
+            memoryBytes: config.sql.taskMemoryBytes,
+          });
+          return json({
+            ...rowsPayload(handles, result.rows),
+            schema: result.schema.map(([column, type]) => ({ column, type })),
+            columns: result.schema.map(([column]) => column),
+            truncated: false,
+            path: "distributed",
+            distributed: distributedSummary(result),
+          });
+        }
         const result = await sql.query(query, config.sql);
         return json({
           ...rowsPayload(handles, result.rows),
@@ -59,8 +81,12 @@ export function registerFixedTools(server: McpServer, deps: ServerDeps) {
           columns: result.schema.map(([column]) => column),
           truncated: result.truncated,
           ...(result.truncated ? { maxRows: config.sql.maxRows } : {}),
+          path: "read_only",
         });
       } catch (e) {
+        if (e instanceof SqlQueryError && e.kind === "row_limit") {
+          return fail(`${e.message}. Distributed queries do not truncate: aggregate the data or add a LIMIT of at most ${config.sql.maxRows} rows.`);
+        }
         return fail(errorMessage(e));
       }
     },

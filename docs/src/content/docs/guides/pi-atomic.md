@@ -48,14 +48,14 @@ Data tools:
 | Tool | Purpose |
 |---|---|
 | `atomic_register_source({ name, path, format })` | Register a CSV, Parquet or JSON file or directory as a SQL table |
-| `atomic_sql({ sql })` | Run a read-only query. Returns a handle, the schema, the first 20 rows, the row count, and whether the result was truncated |
+| `atomic_sql({ sql })` | Run a read-only query. Returns a handle, the schema, the first 20 rows, the row count, whether the result was truncated, and which `path` ran (`read_only` or `distributed`; see [Distributed SQL](#distributed-sql-beta)) |
 | `atomic_collect_handle({ handle, offset?, limit? })` | Page through the rows behind a handle, up to 1,000 rows per call |
 
 Inspection tools:
 
 | Tool | Purpose |
 |---|---|
-| `atomic_explain({ sql, stage })` | `analyzed`, `optimized` or `physical` plan |
+| `atomic_explain({ sql, stage? })` | `analyzed`, `optimized`, `physical` or `stages` plan, cut at 16 KiB. `stages` is the distributed stage plan; without distributed SQL it falls back to the physical plan and says so |
 | `atomic_plan_tables({ sql })` | Tables a query reads |
 | `atomic_estimate_size({ sql })` | Estimated rows and bytes, each `number` or `null` when unavailable |
 | `atomic_list_tables()` | Registered tables |
@@ -129,6 +129,33 @@ refused. The engine receives the resolved path, not the one the client sent.
 A handle names rows stored in server memory so a result crosses the model's context
 once. Reading a handle renews its TTL. The store holds at most `ATOMIC_MCP_HANDLE_MAX_BYTES`
 of serialized rows; a result larger than the whole budget is not stored.
+
+## Distributed SQL (beta)
+
+With a cluster configured, `atomic_sql` can run its query as stages on the workers. It is off
+by default, and the server refuses to start with it on and no cluster:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ATOMIC_MCP_SQL_DISTRIBUTED` | `0` | `1` runs `SELECT`, `WITH`, `VALUES` and `TABLE` queries through `sqlDistributed`. Requires `ATOMIC_MCP_CLUSTER` |
+| `ATOMIC_MCP_SQL_TASK_MEMORY_BYTES` | unlimited | Memory pool of each stage task, in bytes |
+
+It is off by default for three reasons. Workers must run the same build as the server's
+addon, which a stock install does not guarantee. A result over `ATOMIC_MCP_SQL_MAX_ROWS` fails
+instead of being truncated, which differs from the default path. And a worker failure now
+reaches the agent as a query error. `EXPLAIN`, `DESCRIBE` and `SHOW` always run on the server.
+
+The result of `atomic_sql` says which path ran. A distributed result adds
+`distributed: { placement, stageCount, stagePlan, stages }`: `placement` is `workers` (or
+`driver` when the engine has no workers), `stagePlan` the `Stage N: tasks=...` header lines,
+and `stages` the task count, dispatches, reruns, worker count and bytes returned to the driver
+per stage. Both lists stop at 50 stages. `atomic_explain` returns the full stage plan text.
+
+Every other safeguard is unchanged: the statement check and the engine's read-only options,
+the row cap, the timeout, source registration only inside the data roots, and the handle
+budget. Limits of this mode: the tables are files, and every worker must be able to open the same
+paths. Scalar UDFs are available only if the driver and worker binaries register them with
+`register_scalar_udf!`, which the npm addon does not, so SQL here uses built-in functions.
 
 ## HTTP transport
 
@@ -207,6 +234,8 @@ task fails with `worker handshake failed: no reachable workers found`.
 | `ATOMIC_MCP_HANDLE_TTL_MS` | `900000` | Handle idle TTL |
 | `ATOMIC_MCP_HANDLE_MAX_BYTES` | `268435456` | Handle store budget |
 | `ATOMIC_MCP_CLUSTER` | none | Cluster JSON document |
+| `ATOMIC_MCP_SQL_DISTRIBUTED` | `0` | Run queries as stages on the cluster (beta); needs `ATOMIC_MCP_CLUSTER` |
+| `ATOMIC_MCP_SQL_TASK_MEMORY_BYTES` | unlimited | Memory pool of each distributed stage task |
 | `ATOMIC_MCP_AGENT_CODE` | `1` for stdio and loopback HTTP, `0` otherwise | Register `atomic_transform` |
 | `ATOMIC_MCP_CODE_TIMEOUT_SECS` | engine default (60) | Per-job wall-clock limit; can only be lowered |
 | `ATOMIC_MCP_CODE_HEAP_MB` | engine default (256) | Per-job memory limit; can only be lowered |

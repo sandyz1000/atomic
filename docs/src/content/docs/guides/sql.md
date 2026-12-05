@@ -62,13 +62,66 @@ Requirements and limits:
   files"). Use `sql()` for them.
 - A table registered from in-memory batches is embedded in every stage plan that reads it;
   keep it small.
-- UDFs are not shipped; a plan that names one fails on the worker with a typed error.
+- Scalar UDFs registered with `register_scalar_udf!` in the driver and worker binary can be
+  used by name (see below). Any other UDF, and every Python or JavaScript UDF, is not
+  shipped; a plan that names one fails on the worker with a typed error.
 - Driver and workers must be the same build and architecture.
 - Without workers (a local `Context` or none), `sql_distributed` runs the staged plan in
   the driver process.
 - A worker lost mid-query costs only the tasks it held: the scheduler reruns them and
   retries the readers. Shuffle output of a finished query stays in the workers' shuffle
   caches until the worker restarts.
+
+### Scalar UDFs by name
+
+```rust
+use atomic_sql::register_scalar_udf;
+
+register_scalar_udf!("double_it", || double_it_udf());   // fn() -> ScalarUDF
+
+let result = ctx.sql_distributed("SELECT k, SUM(double_it(v)) FROM t GROUP BY k").await?;
+```
+
+The plan carries the name; each worker builds the function from its own registry. The
+registration is part of the registry fingerprint, so a worker built without it is refused
+when it registers, and a changed constructor expression changes the fingerprint. The hash does
+not cover functions the constructor calls, so rename the UDF when only a callee changes. Only
+scalar UDFs are supported.
+
+### From Node.js and Python
+
+Both bindings expose the same call over a `Context`. Pass the `Context` to the SQL context so
+it can reach the workers; without workers the staged plan runs in the process.
+
+```typescript
+const ctx = new Context();
+const sql = new SqlContext(ctx);
+sql.registerParquet("events", "/shared/events");
+const result = await sql.sqlDistributed("SELECT user_id, COUNT(*) AS n FROM events GROUP BY user_id", {
+  maxRows: 100_000, timeoutMs: 60_000, memoryBytes: 512 * 1024 * 1024,
+});
+result.rows; result.stages; result.plan; result.placement;   // "workers" or "driver"
+```
+
+```python
+sql = SqlContext(Context())
+sql.register_parquet("events", "/shared/events")
+result = sql.sql_distributed("SELECT user_id, COUNT(*) AS n FROM events GROUP BY user_id",
+                             max_rows=100_000, timeout_ms=60_000, memory_bytes=512 * 1024 * 1024)
+result["rows"], result["stages"], result["plan"], result["placement"]
+```
+
+The statement check is the one `queryReadOnly` uses: DDL, DML, `COPY ... TO` and session
+statements are rejected. A failure carries a `kind` (`memory_limit`, `row_limit`, `timeout`,
+`driver_only`, `unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`): a `kind`
+property and an `ATOMIC_SQL_<KIND>` `code` on the JavaScript error, a subclass of `SqlError`
+with a `kind` attribute in Python. `explainStages(sql)` / `explain_stages(sql)` return the stage
+plan without running it. The row cap fails the query; it never truncates.
+
+Tables registered from an RDD in these bindings are copied into driver memory as batches and
+embedded in the plan of every stage that reads them, so keep them small. The binding tests run
+without workers; the worker path is tested through the Rust cluster tests, because workers must
+be built from the same binary as the addon.
 
 Limits from `QueryLimits` apply per task on the workers: `memory_bytes` is each task's
 memory pool (operators spill to disk under it), `timeout` stops tasks and the job, and

@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::context::JsContext;
 use crate::rdd::JsRdd;
 
 use datafusion::arrow::array::{
@@ -13,13 +14,14 @@ use datafusion::arrow::array::{
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::dataframe::DataFrame as DFDataFrame;
-use datafusion::execution::context::{SQLOptions, SessionContext};
+use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::col as df_col;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use atomic_sql::context::AtomicSqlContext;
+use atomic_sql::read_only_options;
 
 /// Convert any DataFusion/Arrow error into the napi `Error` this module returns
 /// almost everywhere — the one piece of near-identical boilerplate repeated across
@@ -803,16 +805,6 @@ impl JsDataFrame {
     }
 }
 
-/// DataFusion options for statements that come from an untrusted caller: queries only,
-/// with DDL (`CREATE EXTERNAL TABLE`, `DROP`), DML (`INSERT`, `COPY ... TO`) and session
-/// statements (`SET`, transactions) rejected before anything executes.
-fn read_only_options() -> SQLOptions {
-    SQLOptions::new()
-        .with_allow_ddl(false)
-        .with_allow_dml(false)
-        .with_allow_statements(false)
-}
-
 /// Result of `SqlContext.queryReadOnly`.
 #[napi(object)]
 pub struct ReadOnlyQueryResult {
@@ -905,16 +897,23 @@ impl Task for ReadOnlyQuery {
 /// ```
 #[napi(js_name = "SqlContext")]
 pub struct JsSqlContext {
-    inner: Arc<AtomicSqlContext>,
+    pub(crate) inner: Arc<AtomicSqlContext>,
     session: Arc<SessionContext>,
 }
 
 #[napi]
 impl JsSqlContext {
     /// Create an SQL context.
+    ///
+    /// @param context - Optional compute `Context`. Pass one built for a cluster
+    ///   (`ATOMIC_DEPLOYMENT_MODE=distributed`) to let `sqlDistributed` run stages on its
+    ///   workers; without it, or with a local context, `sqlDistributed` runs in this process.
     #[napi(constructor)]
-    pub fn new() -> Result<Self> {
-        let inner = Arc::new(AtomicSqlContext::new());
+    pub fn new(context: Option<&JsContext>) -> Result<Self> {
+        let inner = Arc::new(match context {
+            Some(context) => AtomicSqlContext::with_compute(Arc::clone(&context.inner)),
+            None => AtomicSqlContext::new(),
+        });
         let session = Arc::new(inner.inner().clone());
         Ok(Self { inner, session })
     }

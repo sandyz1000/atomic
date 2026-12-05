@@ -6,6 +6,7 @@ mod graph;
 mod rdd;
 mod sandbox;
 mod sql;
+mod sql_distributed;
 mod streaming;
 mod structured;
 
@@ -15,6 +16,9 @@ pub use graph::JsGraph;
 pub use rdd::JsRdd;
 pub use sandbox::{SandboxTask, sandbox_dry_run, sandbox_transform, sandbox_validate};
 pub use sql::{JsDataFrame, JsSqlContext};
+pub use sql_distributed::{
+    DistributedSqlTask, SqlDistributedOptions, SqlDistributedResult, SqlStageStats,
+};
 pub use streaming::{JsBatchQueue, JsDStream, JsStreamingContext};
 pub use structured::{
     AggSpec, JsAgg, JsSessionBuilder, JsSink, JsStreamWriter, JsStreamingDataFrame,

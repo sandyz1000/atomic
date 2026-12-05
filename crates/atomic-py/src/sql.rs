@@ -17,6 +17,8 @@ use pyo3::types::{PyDict, PyList};
 
 use atomic_sql::context::AtomicSqlContext;
 
+use crate::context::PyContext;
+
 /// Convert any DataFusion/Arrow error into the `PyRuntimeError` this module returns
 /// almost everywhere — the one piece of near-identical boilerplate repeated across
 /// every `DataFrame`/`SqlContext` method (~50 call sites); collapsing it here keeps
@@ -923,7 +925,7 @@ impl PyDataFrame {
 /// ```
 #[pyclass(name = "SqlContext")]
 pub struct PySqlContext {
-    inner: Arc<AtomicSqlContext>,
+    pub(crate) inner: Arc<AtomicSqlContext>,
     session: Arc<SessionContext>,
 }
 
@@ -932,9 +934,17 @@ impl PySqlContext {
     /// Create an SQL context.
     ///
     /// No arguments required. Parallelism defaults to the number of logical CPUs.
+    ///
+    /// `context` is an optional compute `Context`. Pass one built for a cluster
+    /// (`ATOMIC_DEPLOYMENT_MODE=distributed`) to let `sql_distributed` run stages on its workers;
+    /// without it, or with a local context, `sql_distributed` runs in this process.
     #[new]
-    pub fn new() -> PyResult<Self> {
-        let inner = Arc::new(AtomicSqlContext::new());
+    #[pyo3(signature = (context=None))]
+    pub fn new(context: Option<PyRef<'_, PyContext>>) -> PyResult<Self> {
+        let inner = Arc::new(match context {
+            Some(context) => AtomicSqlContext::with_compute(Arc::clone(&context.inner)),
+            None => AtomicSqlContext::new(),
+        });
         let session = Arc::new(inner.inner().clone());
         Ok(Self { inner, session })
     }

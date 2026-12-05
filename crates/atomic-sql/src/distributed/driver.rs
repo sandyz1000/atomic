@@ -9,7 +9,7 @@ use atomic_scheduler::{SchedulerError, SqlJob, SqlJobStage, SqlStageStats};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::execution::context::SessionContext;
+use datafusion::execution::context::{SQLOptions, SessionContext};
 use datafusion::physical_plan::ExecutionPlan;
 
 use super::task::decode_result_rows;
@@ -17,7 +17,8 @@ use crate::conf::QueryLimits;
 use crate::errors::{AtomicSqlError, Result};
 use crate::rdd_table::RddScanExec;
 use crate::stages::{
-    AtomicPhysicalCodec, LocalStageRunner, StageSplitter, StagedQuery, plan_for_stages,
+    AtomicPhysicalCodec, LocalStageRunner, StageRunError, StageSplitter, StagedQuery,
+    plan_for_stages_with,
 };
 
 /// Where a query ran.
@@ -55,9 +56,10 @@ pub(crate) async fn run(
     compute: Option<&Arc<Context>>,
     query: &str,
     limits: &QueryLimits,
+    options: SQLOptions,
 ) -> Result<DistributedQuery> {
     std::hint::black_box(super::worker::registered_key());
-    let plan = plan_for_stages(session, query).await?;
+    let plan = plan_for_stages_with(session, query, options).await?;
     if reads_rdd_table(&plan)? {
         return Err(AtomicSqlError::DriverOnly(RDD_TABLE_MESSAGE.to_string()));
     }
@@ -66,10 +68,7 @@ pub(crate) async fn run(
     let plan_text = staged.to_string();
 
     let Some(compute) = compute.filter(|compute| compute.is_distributed()) else {
-        let batches = LocalStageRunner::new(session)
-            .run(&staged)
-            .await
-            .map_err(|e| AtomicSqlError::Execution(e.to_string()))?;
+        let batches = run_on_driver(session, &staged, limits).await?;
         check_rows(&batches, limits)?;
         return Ok(DistributedQuery {
             schema,
@@ -96,6 +95,38 @@ pub(crate) async fn run(
         placement: Placement::Workers,
         stages: output.stats,
         plan: plan_text,
+    })
+}
+
+/// Run the staged plan in this process, within the job's timeout.
+///
+/// With a timeout the plan runs on its own task: a stage that never yields to the runtime cannot
+/// be interrupted, but the caller still gets `Timeout` on time while the abandoned task is
+/// aborted at its next yield.
+async fn run_on_driver(
+    session: &SessionContext,
+    staged: &StagedQuery,
+    limits: &QueryLimits,
+) -> Result<Vec<RecordBatch>> {
+    let outcome = match limits.timeout {
+        Some(timeout) => {
+            let (session, staged) = (session.clone(), staged.clone());
+            let mut task =
+                tokio::spawn(async move { LocalStageRunner::new(&session).run(&staged).await });
+            match tokio::time::timeout(timeout, &mut task).await {
+                Ok(joined) => joined.map_err(|e| AtomicSqlError::Internal(e.to_string()))?,
+                Err(_) => {
+                    task.abort();
+                    return Err(AtomicSqlError::Timeout(timeout));
+                }
+            }
+        }
+        None => LocalStageRunner::new(session).run(staged).await,
+    };
+    outcome.map_err(|error| match error {
+        StageRunError::Task { source, .. } | StageRunError::Stage { source, .. } => {
+            AtomicSqlError::from(source)
+        }
     })
 }
 

@@ -37,14 +37,17 @@ pub mod errors;
 pub mod rdd_table;
 pub mod schema;
 pub mod stages;
+pub mod udf_registry;
 
 // Re-export the most commonly used types at the crate root.
 pub use conf::QueryLimits;
 pub use context::AtomicSqlContext;
 pub use context::DataFormat;
+pub use context::read_only_options;
 pub use dataframe::DataFrame;
-pub use errors::{AtomicSqlError, Result};
+pub use errors::{AtomicSqlError, Result, SqlErrorKind};
 pub use rdd_table::RddTableProvider;
+pub use udf_registry::{ScalarUdfEntry, UdfError};
 
 // Re-export DataFusion's expression helpers so users don't need a direct
 // `datafusion` dependency for common operations.

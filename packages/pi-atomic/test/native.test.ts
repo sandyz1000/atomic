@@ -197,3 +197,68 @@ workerSuite("task worker process", () => {
     expect(ticks).toBeGreaterThan(5);
   });
 });
+
+/**
+ * Distributed SQL through the real binding. The test process has no cluster, so the engine's
+ * compute context is local and the staged plan runs in process (`placement: "driver"`); the
+ * workers path is covered by the Rust cluster tests, because workers must be the same build as
+ * the addon.
+ */
+nativeSuite("distributed SQL with the real engine", () => {
+  const limits = { maxRows: 1000, timeoutMs: 20_000 };
+  let distributed: import("../src/native_engine").NativeSqlEngine;
+
+  beforeAll(async () => {
+    const { NativeSqlEngine } = await import("../src/native_engine");
+    distributed = new NativeSqlEngine({ distributed: true });
+    distributed.registerSource("orders", join(root, "orders.csv"), "csv");
+  });
+
+  it("returns the rows the read-only path returns, plus stages", async () => {
+    const sql = "SELECT region, SUM(amount) AS total FROM orders GROUP BY region ORDER BY region";
+    const staged = await distributed.queryDistributed(sql, limits);
+    const readOnly = await engine.query(sql, limits);
+    expect(staged.rows).toEqual(readOnly.rows);
+    expect(staged.schema).toEqual(readOnly.schema);
+    expect(staged.placement).toBe("driver");
+    expect(staged.plan).toContain("Stage 1");
+    expect(distributed.explainStages(sql)).toContain("mode=Partial");
+  });
+
+  it("fails with typed errors, never truncating", async () => {
+    await expect(distributed.queryDistributed("SELECT * FROM orders", { ...limits, maxRows: 10 })).rejects.toMatchObject({
+      name: "SqlQueryError",
+      kind: "row_limit",
+    });
+    await expect(distributed.queryDistributed("DROP TABLE orders", limits)).rejects.toMatchObject({ kind: "not_allowed" });
+    await expect(distributed.queryDistributed(`COPY (SELECT 1) TO '${scratch}/x.csv'`, limits)).rejects.toMatchObject({ kind: "not_allowed" });
+    expect(() => distributed.explainStages("DROP TABLE orders")).toThrow();
+    expect(distributed.tableNames()).toEqual(["orders"]);
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  it("serves atomic_sql and atomic_explain over the distributed path", async () => {
+    const config = loadConfig(
+      {
+        ATOMIC_MCP_DATA_ROOTS: root,
+        ATOMIC_MCP_CLUSTER: JSON.stringify({ driver: "10.0.0.5", workers: ["atomic@10.0.0.6:10001"], token: "t".repeat(24) }),
+        ATOMIC_MCP_SQL_DISTRIBUTED: "1",
+      },
+      root,
+    );
+    const session = await connectInMemory({ ...deps, config, sql: distributed });
+    const out = jsonOf(await call(session.client, "atomic_sql", { sql: "SELECT region, COUNT(*) AS n FROM orders GROUP BY region ORDER BY region" }));
+    expect(out.path).toBe("distributed");
+    expect(out.previewRows).toEqual([
+      { region: "east", n: 25 },
+      { region: "west", n: 25 },
+    ]);
+    expect(out.distributed.stageCount).toBeGreaterThan(1);
+    const plan = jsonOf(await call(session.client, "atomic_explain", { sql: "SELECT region, COUNT(*) FROM orders GROUP BY region" }));
+    expect(plan.stage).toBe("stages");
+    expect(plan.plan).toContain("Stage 1");
+    const hostile = await call(session.client, "atomic_sql", { sql: `COPY (SELECT 1) TO '${scratch}/y.csv'` });
+    expect(hostile.isError).toBe(true);
+    await session.close();
+  });
+});

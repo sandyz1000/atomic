@@ -154,6 +154,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (worker killed after the map stage, mid-reduce and during a fetch; all workers killed; worker
   restarted empty; memory bomb; row cap; cancellation; timeout; driver killed).
 
+- `SqlContext.sqlDistributed(sql, { memoryBytes, maxRows, timeoutMs })` and `explainStages` in
+  `@atomic-compute/js`, and `SqlContext.sql_distributed(...)` and `explain_stages` in `atomic-py`,
+  run distributed SQL from Node and Python over the `Context` passed to `SqlContext(context)`.
+  They always apply the read-only options (`atomic_sql::read_only_options`, now shared with
+  `queryReadOnly`), enforce the limits per call, and fail with a typed kind (`memory_limit`,
+  `row_limit`, `timeout`, `driver_only`, `unsupported`, `not_allowed`, ...): `error.kind` and
+  `error.code` in JavaScript, `SqlError` subclasses in Python. `AtomicSqlContext` gains
+  `sql_distributed_with`, `explain_stages_with` and `AtomicSqlError::kind()`.
+- `register_scalar_udf!` registers a scalar UDF at compile time so a distributed plan can name
+  it; each worker builds it from its own binary. The registration is a `sql_udf::<name>` task
+  entry, so it is part of `REGISTRY_FINGERPRINT` and a worker without it is refused at
+  registration. `atomic_compute::registry::fingerprint_of` exposes the fold. Aggregate, window,
+  Python and JavaScript UDFs are not shipped.
+- Without workers, `sql_distributed` now enforces the timeout and memory limit on the
+  in-process run too.
+
 ### Deploy
 
 - `deploy/Dockerfile` builds with Rust 1.90 and runs as a non-root user; the new
@@ -180,6 +196,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Host allow-list.
 - Tasks run in a child process with a timeout; handles have a TTL and a byte budget.
 - `ATOMIC_MCP_CLUSTER` configures distributed execution.
+- `ATOMIC_MCP_SQL_DISTRIBUTED=1` (off by default, beta) runs `atomic_sql` as stages on the
+  cluster, and the result states which `path` ran with the stage headers and per-stage task
+  counts. `ATOMIC_MCP_SQL_TASK_MEMORY_BYTES` sets each stage task's memory pool. `atomic_explain`
+  gains a `stages` plan and no longer declares a schema default for `stage`; its default is
+  `stages` with distributed SQL on and `optimized` otherwise.
 - Relational tasks `atomic_reduce_by_key` and `atomic_join`.
 
 ### Testing

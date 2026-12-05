@@ -199,6 +199,15 @@ Limits, enforced per task on the worker and for the whole job on the driver:
 | `max_rows` | A result task over the cap fails with `RowLimitExceeded`; the driver also checks the total. |
 | `timeout` | Budget of every task and of the whole job; the job fails with `Timeout`. |
 
+`sql_distributed_with(query, &limits, options)` takes the limits and the statement rules per
+call. `limits` replaces the context's own for that query. `options` is a DataFusion `SQLOptions`:
+pass `atomic_sql::read_only_options()` for SQL from an untrusted caller, and DDL, DML, `COPY`
+and session statements fail with `AtomicSqlError::NotAllowed` before anything runs.
+`explain_stages_with` takes the same options. `AtomicSqlError::kind()` returns a `SqlErrorKind`
+(`memory_limit`, `row_limit`, `timeout`, `driver_only`, `unsupported`, `not_allowed`,
+`cancelled`, `stage`, `distributed`, `sql`, `other`), the names the Node and Python bindings
+expose. With no workers, the timeout and the memory limit apply to the in-process run too.
+
 Cancelling the job (`Context::cancel_job`) or losing the driver closes the connection to each
 worker, and the worker stops the running stage task.
 
@@ -214,8 +223,9 @@ Limits and gaps:
 - A table registered from in-memory batches is embedded in the serialized plan of every stage
   that reads it. Keep such tables small; a plan larger than the frame cap
   (`ATOMIC_MAX_FRAME_LEN`) fails with a typed error.
-- User-defined functions are not shipped. A plan that names one fails to decode on the worker
-  with a typed error.
+- Only scalar UDFs registered with `register_scalar_udf!` are available on workers; see
+  [Scalar UDFs by name](#scalar-udfs-by-name). A plan that names any other UDF fails to decode
+  on the worker with a typed error.
 - Plan nodes outside the splitter's list are refused with `SplitError::Unsupported`. Workers
   also refuse write nodes (`DataSinkExec`).
 - Driver and workers must be the same build and architecture: hash join and aggregate buckets
@@ -233,6 +243,38 @@ Limits and gaps:
 - A sorted `DataSourceExec` loses `sort_order_for_reorder` and `reverse_row_groups` across
   `datafusion-proto` 54.1. The differential corpus passes; the semantic effect is not otherwise
   verified.
+
+### Scalar UDFs by name
+
+A scalar UDF can appear in a distributed plan if the driver and every worker binary
+register it at compile time. The plan carries only the UDF's name; each process builds the
+function from its own registry.
+
+```rust
+use atomic_sql::register_scalar_udf;
+
+fn double_it() -> ScalarUDF { /* create_udf("double_it", ...) or ScalarUDF::new_from_impl(..) */ }
+
+register_scalar_udf!("double_it", || double_it());
+```
+
+- The name must equal the `name()` of the UDF the constructor builds, and must not collide
+  with a built-in function. `AtomicSqlContext::new`, `with_config`, `with_compute` and the
+  builder register every UDF of the binary on their session. A context made with
+  `from_session` does not; call `atomic_sql::udf_registry::register_scalar_udfs` on it.
+- Each registration also submits a task-registry entry named `sql_udf::<name>`, so it is part
+  of the registry fingerprint. A worker built without the UDF, or with a different constructor
+  expression, advertises another fingerprint and is refused at registration. The hash covers
+  the tokens of the constructor expression, not the functions it calls: rename the UDF when
+  only a callee changes.
+- A plan that names a UDF the worker does not have (for example one registered only on the
+  driver's session with `register_udf`) fails with a typed decode error that names it.
+- Scalar UDFs only. Aggregate and window UDFs, Python UDFs and JavaScript UDFs are not
+  shipped.
+
+Node and Python expose the same call: `SqlContext.sqlDistributed(sql, { memoryBytes, maxRows,
+timeoutMs })` in `@atomic-compute/js` and `SqlContext.sql_distributed(sql, memory_bytes=,
+max_rows=, timeout_ms=)` in `atomic-compute`. Both always apply the read-only options.
 
 ## Distributed stages
 

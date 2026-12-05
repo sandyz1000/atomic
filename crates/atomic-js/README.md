@@ -430,6 +430,31 @@ atomic ship --workers user@host1,user@host2
   `ATOMIC_CODE_MAX_SOURCE_BYTES` (65536). Executions are appended to the JSONL file named by
   `ATOMIC_AUDIT_LOG`; row data is never logged.
 
+## Distributed SQL
+
+`new SqlContext(context?)` takes an optional `Context`. With one, `sqlDistributed` runs a
+read-only query as stages of tasks on the workers of that `Context` (`ATOMIC_DEPLOYMENT_MODE=
+distributed`), off the event loop. Without workers it runs the staged plan in this process.
+
+```typescript
+const sql = new SqlContext(new Context());
+sql.registerParquet("events", "/shared/events");
+const { rows, stages, plan, placement } = await sql.sqlDistributed(
+  "SELECT user_id, COUNT(*) AS n FROM events GROUP BY user_id",
+  { maxRows: 100_000, timeoutMs: 60_000, memoryBytes: 512 * 1024 * 1024 },
+);
+sql.explainStages("SELECT ..."); // the stage plan, nothing executed
+```
+
+DDL, DML, `COPY ... TO` and session statements reject (the same options as `queryReadOnly`).
+A rejection carries `error.kind` (`memory_limit`, `row_limit`, `timeout`, `driver_only`,
+`unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `sql`, `other`) and
+`error.code` (`ATOMIC_SQL_` plus the upper-cased kind). `maxRows` fails the query; it never
+truncates. Every worker must open the same paths, and workers must be built from the same
+binary as this addon, so a stock install without such workers uses the in-process fallback.
+Tables from `registerRdd` are copied into driver memory and embedded in the stage plans. The
+addon registers no UDFs for workers.
+
 ## Sandboxed agent code
 
 `sandboxTransform(language, op, source, rowsJson, limitsJson?)` runs one agent-written function

@@ -10,6 +10,59 @@ export interface QueryLimits {
   timeoutMs: number;
 }
 
+/** Limits of a distributed query. `memoryBytes` is the pool of each stage task. */
+export interface DistributedLimits extends QueryLimits {
+  memoryBytes?: number;
+}
+
+/** What ran for one stage of a distributed query. */
+export interface StageStats {
+  stageId: number;
+  taskCount: number;
+  /** Tasks sent to workers, reruns and retries included. */
+  dispatched: number;
+  reruns: number;
+  /** Successful tasks per worker. */
+  workers: Record<string, number>;
+  /** Result bytes returned to the driver; zero for every stage but the final one. */
+  bytesToDriver: number;
+}
+
+export interface DistributedResult {
+  schema: [string, string][];
+  rows: unknown[];
+  /** `workers` when stage tasks ran on workers, `driver` when the engine had none and ran the staged plan itself. */
+  placement: "workers" | "driver";
+  /** The stage plan text, unbounded; callers cut it. */
+  plan: string;
+  stages: StageStats[];
+}
+
+/** Why a query failed, as the engine classifies it. */
+export type SqlErrorKind =
+  | "memory_limit"
+  | "row_limit"
+  | "timeout"
+  | "driver_only"
+  | "unsupported"
+  | "not_allowed"
+  | "cancelled"
+  | "stage"
+  | "distributed"
+  | "sql"
+  | "other";
+
+/** A distributed query the engine rejected or could not finish; `kind` is the engine's category. */
+export class SqlQueryError extends Error {
+  constructor(
+    message: string,
+    readonly kind: SqlErrorKind,
+  ) {
+    super(message);
+    this.name = "SqlQueryError";
+  }
+}
+
 export interface QueryResult {
   /** `[column, type]` pairs in result order. */
   schema: [string, string][];
@@ -30,6 +83,13 @@ export interface SqlEngine {
   tableNames(): string[];
   /** Run a read-only query off the event loop, within the row and time limits. */
   query(sql: string, limits: QueryLimits): Promise<QueryResult>;
+  /**
+   * Run a read-only query as stages on the cluster's workers (or in process when the engine
+   * has none). Fails with `SqlQueryError` instead of truncating past `maxRows`.
+   */
+  queryDistributed(sql: string, limits: DistributedLimits): Promise<DistributedResult>;
+  /** The distributed stage plan of a read-only statement, as text; nothing is executed. */
+  explainStages(sql: string): string;
   /** `EXPLAIN VERBOSE` rows for a read-only statement; plans without executing it. */
   explain(sql: string): PlanRow[];
   /** Column names, types and nullability of a registered table. */

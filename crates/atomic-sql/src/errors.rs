@@ -59,6 +59,11 @@ pub enum AtomicSqlError {
         message: String,
     },
 
+    /// The statement is a kind the caller's [`SQLOptions`](datafusion::execution::context::SQLOptions)
+    /// refuse: DDL, DML, `COPY` or a session statement under read-only options.
+    #[error("statement not allowed: {0}")]
+    NotAllowed(String),
+
     #[error("query job {0} was cancelled")]
     Cancelled(usize),
 
@@ -68,13 +73,85 @@ pub enum AtomicSqlError {
     Distributed(String),
 }
 
+/// What the plan checks of `SQLOptions::verify_plan` say when they refuse a statement.
+const NOT_ALLOWED_PREFIXES: [&str; 3] = [
+    "DDL not supported",
+    "DML not supported",
+    "Statement not supported",
+];
+
 impl From<DataFusionError> for AtomicSqlError {
     fn from(error: DataFusionError) -> Self {
         match error.find_root() {
             DataFusionError::ResourcesExhausted(message) => {
                 Self::MemoryLimitExceeded(message.clone())
             }
+            DataFusionError::Plan(message)
+                if NOT_ALLOWED_PREFIXES
+                    .iter()
+                    .any(|prefix| message.starts_with(prefix)) =>
+            {
+                Self::NotAllowed(message.clone())
+            }
             _ => Self::DataFusion(error),
+        }
+    }
+}
+
+/// The category of an [`AtomicSqlError`], stable across language bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlErrorKind {
+    MemoryLimit,
+    RowLimit,
+    Timeout,
+    DriverOnly,
+    Unsupported,
+    NotAllowed,
+    Cancelled,
+    Stage,
+    Distributed,
+    Sql,
+    Other,
+}
+
+impl SqlErrorKind {
+    /// The snake_case name bindings expose, for example `memory_limit`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryLimit => "memory_limit",
+            Self::RowLimit => "row_limit",
+            Self::Timeout => "timeout",
+            Self::DriverOnly => "driver_only",
+            Self::Unsupported => "unsupported",
+            Self::NotAllowed => "not_allowed",
+            Self::Cancelled => "cancelled",
+            Self::Stage => "stage",
+            Self::Distributed => "distributed",
+            Self::Sql => "sql",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl AtomicSqlError {
+    /// The category of this error. A plan that cannot be split counts as `Unsupported`.
+    pub fn kind(&self) -> SqlErrorKind {
+        match self {
+            Self::MemoryLimitExceeded(_) => SqlErrorKind::MemoryLimit,
+            Self::RowLimitExceeded { .. } => SqlErrorKind::RowLimit,
+            Self::Timeout(_) => SqlErrorKind::Timeout,
+            Self::DriverOnly(_) => SqlErrorKind::DriverOnly,
+            Self::Unsupported(_) | Self::Split(_) => SqlErrorKind::Unsupported,
+            Self::NotAllowed(_) => SqlErrorKind::NotAllowed,
+            Self::Cancelled(_) => SqlErrorKind::Cancelled,
+            Self::Stage { .. } => SqlErrorKind::Stage,
+            Self::Distributed(_) => SqlErrorKind::Distributed,
+            Self::DataFusion(_) | Self::Parse(_) | Self::Schema(_) | Self::TableNotFound(_) => {
+                SqlErrorKind::Sql
+            }
+            Self::Arrow(_) | Self::Execution(_) | Self::Io(_) | Self::Internal(_) => {
+                SqlErrorKind::Other
+            }
         }
     }
 }

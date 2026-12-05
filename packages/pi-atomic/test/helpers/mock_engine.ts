@@ -1,15 +1,19 @@
-import type {
-  CodeEngine,
+import {
+  SqlQueryError,
+  type CodeEngine,
   CodeError,
   CodeLanguage,
   CodeLimits,
   CodeOp,
   CodeOutcome,
+  DistributedLimits,
+  DistributedResult,
   PlanRow,
   QueryLimits,
   QueryResult,
   SourceFormat,
   SqlEngine,
+  SqlErrorKind,
   TaskRunner,
 } from "../../src/engine";
 import { WireContext } from "./wire_context";
@@ -29,6 +33,11 @@ export class MockSqlEngine implements SqlEngine {
   readonly tables = new Map<string, { path: string; format: SourceFormat }>();
   readonly queries: string[] = [];
   readonly explained: string[] = [];
+  readonly distributedQueries: { sql: string; limits: DistributedLimits }[] = [];
+  readonly stagesExplained: string[] = [];
+  /** Plan text `explainStages` returns and the stage header lines `queryDistributed` reports. */
+  stagePlan = "Stage 1: tasks=4, inputs=[], output=Hash([id@0], 4)\n  DataSourceExec\nStage 2: tasks=1, inputs=[1], output=Result\n  AggregateExec";
+  failDistributedWith: { message: string; kind: SqlErrorKind } | undefined;
   rows: unknown[] = DEFAULT_ROWS;
   queryDelayMs = 0;
   failWith: string | undefined;
@@ -58,6 +67,35 @@ export class MockSqlEngine implements SqlEngine {
       rows: this.rows.slice(0, limits.maxRows),
       truncated: this.rows.length > limits.maxRows,
     };
+  }
+
+  async queryDistributed(sql: string, limits: DistributedLimits): Promise<DistributedResult> {
+    this.distributedQueries.push({ sql, limits });
+    if (this.failDistributedWith !== undefined) {
+      throw new SqlQueryError(this.failDistributedWith.message, this.failDistributedWith.kind);
+    }
+    if (this.rows.length > limits.maxRows) {
+      throw new SqlQueryError(`query result exceeds the row limit of ${limits.maxRows}`, "row_limit");
+    }
+    return {
+      schema: [
+        ["id", "Int64"],
+        ["region", "Utf8"],
+        ["amount", "Int64"],
+      ],
+      rows: this.rows,
+      placement: "workers",
+      plan: this.stagePlan,
+      stages: [
+        { stageId: 1, taskCount: 4, dispatched: 4, reruns: 0, workers: { "worker-a": 2, "worker-b": 2 }, bytesToDriver: 0 },
+        { stageId: 2, taskCount: 1, dispatched: 1, reruns: 0, workers: { "worker-a": 1 }, bytesToDriver: 120 },
+      ],
+    };
+  }
+
+  explainStages(sql: string): string {
+    this.stagesExplained.push(sql);
+    return this.stagePlan;
   }
 
   explain(sql: string): PlanRow[] {

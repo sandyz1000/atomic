@@ -1,7 +1,17 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SqlContext } from "@atomic-compute/js";
-import type { PlanRow, QueryLimits, QueryResult, SourceFormat, SqlEngine } from "./engine";
+import {
+  SqlQueryError,
+  type DistributedLimits,
+  type DistributedResult,
+  type PlanRow,
+  type QueryLimits,
+  type QueryResult,
+  type SourceFormat,
+  type SqlEngine,
+  type SqlErrorKind,
+} from "./engine";
 
 /** The binding's `exports` map blocks the `./package.json` subpath, so walk up from the resolved entry. */
 export function engineVersion(): string {
@@ -26,10 +36,15 @@ export function engineVersion(): string {
 export class NativeSqlEngine implements SqlEngine {
   private readonly sql: SqlContext;
 
-  constructor() {
+  /**
+   * With `distributed`, the SQL context is built over a compute `Context`, which reads the
+   * cluster from the environment (`ATOMIC_DEPLOYMENT_MODE`, `hosts.conf`). Without it the
+   * context never contacts a worker.
+   */
+  constructor(options: { distributed?: boolean } = {}) {
     // Loaded here, not at module scope, so importing this file does not require the addon.
-    const { SqlContext: Native } = require("@atomic-compute/js") as typeof import("@atomic-compute/js");
-    this.sql = new Native();
+    const native = require("@atomic-compute/js") as typeof import("@atomic-compute/js");
+    this.sql = options.distributed === true ? new native.SqlContext(new native.Context()) : new native.SqlContext();
   }
 
   version(): string {
@@ -53,6 +68,33 @@ export class NativeSqlEngine implements SqlEngine {
       rows: result.rows,
       truncated: result.truncated,
     };
+  }
+
+  async queryDistributed(sql: string, limits: DistributedLimits): Promise<DistributedResult> {
+    if (typeof this.sql.sqlDistributed !== "function") {
+      throw new SqlQueryError("The engine binding has no sqlDistributed; rebuild @atomic-compute/js.", "unsupported");
+    }
+    try {
+      const result = await this.sql.sqlDistributed(sql, {
+        maxRows: limits.maxRows,
+        timeoutMs: limits.timeoutMs,
+        ...(limits.memoryBytes === undefined ? {} : { memoryBytes: limits.memoryBytes }),
+      });
+      return {
+        schema: result.schema.map(([column, type]) => [column ?? "", type ?? ""]),
+        rows: result.rows,
+        placement: result.placement === "workers" ? "workers" : "driver",
+        plan: result.plan,
+        stages: result.stages,
+      };
+    } catch (e) {
+      const kind = (e as { kind?: unknown }).kind;
+      throw new SqlQueryError(e instanceof Error ? e.message : String(e), typeof kind === "string" ? (kind as SqlErrorKind) : "other");
+    }
+  }
+
+  explainStages(sql: string): string {
+    return this.sql.explainStages(sql);
   }
 
   explain(sql: string): PlanRow[] {

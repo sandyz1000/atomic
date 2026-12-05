@@ -46,7 +46,7 @@ exports[`tool contracts > snapshots tool names, descriptions and input schemas 1
     "name": "atomic_estimate_size",
   },
   {
-    "description": "Return a query's plan without executing it. \`analyzed\` is the resolved logical plan, \`optimized\` the plan after the optimizer, \`physical\` the execution plan.",
+    "description": "Return a query's plan without executing it. \`analyzed\` is the resolved logical plan, \`optimized\` the plan after the optimizer, \`physical\` the execution plan, \`stages\` the distributed stage plan (each stage's task count, inputs, output partitioning and operators). Distributed SQL is off on this server, so \`stages\` falls back to the physical plan. Plan text is cut at 16 KiB.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -55,11 +55,11 @@ exports[`tool contracts > snapshots tool names, descriptions and input schemas 1
           "type": "string",
         },
         "stage": {
-          "default": "optimized",
           "enum": [
             "analyzed",
             "optimized",
             "physical",
+            "stages",
           ],
           "type": "string",
         },
@@ -408,6 +408,54 @@ map (python): \`lambda row: {'id': row['id'], 'n': len(row['name'])}\`",
       "type": "object",
     },
     "name": "word_count",
+  },
+]
+`;
+
+exports[`tool contracts with distributed SQL on > snapshots the descriptions and schemas that change 1`] = `
+[
+  {
+    "description": "Return a query's plan without executing it. \`analyzed\` is the resolved logical plan, \`optimized\` the plan after the optimizer, \`physical\` the execution plan, \`stages\` the distributed stage plan (each stage's task count, inputs, output partitioning and operators). The default is \`stages\`, the plan atomic_sql runs on the cluster. Plan text is cut at 16 KiB.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "sql": {
+          "description": "SQL query to explain",
+          "type": "string",
+        },
+        "stage": {
+          "enum": [
+            "analyzed",
+            "optimized",
+            "physical",
+            "stages",
+          ],
+          "type": "string",
+        },
+      },
+      "required": [
+        "sql",
+      ],
+      "type": "object",
+    },
+    "name": "atomic_explain",
+  },
+  {
+    "description": "Run a read-only SQL query (SELECT, WITH, EXPLAIN) against registered tables. DDL, COPY, INSERT and SET statements are rejected. Returns a handle plus a small preview, not the full result set; the server caps the rows kept and the time spent. SELECT and WITH queries run as stages on the cluster's workers (beta) and fail, rather than truncate, when the result exceeds the row cap, so aggregate or add LIMIT; the result says which path ran and lists the stages. EXPLAIN, DESCRIBE and SHOW run on the server. Prefer SQL for filtering, projection, joins and aggregates; use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "sql": {
+          "description": "SQL query string",
+          "type": "string",
+        },
+      },
+      "required": [
+        "sql",
+      ],
+      "type": "object",
+    },
+    "name": "atomic_sql",
   },
 ]
 `;

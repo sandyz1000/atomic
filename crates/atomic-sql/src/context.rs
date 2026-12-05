@@ -5,10 +5,11 @@ use atomic_compute::rdd::TypedRdd;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
-use datafusion::execution::context::SessionContext;
+use datafusion::execution::context::{SQLOptions, SessionContext};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
-use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionConfig};
 
 use crate::conf::{AtomicSqlConfig, QueryLimits};
@@ -16,7 +17,8 @@ use crate::dataframe::DataFrame;
 use crate::distributed::{self, DistributedQuery};
 use crate::errors::{AtomicSqlError, Result};
 use crate::rdd_table::RddTableProvider;
-use crate::stages::{StageSplitter, plan_for_stages};
+use crate::stages::{StageSplitter, plan_for_stages_with};
+use crate::udf_registry::register_scalar_udfs;
 
 /// Infer a schema from the first non-empty batch in a flat list.
 fn infer_schema(batches: &[RecordBatch]) -> Result<SchemaRef> {
@@ -80,9 +82,13 @@ fn session_config(config: &AtomicSqlConfig) -> SessionConfig {
         .with_prefer_existing_sort(false)
 }
 
-/// Builds a [`SessionContext`] whose memory pool and spill directory follow `limits`, and whose
-/// config carries `limits` so [`DataFrame`] actions can enforce the row cap and timeout.
-fn limited_session(mut config: SessionConfig, limits: &QueryLimits) -> Result<SessionContext> {
+/// The runtime environment and config that enforce `limits`: the memory pool, the spill
+/// directory, and `limits` itself as a config extension so [`DataFrame`] actions can enforce the
+/// row cap and timeout.
+fn limited_runtime(
+    mut config: SessionConfig,
+    limits: &QueryLimits,
+) -> Result<(SessionConfig, Arc<RuntimeEnv>)> {
     let mut runtime = RuntimeEnvBuilder::new();
     if let Some(bytes) = limits.memory_bytes {
         runtime = runtime.with_memory_pool(Arc::new(FairSpillPool::new(bytes)));
@@ -97,11 +103,43 @@ fn limited_session(mut config: SessionConfig, limits: &QueryLimits) -> Result<Se
             .with_mode(DiskManagerMode::Directories(vec![dir.clone()]));
         runtime = runtime.with_disk_manager_builder(disk);
     }
-    let config = config.with_extension(Arc::new(limits.clone()));
-    Ok(SessionContext::new_with_config_rt(
-        config,
+    Ok((
+        config.with_extension(Arc::new(limits.clone())),
         runtime.build_arc()?,
     ))
+}
+
+fn limited_session(config: SessionConfig, limits: &QueryLimits) -> Result<SessionContext> {
+    let (config, runtime) = limited_runtime(config, limits)?;
+    Ok(SessionContext::new_with_config_rt(config, runtime))
+}
+
+/// A session over the same catalog and functions as `session` whose memory pool and spill
+/// directory follow `limits`.
+fn rebounded_session(session: &SessionContext, limits: &QueryLimits) -> Result<SessionContext> {
+    let state = session.state();
+    let mut config = state.config().clone();
+    // The builder would otherwise register a fresh default catalog over the session's tables.
+    config
+        .options_mut()
+        .catalog
+        .create_default_catalog_and_schema = false;
+    let (config, runtime) = limited_runtime(config, limits)?;
+    let state = SessionStateBuilder::new_from_existing(state)
+        .with_config(config)
+        .with_runtime_env(runtime)
+        .build();
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// Options that accept queries only: DDL (`CREATE EXTERNAL TABLE`, `DROP`), DML (`INSERT`,
+/// `COPY ... TO`) and session statements (`SET`, transactions) are rejected before anything
+/// executes. Use them for SQL that comes from an untrusted caller.
+pub fn read_only_options() -> SQLOptions {
+    SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false)
 }
 
 /// Builder for [`AtomicSqlContext`]; see [`AtomicSqlContext::builder`].
@@ -136,14 +174,22 @@ impl AtomicSqlContextBuilder {
             .config
             .as_ref()
             .map_or_else(SessionConfig::new, session_config);
-        Ok(AtomicSqlContext {
-            session: limited_session(config, &self.limits)?,
-            sc: self.compute,
-        })
+        Ok(AtomicSqlContext::wrap(
+            limited_session(config, &self.limits)?,
+            self.compute,
+        ))
     }
 }
 
 impl AtomicSqlContext {
+    /// Wrap `session` and register the scalar UDFs of this binary's registry on it.
+    fn wrap(session: SessionContext, sc: Option<Arc<Context>>) -> Self {
+        if let Err(error) = register_scalar_udfs(&session) {
+            log::warn!("scalar UDF registry is inconsistent: {error}");
+        }
+        Self { session, sc }
+    }
+
     /// Start a builder that combines configuration, a compute context and query limits.
     ///
     /// # Example
@@ -166,18 +212,15 @@ impl AtomicSqlContext {
 
     /// Create a context with default configuration.
     pub fn new() -> Self {
-        Self {
-            session: SessionContext::new(),
-            sc: None,
-        }
+        Self::wrap(SessionContext::new(), None)
     }
 
     /// Create a context from an [`AtomicSqlConfig`].
     pub fn with_config(config: AtomicSqlConfig) -> Self {
-        Self {
-            session: SessionContext::new_with_config(session_config(&config)),
-            sc: None,
-        }
+        Self::wrap(
+            SessionContext::new_with_config(session_config(&config)),
+            None,
+        )
     }
 
     /// Create a context from a pre-built [`SessionContext`].
@@ -211,10 +254,7 @@ impl AtomicSqlContext {
     /// # }
     /// ```
     pub fn with_compute(sc: Arc<Context>) -> Self {
-        Self {
-            session: SessionContext::new(),
-            sc: Some(sc),
-        }
+        Self::wrap(SessionContext::new(), Some(sc))
     }
 
     /// Register a [`TypedRdd<RecordBatch>`] as a SQL table.
@@ -285,14 +325,36 @@ impl AtomicSqlContext {
     /// which runs on the driver); [`AtomicSqlError::Unsupported`] or [`AtomicSqlError::Split`] when
     /// a plan node cannot be serialized or split; typed limit, timeout and stage errors otherwise.
     pub async fn sql_distributed(&self, query: &str) -> Result<DistributedQuery> {
-        let limits = self
-            .session
+        self.sql_distributed_with(query, &self.limits(), SQLOptions::new())
+            .await
+    }
+
+    /// [`sql_distributed`](Self::sql_distributed) with limits and statement rules chosen per call.
+    ///
+    /// `limits` replaces the context's own for this query: the memory limit sizes each worker
+    /// task's pool (and, with no workers, the driver's), the row cap and timeout bound the job.
+    /// `options` decides which statements are accepted; pass [`read_only_options`] for SQL from
+    /// an untrusted caller.
+    pub async fn sql_distributed_with(
+        &self,
+        query: &str,
+        limits: &QueryLimits,
+        options: SQLOptions,
+    ) -> Result<DistributedQuery> {
+        if self.limits() == *limits {
+            return distributed::run(&self.session, self.sc.as_ref(), query, limits, options).await;
+        }
+        let session = rebounded_session(&self.session, limits)?;
+        distributed::run(&session, self.sc.as_ref(), query, limits, options).await
+    }
+
+    fn limits(&self) -> QueryLimits {
+        self.session
             .state()
             .config()
             .get_extension::<QueryLimits>()
             .map(|limits| (*limits).clone())
-            .unwrap_or_default();
-        distributed::run(&self.session, self.sc.as_ref(), query, &limits).await
+            .unwrap_or_default()
     }
 
     /// Describe how `query` would split into distributed stages: each stage's id, task count,
@@ -301,7 +363,12 @@ impl AtomicSqlContext {
     /// Fails with [`AtomicSqlError::Split`] when the plan contains a node that cannot be split
     /// without risking a wrong result. Nothing is executed.
     pub async fn explain_stages(&self, query: &str) -> Result<String> {
-        let plan = plan_for_stages(&self.session, query).await?;
+        self.explain_stages_with(query, SQLOptions::new()).await
+    }
+
+    /// [`explain_stages`](Self::explain_stages) under the statement rules in `options`.
+    pub async fn explain_stages_with(&self, query: &str, options: SQLOptions) -> Result<String> {
+        let plan = plan_for_stages_with(&self.session, query, options).await?;
         Ok(StageSplitter::split(plan)?.to_string())
     }
 

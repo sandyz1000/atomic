@@ -776,8 +776,14 @@ export type JsSink = Sink
  * ```
  */
 export declare class SqlContext {
-  /** Create an SQL context. */
-  constructor()
+  /**
+   * Create an SQL context.
+   *
+   * @param context - Optional compute `Context`. Pass one built for a cluster
+   *   (`ATOMIC_DEPLOYMENT_MODE=distributed`) to let `sqlDistributed` run stages on its
+   *   workers; without it, or with a local context, `sqlDistributed` runs in this process.
+   */
+  constructor(context?: Context | undefined | null)
   /**
    * Parse and execute a SQL query. Returns a lazy `DataFrame`.
    *
@@ -862,6 +868,33 @@ export declare class SqlContext {
   tableNames(): Array<string>
   /** Read a data source by path, returning a lazy DataFrame. `format` is `csv`/`parquet`/`json`. */
   read(format: string, path: string): DataFrame
+  /**
+   * Run a read-only query as stages of tasks on the workers of the `Context` this SQL
+   * context was built with, without blocking the event loop.
+   *
+   * Scans read their own files on the workers (every worker must open the same paths), partial
+   * aggregates and joins run there, and only the final stage's rows return. Without workers
+   * the staged plan runs in this process (`placement` is `driver`). Tables registered from an
+   * RDD live in driver memory, so a query that reads one rejects with kind `driver_only`.
+   *
+   * Statements go through the same read-only options as `queryReadOnly`: DDL, DML,
+   * `COPY ... TO` and session statements reject with kind `not_allowed`.
+   *
+   * A rejected promise carries `kind`, one of `memory_limit`, `row_limit`, `timeout`,
+   * `driver_only`, `unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `sql`
+   * or `other`, and `code`, `ATOMIC_SQL_` plus the upper-cased kind.
+   *
+   * @param query - SQL query string.
+   * @param options - Optional limits: `memoryBytes` per task, `maxRows`, `timeoutMs`.
+   */
+  sqlDistributed(query: string, options?: SqlDistributedOptions | undefined | null): Promise<SqlDistributedResult>
+  /**
+   * Describe how a read-only query splits into distributed stages: each stage's id, task
+   * count, inputs, output partitioning and plan. Nothing is executed.
+   *
+   * @param query - SQL query string.
+   */
+  explainStages(query: string): string
 }
 export type JsSqlContext = SqlContext
 
@@ -1027,6 +1060,48 @@ export declare function sandboxTransform(language: string, op: string, source: s
  * data. Resolves with `{"ok":true}` or the error envelope.
  */
 export declare function sandboxValidate(language: string, source: string, limitsJson?: string | undefined | null): Promise<string>
+
+/** Limits for one `sqlDistributed` call. Unset fields are unlimited. */
+export interface SqlDistributedOptions {
+  /** Memory pool of each stage task, in bytes. Operators spill past it. */
+  memoryBytes?: number
+  /** The query fails with kind `row_limit` when its result has more rows. Never truncates. */
+  maxRows?: number
+  /** Wall-clock budget for the whole query, in milliseconds. */
+  timeoutMs?: number
+}
+
+/** Result of `SqlContext.sqlDistributed`. */
+export interface SqlDistributedResult {
+  /** `[column_name, dtype_string]` pairs, in result order. */
+  schema: Array<Array<string>>
+  /** Every result row, each an object keyed by column name. */
+  rows: Array<any>
+  rowCount: number
+  /**
+   * `workers` when stage tasks ran on workers, `driver` when the context has no workers and
+   * the staged plan ran in this process.
+   */
+  placement: string
+  /** The stage plan, as `explainStages` prints it. */
+  plan: string
+  /** One entry per stage; empty when `placement` is `driver`. */
+  stages: Array<SqlStageStats>
+}
+
+/** What ran for one stage. */
+export interface SqlStageStats {
+  stageId: number
+  taskCount: number
+  /** Tasks sent to workers, reruns and retries included. */
+  dispatched: number
+  /** Tasks rerun because a downstream reader could not fetch their output. */
+  reruns: number
+  /** Successful tasks per worker. */
+  workers: Record<string, number>
+  /** Result bytes returned to the driver; zero for every stage but the final one. */
+  bytesToDriver: number
+}
 
 /**
  * Restore a `StreamingContext` from the latest checkpoint written to `dir`.

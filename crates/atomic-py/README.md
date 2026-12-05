@@ -158,6 +158,18 @@ df.show()
 | `register_rdd(name, rdd, schema)` | Register a Python RDD as a table; schema is `{col: type_str}` |
 | `register_udf(name, func, input_types, return_type)` | Register a Python callable as a SQL scalar UDF |
 | `deregister_table(name)` | Remove a registered table |
+| `sql_distributed(query, *, memory_bytes=None, max_rows=None, timeout_ms=None)` | Run a read-only query as stages on the workers of the `Context` passed to `SqlContext(context)`; returns a dict with `rows`, `schema`, `row_count`, `placement`, `plan`, `stages` |
+| `explain_stages(query)` | The stage plan of a read-only query as text; nothing is executed |
+
+`sql_distributed` runs on the workers when the `SqlContext` was built with a `Context` for a
+cluster (`ATOMIC_DEPLOYMENT_MODE=distributed`); without workers it runs the staged plan in the
+process. DDL, DML, `COPY ... TO` and session statements raise `SqlNotAllowedError`. Failures
+are subclasses of `SqlError` with a `kind` attribute: `SqlMemoryLimitError`, `SqlRowLimitError`
+(`max_rows` fails the query, it never truncates), `SqlTimeoutError`, `SqlDriverOnlyError`,
+`SqlUnsupportedError`, `SqlNotAllowedError`, `SqlCancelledError`, `SqlStageError`,
+`SqlDistributedError`. Workers must open the same paths and be built from the same binary as
+this module. Tables from `register_rdd` are copied into driver memory and embedded in the stage
+plans, and Python UDFs from `register_udf` do not run on workers.
 
 **`DataFrame` methods:** `collect()`, `show()`, `show_limit(n)`, `count()`, `filter(expr)`, `select(cols)`, `limit(n)`, `sort(col, ascending=True)`, `schema()`, `write_parquet(path)`, `write_csv(path)`, `to_arrow()` (→ PyArrow Table)
 
