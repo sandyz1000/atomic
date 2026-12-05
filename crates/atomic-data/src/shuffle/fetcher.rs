@@ -1,6 +1,7 @@
 use super::error::ShuffleError;
 use crate::data::Data;
 use crate::distributed::{WireDecode, WireEncode, WireSerde};
+use crate::local_resource::{Backoff, is_local_resource_error};
 use crate::shuffle::map_output::MapOutputTracker;
 use crate::tls::TlsError;
 use futures::future;
@@ -25,6 +26,41 @@ const CONNECT_TIMEOUT_SECS: u64 = 5;
 
 type Body = Full<Bytes>;
 type LibResult<T> = Result<T, ShuffleError>;
+
+/// A keep-alive connection to one shuffle server, on loan from the process-wide pool. On drop
+/// an open connection goes back to the pool for the next fetch from that server.
+struct Lease {
+    server: String,
+    sender: Option<hyper::client::conn::http1::SendRequest<Body>>,
+    /// Taken from the pool and not yet used for a request that succeeded: if it fails, the
+    /// server may simply have closed it while idle.
+    pooled: bool,
+    /// The last request on `sender` was answered in full. A fetch dropped mid-request leaves
+    /// the connection busy, and a busy connection must not go back to the pool.
+    idle: bool,
+}
+
+impl Lease {
+    fn new(server: &str) -> Self {
+        let sender = super::http_pool::take(server);
+        Self {
+            server: server.to_string(),
+            pooled: sender.is_some(),
+            idle: true,
+            sender,
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take()
+            && self.idle
+        {
+            super::http_pool::put(&self.server, sender);
+        }
+    }
+}
 
 /// Parallel shuffle fetcher.
 #[derive(Debug, Clone)]
@@ -137,9 +173,9 @@ impl ShuffleFetcher {
                     let mut chunk_uri_str = String::with_capacity(server_uri.len() + 12);
                     chunk_uri_str.push_str(&server_uri);
                     let mut shuffle_chunks = Vec::with_capacity(input_ids.len());
-                    // Reused across every chunk from this server instead of dialing fresh
-                    // per chunk (that pattern exhausted local ephemeral ports under load).
-                    let mut conn = None;
+                    // One keep-alive connection serves every chunk from this server, and goes
+                    // back to the process-wide pool afterwards for the next reduce task.
+                    let mut conn = Lease::new(&base_server_uri);
                     for input_id in input_ids {
                         if failure.load(atomic::Ordering::Acquire) {
                             // Abort early since the work failed in an other future
@@ -154,24 +190,28 @@ impl ShuffleFetcher {
                         )?;
 
                         // Fetch with retry + exponential backoff.
-                        let data_bytes =
-                            match Self::fetch_chunk_with_retry(&mut conn, chunk_uri).await {
-                                Ok(bytes) => bytes,
-                                Err(e) => {
-                                    log::error!("Failed to fetch chunk: {:?}", e);
-                                    failure.store(true, atomic::Ordering::Release);
-                                    if matches!(e, ShuffleError::Tls(_)) {
-                                        return Err(e);
-                                    }
-                                    // Host unreachable after retries → the map output is
-                                    // lost; surface its identity so the scheduler recomputes it.
-                                    return Err(ShuffleError::FetchFailed {
-                                        shuffle_id,
-                                        map_id: input_id,
-                                        server_uri: base_server_uri.clone(),
-                                    });
+                        let data_bytes = match Self::fetch_chunk_with_retry(&mut conn, chunk_uri)
+                            .await
+                        {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                log::error!("Failed to fetch chunk: {:?}", e);
+                                failure.store(true, atomic::Ordering::Release);
+                                if matches!(
+                                    e,
+                                    ShuffleError::Tls(_) | ShuffleError::LocalResourceExhausted(_)
+                                ) {
+                                    return Err(e);
                                 }
-                            };
+                                // Host unreachable after retries → the map output is
+                                // lost; surface its identity so the scheduler recomputes it.
+                                return Err(ShuffleError::FetchFailed {
+                                    shuffle_id,
+                                    map_id: input_id,
+                                    server_uri: base_server_uri.clone(),
+                                });
+                            }
+                        };
 
                         match Vec::<(K, V)>::decode_wire(&data_bytes) {
                             Ok(deser_data) => {
@@ -250,7 +290,7 @@ impl ShuffleFetcher {
                     let mut chunk_uri_str = String::with_capacity(server_uri.len() + 12);
                     chunk_uri_str.push_str(&server_uri);
                     let mut runs = Vec::with_capacity(input_ids.len());
-                    let mut conn = None;
+                    let mut conn = Lease::new(&base_server_uri);
                     for input_id in input_ids {
                         if failure.load(atomic::Ordering::Acquire) {
                             return Err(ShuffleError::Other);
@@ -261,25 +301,29 @@ impl ShuffleFetcher {
                             input_id,
                             reduce_id,
                         )?;
-                        let data_bytes =
-                            match Self::fetch_chunk_with_retry(&mut conn, chunk_uri).await {
-                                Ok(bytes) => bytes,
-                                Err(e) => {
-                                    log::error!("Failed to fetch chunk: {:?}", e);
-                                    failure.store(true, atomic::Ordering::Release);
-                                    if matches!(e, ShuffleError::Tls(_)) {
-                                        return Err(e);
-                                    }
-                                    // Same lineage-recovery contract as `fetch_runs`:
-                                    // surface the lost map output so the scheduler
-                                    // recomputes it.
-                                    return Err(ShuffleError::FetchFailed {
-                                        shuffle_id,
-                                        map_id: input_id,
-                                        server_uri: base_server_uri.clone(),
-                                    });
+                        let data_bytes = match Self::fetch_chunk_with_retry(&mut conn, chunk_uri)
+                            .await
+                        {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                log::error!("Failed to fetch chunk: {:?}", e);
+                                failure.store(true, atomic::Ordering::Release);
+                                if matches!(
+                                    e,
+                                    ShuffleError::Tls(_) | ShuffleError::LocalResourceExhausted(_)
+                                ) {
+                                    return Err(e);
                                 }
-                            };
+                                // Same lineage-recovery contract as `fetch_runs`:
+                                // surface the lost map output so the scheduler
+                                // recomputes it.
+                                return Err(ShuffleError::FetchFailed {
+                                    shuffle_id,
+                                    map_id: input_id,
+                                    server_uri: base_server_uri.clone(),
+                                });
+                            }
+                        };
                         match SpilledRunIter::<K, V>::spill(&data_bytes) {
                             Ok(run) => runs.push(run),
                             Err(e) => {
@@ -360,7 +404,7 @@ impl ShuffleFetcher {
             tasks.push(tokio::spawn(async move {
                 let server_uri = format!("{}/shuffle/{}", base_server_uri, shuffle_id);
                 let mut chunk_uri_str = server_uri.clone();
-                let mut conn = None;
+                let mut conn = Lease::new(&base_server_uri);
                 let mut buckets = Vec::with_capacity(map_ids.len());
                 for map_id in map_ids {
                     let chunk_uri =
@@ -369,6 +413,9 @@ impl ShuffleFetcher {
                         .await
                         .map_err(|e| {
                             log::error!("failed to fetch bucket: {e:?}");
+                            if matches!(e, ShuffleError::LocalResourceExhausted(_)) {
+                                return e;
+                            }
                             ShuffleError::FetchFailed {
                                 shuffle_id,
                                 map_id,
@@ -421,48 +468,64 @@ impl ShuffleFetcher {
         Ok(Uri::try_from(chunk.as_str())?)
     }
 
-    /// Retry wrapper. Reuses `*sender` (a keep-alive connection) across calls instead
-    /// of dialing fresh per chunk; `None` (first call, or after a failed send) reconnects.
-    async fn fetch_chunk_with_retry(
-        sender: &mut Option<hyper::client::conn::http1::SendRequest<Body>>,
-        uri: Uri,
-    ) -> LibResult<Vec<u8>> {
+    /// Retry wrapper. Reuses the lease's keep-alive connection across calls instead of
+    /// dialing fresh per chunk; with none (first call, or after a failed send) it connects.
+    ///
+    /// Two kinds of failure do not use up an attempt. A connection taken from the pool that
+    /// fails on its first request was closed by the server while idle, so the request is
+    /// repeated at once on a new connection. A connect that fails for lack of a local port or
+    /// descriptor says nothing about the server, so it backs off and retries, and gives up
+    /// with [`ShuffleError::LocalResourceExhausted`] only when the shortage persists.
+    async fn fetch_chunk_with_retry(lease: &mut Lease, uri: Uri) -> LibResult<Vec<u8>> {
         let mut delay_ms = INITIAL_RETRY_MS;
-        for attempt in 0..MAX_FETCH_RETRIES {
-            let result = match sender {
-                Some(s) => Self::send_on(s, uri.clone()).await,
+        let mut local_backoff = Backoff::new();
+        let mut attempt = 0;
+        loop {
+            lease.idle = false;
+            let result = match lease.sender.as_mut() {
+                Some(sender) => Self::send_on(sender, uri.clone()).await,
                 None => match Self::open_connection(&uri).await {
-                    Ok(s) => {
-                        *sender = Some(s);
-                        Self::send_on(sender.as_mut().unwrap(), uri.clone()).await
+                    Ok(sender) => {
+                        let sender = lease.sender.insert(sender);
+                        Self::send_on(sender, uri.clone()).await
                     }
                     Err(e) => Err(e),
                 },
             };
-            match result {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) => {
-                    *sender = None; // drop a bad connection so the next attempt reconnects
-                    if matches!(&e, ShuffleError::Tls(tls) if tls.is_permanent()) {
-                        return Err(e);
-                    }
-                    if attempt + 1 < MAX_FETCH_RETRIES {
-                        log::warn!(
-                            "shuffle fetch attempt {}/{} failed: {:?}; retrying in {}ms",
-                            attempt + 1,
-                            MAX_FETCH_RETRIES,
-                            e,
-                            delay_ms,
-                        );
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        delay_ms = delay_ms.saturating_mul(2);
-                    } else {
-                        return Err(e);
-                    }
+            let e = match result {
+                Ok(bytes) => {
+                    lease.pooled = false;
+                    lease.idle = true;
+                    return Ok(bytes);
                 }
+                Err(e) => e,
+            };
+            // Drop a bad connection so the next attempt reconnects.
+            lease.sender = None;
+            if matches!(&e, ShuffleError::Tls(tls) if tls.is_permanent()) {
+                return Err(e);
             }
+            if std::mem::take(&mut lease.pooled) {
+                continue;
+            }
+            if matches!(e, ShuffleError::LocalResourceExhausted(_)) {
+                let Some(delay) = local_backoff.next_delay() else {
+                    return Err(e);
+                };
+                log::warn!("shuffle fetch lacks a local resource ({e}); retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            attempt += 1;
+            if attempt >= MAX_FETCH_RETRIES {
+                return Err(e);
+            }
+            log::warn!(
+                "shuffle fetch attempt {attempt}/{MAX_FETCH_RETRIES} failed: {e:?}; retrying in {delay_ms}ms",
+            );
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            delay_ms = delay_ms.saturating_mul(2);
         }
-        unreachable!()
     }
 
     /// Dial `uri`'s host and complete the HTTP/1.1 handshake, returning a sender that
@@ -499,6 +562,9 @@ impl ShuffleFetcher {
             ShuffleError::FailedFetchOp
         })?
         .map_err(|e| {
+            if is_local_resource_error(&e) {
+                return ShuffleError::LocalResourceExhausted(format!("connect to {peer}: {e}"));
+            }
             log::error!("connect error to {host}:{port}: {e} (kind={:?})", e.kind());
             ShuffleError::FailedFetchOp
         })?;

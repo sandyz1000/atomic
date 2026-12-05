@@ -136,6 +136,15 @@ impl Context {
         self.distributed_driver
     }
 
+    /// The workers this driver currently dispatches to. A worker that failed repeatedly is
+    /// dropped from this list. Empty in local mode.
+    pub fn registered_workers(&self) -> Vec<SocketAddrV4> {
+        match &self.scheduler {
+            Schedulers::Distributed(sched) => sched.registered_workers(),
+            Schedulers::Local(_) => Vec::new(),
+        }
+    }
+
     /// Shut down the compute context, releasing shuffle infrastructure.
     pub fn shutdown(&self) {
         atomic_data::env::clear_shuffle_infra();

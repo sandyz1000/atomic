@@ -130,6 +130,7 @@ impl DistributedScheduler {
             self.inflight.remove(&target);
             self.worker_failures.remove(&target);
             self.broadcast_sent.remove(&target);
+            self.connections.clear(&target);
         }
     }
 
@@ -226,7 +227,11 @@ impl DistributedScheduler {
                         attempt + 1,
                         self.max_failures + 1,
                     );
-                    self.record_worker_failure(target);
+                    // Running out of local ports or descriptors says nothing about the
+                    // worker; charging it would pull a healthy worker out of the pool.
+                    if !e.is_local_resource() {
+                        self.record_worker_failure(target);
+                    }
                     last_err = Some(e);
                 }
             }

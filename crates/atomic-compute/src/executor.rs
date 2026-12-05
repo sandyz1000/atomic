@@ -26,6 +26,19 @@ use tokio::{
 /// the header is timed: a large payload legitimately takes as long as the link needs.
 const FRAME_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a connection may sit idle between two requests before the worker closes it. The
+/// driver keeps its idle connections for a shorter time, so in steady state the driver is the
+/// side that retires them.
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Most connections served at once, idle ones included. A connection holds no execution slot
+/// while it waits for its next request; `max_concurrent_tasks` bounds running tasks instead.
+const MAX_CONNECTIONS: usize = 512;
+
+/// Pause after an `accept` that failed for a reason local to this process (out of
+/// descriptors) or to one peer (a connection reset before it was accepted).
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// Largest accepted shutdown-signal message on the signal port.
 const MAX_SIGNAL_LEN: usize = 64 * 1024;
 
@@ -36,6 +49,8 @@ const SIGNAL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Executor {
     port: u16,
     max_concurrent_tasks: u16,
+    /// Execution slots: a request holds one permit while its task runs.
+    exec_slots: Arc<tokio::sync::Semaphore>,
     worker_id: Arc<str>,
     backend: ComputeEngine,
     /// Mutual-TLS identity for the task port and the signal port. `None` falls back to the
@@ -49,6 +64,9 @@ impl Executor {
         Executor {
             port,
             max_concurrent_tasks,
+            exec_slots: Arc::new(tokio::sync::Semaphore::new(
+                usize::from(max_concurrent_tasks).max(1),
+            )),
             worker_id: Arc::from(format!("worker-{}", port)),
             backend: ComputeEngine::default(),
             tls: None,
@@ -177,7 +195,7 @@ impl Executor {
                 _ => {}
             }
 
-            if tasks.len() >= self.max_concurrent_tasks as usize {
+            if tasks.len() >= MAX_CONNECTIONS {
                 if let Some(result) = tasks.join_next().await {
                     propagate_task_result(result, self.port)?;
                 }
@@ -191,7 +209,12 @@ impl Executor {
                             let exec = Arc::clone(&self);
                             tasks.spawn(async move { exec.serve_connection(stream, peer).await });
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            // A descriptor shortage or a connection reset before accept is
+                            // not a reason to stop serving.
+                            log::warn!("executor @{}: accept failed: {err}", self.port);
+                            tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                        }
                     }
                 }
                 Some(result) = tasks.join_next() => {
@@ -199,12 +222,16 @@ impl Executor {
                 }
             }
         }
-        Err(ComputeError::ExecutorShutdown)
     }
 
-    /// Handle a single accepted connection (plain TCP or TLS): read one transport frame,
-    /// execute it, write the response. This runs concurrently for up to `max_concurrent_tasks`
-    /// connections.
+    /// Serve one accepted connection (plain TCP or TLS): read a request frame, execute it,
+    /// write the response, and repeat until the peer closes the connection, it sits idle for
+    /// [`SESSION_IDLE_TIMEOUT`], or a request fails.
+    ///
+    /// A driver keeps its connections to a worker open between tasks, so the cost of a TCP
+    /// (and TLS) handshake is paid once per connection instead of once per task. A peer that
+    /// sends one request and closes works as before. The connection holds no execution slot
+    /// while idle: a request takes one of `max_concurrent_tasks` slots only while it runs.
     ///
     /// When a cluster auth token is configured, the connection must open with a
     /// matching `Auth` frame; anything else is dropped without a response, and no byte past
@@ -216,71 +243,96 @@ impl Executor {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        log::debug!("received new task @{} executor", self.port);
+        log::debug!("received new connection @{} executor", self.port);
         let auth_required = atomic_data::env::get_auth_token().is_some();
+        let mut authenticated = !auth_required;
+        let mut served = 0_usize;
 
-        let (mut frame_kind, mut payload) =
-            match self.read_request_frame(&mut stream, auth_required).await {
+        loop {
+            let header_timeout = if served == 0 {
+                FRAME_HEADER_TIMEOUT
+            } else {
+                SESSION_IDLE_TIMEOUT
+            };
+            let (frame_kind, payload) = match self
+                .read_request_frame(&mut stream, !authenticated, header_timeout)
+                .await
+            {
                 Ok(frame) => frame,
-                Err(err) => return self.refuse(&mut stream, err, !auth_required).await,
+                // The peer closed (or went quiet) between two requests: the normal end of a
+                // session, not a failure.
+                Err(FrameReadError::Io(_)) if served > 0 => return Ok(Signal::Continue),
+                Err(err) => return self.refuse(&mut stream, err, authenticated).await,
             };
 
-        if auth_required
-            && (frame_kind != TransportFrameKind::Auth
-                || !atomic_data::env::auth_token_matches(&payload))
-        {
-            log::warn!(
-                "executor @{}: rejected unauthenticated connection",
-                self.port
-            );
-            return Ok(Signal::Continue);
-        }
-        if frame_kind == TransportFrameKind::Auth {
-            // Authenticated (or this worker has no token and ignores the client's): the
-            // request frame follows.
-            match self.read_request_frame(&mut stream, false).await {
-                Ok(frame) => (frame_kind, payload) = frame,
-                Err(err) => return self.refuse(&mut stream, err, true).await,
+            if frame_kind == TransportFrameKind::Auth {
+                if auth_required && !atomic_data::env::auth_token_matches(&payload) {
+                    log::warn!(
+                        "executor @{}: rejected unauthenticated connection",
+                        self.port
+                    );
+                    return Ok(Signal::Continue);
+                }
+                // Authenticated (or this worker has no token and ignores the client's): the
+                // request frame follows.
+                authenticated = true;
+                continue;
             }
-        }
 
-        let exec_clone = Arc::clone(&self);
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let mut work = spawn_blocking(move || {
-            let _scope = crate::task_cancel::Scope::enter(task_cancel);
-            exec_clone.handle_transport_frame(frame_kind, payload)
-        });
-        // The driver sends one request per connection and then only waits, so any read that
-        // completes means the driver closed it. Tell the task, which may stop early; the
-        // result is written to a closed socket and dropped either way.
-        let outcome = loop {
-            tokio::select! {
-                outcome = &mut work => break outcome,
-                () = peer_closed(&mut stream), if !cancel.is_cancelled() => cancel.cancel(),
+            // Wait for an execution slot, but notice a peer that gives up in the meantime so
+            // an abandoned request is not run.
+            let permit = tokio::select! {
+                permit = Arc::clone(&self.exec_slots).acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_closed) => return Ok(Signal::Continue),
+                },
+                () = peer_closed(&mut stream) => return Ok(Signal::Continue),
+            };
+
+            let exec_clone = Arc::clone(&self);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let task_cancel = cancel.clone();
+            let mut work = spawn_blocking(move || {
+                let _scope = crate::task_cancel::Scope::enter(task_cancel);
+                exec_clone.handle_transport_frame(frame_kind, payload)
+            });
+            // The driver sends one request at a time and then only waits, so any read that
+            // completes means the driver closed the connection. Tell the task, which may stop
+            // early; the result is written to a closed socket and dropped either way.
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut work => break outcome,
+                    () = peer_closed(&mut stream), if !cancel.is_cancelled() => cancel.cancel(),
+                }
+            };
+            drop(permit);
+            match outcome {
+                Ok(Ok((result_kind, result_payload))) => {
+                    self.write_transport_frame(&mut stream, result_kind, &result_payload)
+                        .await?;
+                    log::debug!("sent result data to driver");
+                }
+                Ok(Err(err)) => {
+                    log::warn!("executor @{}: request failed: {err}", self.port);
+                    self.write_error_frame(&mut stream, &err.to_string())
+                        .await?;
+                    return Ok(Signal::Continue);
+                }
+                Err(join_err) => {
+                    log::error!(
+                        "executor @{}: request handler aborted: {join_err}",
+                        self.port
+                    );
+                    self.write_error_frame(&mut stream, "request handler aborted")
+                        .await?;
+                    return Ok(Signal::Continue);
+                }
             }
-        };
-        match outcome {
-            Ok(Ok((result_kind, result_payload))) => {
-                self.write_transport_frame(&mut stream, result_kind, &result_payload)
-                    .await?;
-                log::debug!("sent result data to driver");
+            if cancel.is_cancelled() {
+                return Ok(Signal::Continue);
             }
-            Ok(Err(err)) => {
-                log::warn!("executor @{}: request failed: {err}", self.port);
-                self.write_error_frame(&mut stream, &err.to_string())
-                    .await?;
-            }
-            Err(join_err) => {
-                log::error!(
-                    "executor @{}: request handler aborted: {join_err}",
-                    self.port
-                );
-                self.write_error_frame(&mut stream, "request handler aborted")
-                    .await?;
-            }
+            served += 1;
         }
-        Ok(Signal::Continue)
     }
 
     /// Ends a connection whose frame could not be read. An I/O failure is a vanished peer
@@ -368,6 +420,7 @@ impl Executor {
         &self,
         stream: &mut S,
         auth_pending: bool,
+        header_timeout: Duration,
     ) -> Result<(TransportFrameKind, Vec<u8>), FrameReadError>
     where
         S: AsyncRead + Unpin,
@@ -378,7 +431,7 @@ impl Executor {
             max_frame_len()
         };
         let (kind, len) =
-            tokio::time::timeout(FRAME_HEADER_TIMEOUT, read_transport_header(stream, limit))
+            tokio::time::timeout(header_timeout, read_transport_header(stream, limit))
                 .await
                 .map_err(|_elapsed| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
         if auth_pending && kind != TransportFrameKind::Auth {

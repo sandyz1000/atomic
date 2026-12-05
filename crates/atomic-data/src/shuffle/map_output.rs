@@ -111,72 +111,53 @@ impl MapOutputTracker {
             .encode_wire()
             .map_err(|e| NetworkError::Wire(e.to_string()))?;
 
-        // Bounded connect with retry. This is a hard error path (a missing or unreachable
-        // master for an unregistered shuffle), not a slow consumer; fail fast instead of
-        // retrying forever against a `0.0.0.0:0` placeholder.
-        const MAX_CONNECT_ATTEMPTS: u32 = 30;
-        let mut remaining = MAX_CONNECT_ATTEMPTS;
-        let stream = loop {
-            match TcpStream::connect(self.master_addr).await {
-                Ok(s) => break s,
-                Err(_) if remaining > 0 => {
-                    remaining -= 1;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => {
-                    return Err(MapOutputError::NetworkError(
-                        NetworkError::MasterUnreachable(format!(
-                            "master {} unreachable after {MAX_CONNECT_ATTEMPTS} tries: {e}",
-                            self.master_addr
-                        )),
-                    ));
-                }
-            }
-        };
-
         let tls = self.tls.clone().or_else(crate::env::get_tls);
         let scheme = if tls.is_some() { "https" } else { "http" };
         let peer = self.master_addr.to_string();
-        let uri: hyper::Uri = format!("{scheme}://{peer}/shuffle")
+        let server = format!("{scheme}://{peer}");
+        let uri: hyper::Uri = format!("{server}/shuffle")
             .parse()
             .map_err(NetworkError::from)?;
-
-        let mut builder = hyper::Request::builder()
-            .method(hyper::Method::POST)
-            .uri(uri)
-            .header("content-type", "application/octet-stream");
-        if let Some(token) = crate::env::get_auth_token() {
-            builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        let req = builder
-            .body(Full::new(Bytes::from(shuffle_id_bytes)))
-            .map_err(NetworkError::from)?;
-
-        let resp = match tls {
-            Some(tls) => {
-                let tls_stream = tls
-                    .connect(&self.master_addr.ip().to_string(), stream)
-                    .await
-                    .map_err(NetworkError::from)?;
-                Self::send(TokioIo::new(tls_stream), req, &peer).await?
+        let request = || -> Result<hyper::Request<Full<Bytes>>> {
+            let mut builder = hyper::Request::builder()
+                .method(hyper::Method::POST)
+                .uri(uri.clone())
+                .header("content-type", "application/octet-stream");
+            if let Some(token) = crate::env::get_auth_token() {
+                builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
             }
-            None => Self::send(TokioIo::new(stream), req, &peer).await?,
+            Ok(builder
+                .body(Full::new(Bytes::from(shuffle_id_bytes.clone())))
+                .map_err(NetworkError::from)?)
         };
 
-        // Check status
-        if resp.status() != hyper::StatusCode::OK {
+        // A pooled connection may have been closed by the master while idle; any failure on
+        // one falls through to a new connection.
+        let mut reply = None;
+        if let Some(mut sender) = super::http_pool::take(&server) {
+            match Self::exchange(&mut sender, request()?, &peer).await {
+                Ok(done) => {
+                    super::http_pool::put(&server, sender);
+                    reply = Some(done);
+                }
+                Err(e) => log::debug!("pooled tracker connection failed ({e}); reconnecting"),
+            }
+        }
+        let (status, body_bytes) = match reply {
+            Some(done) => done,
+            None => {
+                let mut sender = self.connect(tls).await?;
+                let done = Self::exchange(&mut sender, request()?, &peer).await?;
+                super::http_pool::put(&server, sender);
+                done
+            }
+        };
+
+        if status != hyper::StatusCode::OK {
             return Err(MapOutputError::NetworkError(NetworkError::HttpError(
-                format!("Server returned error: {}", resp.status()),
+                format!("Server returned error: {status}"),
             )));
         }
-
-        // Read response body
-        let body_bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(NetworkError::from)?
-            .to_bytes();
 
         // Deserialize the Vec<String> response
         let locs: Vec<String> = Vec::<String>::decode_wire(&body_bytes)
@@ -195,29 +176,103 @@ impl MapOutputTracker {
             .collect())
     }
 
-    /// One request over a fresh connection; a TLS failure hidden in the error chain (the
-    /// master rejected this process's identity, or is not speaking TLS) becomes typed.
-    async fn send<IO>(
-        io: TokioIo<IO>,
-        req: hyper::Request<Full<Bytes>>,
-        peer: &str,
-    ) -> Result<hyper::Response<hyper::body::Incoming>>
-    where
-        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    {
-        let to_error = |e: hyper::Error| match crate::tls::classify_chain(peer, &e) {
+    /// Dial the master and complete the HTTP handshake, over TLS when `tls` is set.
+    ///
+    /// The connect is bounded: a missing or unreachable master for an unregistered shuffle is
+    /// a hard error, not a slow consumer, so it fails fast instead of retrying forever
+    /// against a `0.0.0.0:0` placeholder. A shortage of local ports or descriptors passes as
+    /// sockets leave `TIME_WAIT`, so it backs off and retries a few times longer.
+    async fn connect(
+        &self,
+        tls: Option<Arc<TlsContext>>,
+    ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+        const MAX_CONNECT_ATTEMPTS: u32 = 30;
+        let mut remaining = MAX_CONNECT_ATTEMPTS;
+        let mut local = crate::local_resource::Backoff::new();
+        let stream = loop {
+            match TcpStream::connect(self.master_addr).await {
+                Ok(s) => break s,
+                Err(e) if crate::local_resource::is_local_resource_error(&e) => {
+                    let Some(delay) = local.next_delay() else {
+                        return Err(MapOutputError::NetworkError(
+                            NetworkError::LocalResourceExhausted(format!(
+                                "cannot connect to master {}: {e}",
+                                self.master_addr
+                            )),
+                        ));
+                    };
+                    tokio::time::sleep(delay).await;
+                }
+                Err(_) if remaining > 0 => {
+                    remaining -= 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => {
+                    return Err(MapOutputError::NetworkError(
+                        NetworkError::MasterUnreachable(format!(
+                            "master {} unreachable after {MAX_CONNECT_ATTEMPTS} tries: {e}",
+                            self.master_addr
+                        )),
+                    ));
+                }
+            }
+        };
+        let peer = self.master_addr.to_string();
+        let to_error = |e: hyper::Error| match crate::tls::classify_chain(&peer, &e) {
             Some(tls) => NetworkError::from(tls),
             None => NetworkError::from(e),
         };
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        match tls {
+            Some(tls) => {
+                let tls_stream = tls
+                    .connect(&self.master_addr.ip().to_string(), stream)
+                    .await
+                    .map_err(NetworkError::from)?;
+                Self::handshake(TokioIo::new(tls_stream), to_error).await
+            }
+            None => Self::handshake(TokioIo::new(stream), to_error).await,
+        }
+    }
+
+    async fn handshake<IO>(
+        io: TokioIo<IO>,
+        to_error: impl Fn(hyper::Error) -> NetworkError,
+    ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
             .map_err(to_error)?;
         tokio::spawn(async move {
             if let Err(err) = conn.await {
-                log::error!("Connection failed: {:?}", err);
+                log::debug!("tracker connection ended: {err:?}");
             }
         });
-        Ok(sender.send_request(req).await.map_err(to_error)?)
+        Ok(sender)
+    }
+
+    /// One request over `sender`, with the whole response body read so the connection can be
+    /// reused. A TLS failure hidden in the error chain (the master rejected this process's
+    /// identity, or is not speaking TLS) becomes typed.
+    async fn exchange(
+        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        req: hyper::Request<Full<Bytes>>,
+        peer: &str,
+    ) -> Result<(hyper::StatusCode, Bytes)> {
+        let to_error = |e: hyper::Error| match crate::tls::classify_chain(peer, &e) {
+            Some(tls) => NetworkError::from(tls),
+            None => NetworkError::from(e),
+        };
+        let resp = sender.send_request(req).await.map_err(to_error)?;
+        let status = resp.status();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(to_error)?
+            .to_bytes();
+        Ok((status, body))
     }
 
     fn server(&self) {

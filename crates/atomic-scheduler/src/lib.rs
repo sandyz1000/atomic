@@ -22,6 +22,7 @@ pub mod base;
 mod completed_set;
 pub mod dag;
 mod dispatch_rt;
+pub use dispatch_rt::block_on_job;
 pub mod distributed;
 pub mod error;
 pub mod job;
@@ -131,7 +132,7 @@ impl Schedulers {
                     .clone()
                     .run_pipeline_job(final_rdd, pipeline_data, partitions)
             }
-            Schedulers::Distributed(distributed) => futures::executor::block_on(
+            Schedulers::Distributed(distributed) => dispatch_rt::block_on_job(
                 distributed
                     .clone()
                     .run_pipeline_job(final_rdd, pipeline_data, partitions),

@@ -685,6 +685,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.11.0",
  "hyper-util",
+ "libc",
  "log",
  "loom",
  "lru 0.18.1",
@@ -720,6 +721,7 @@ dependencies = [
  "clap",
  "datafusion",
  "env_logger",
+ "libc",
  "parking_lot",
  "rcgen",
  "rustls 0.23.43",
@@ -828,6 +830,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-util",
 ]
 

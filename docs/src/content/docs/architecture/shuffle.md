@@ -38,6 +38,14 @@ server requires `Authorization: Bearer <token>`; with TLS configured, the server
 client certificate and fetches use `https`, and a fetch from an `http://` peer is refused.
 The map-output lookup is secured the same way.
 
+Fetches reuse HTTP/1.1 keep-alive connections. A connection whose response was read
+completely goes back to a process-wide pool keyed by server, up to 64 idle per server and
+for at most 30 seconds, so a reduce stage dials each server about once rather than once per
+bucket. A pooled connection that the server closed while idle is replaced at once without
+using up a retry. A connect that fails because this process has no free port or descriptor
+backs off and retries, and ends in a `local resource exhaustion` error instead of a lost
+map output.
+
 A map-output lookup waits up to `ATOMIC_MAP_OUTPUT_WAIT_SECS` (default 30) for a
 registered shuffle to receive locations. A reduce partition that draws from more than
 `ATOMIC_REDUCE_SPILL_THRESHOLD_RUNS` (default 64) map outputs reads them as

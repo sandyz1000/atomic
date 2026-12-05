@@ -26,6 +26,7 @@ mod sort_by_task;
 mod sql_cluster;
 mod staged_compose;
 mod staged_shuffle_terminal_action;
+mod unpaced_load;
 mod unstaged_shuffle;
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy)]
@@ -49,6 +50,7 @@ pub enum Scenario {
     SlowReduce,
     PanicTask,
     SqlCluster,
+    UnpacedLoad,
 }
 
 pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
@@ -71,5 +73,6 @@ pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>>
         Scenario::SlowReduce => reduce_stage::run_slow_reduce(ctx),
         Scenario::PanicTask => reduce_stage::run_panic_task(ctx),
         Scenario::SqlCluster => sql_cluster::run_driver(ctx),
+        Scenario::UnpacedLoad => unpaced_load::run_driver(ctx),
     }
 }

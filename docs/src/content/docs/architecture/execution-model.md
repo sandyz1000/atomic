@@ -94,6 +94,21 @@ draw on one budget, `max_task_failures` (default 4); a partition that spends it 
 the job with `MaxTaskFailures`. `job_timeout` bounds a whole job and fails it with
 `JobTimeout`. See [Configuration](/guides/configuration/#reliability).
 
+## Dispatch connections
+
+The driver keeps the connections it opens to each worker's task port and sends the next
+task over an idle one: up to 64 idle connections per worker, closed after 30 seconds
+unused. A worker serves any number of requests on one connection and closes it after 60
+idle seconds. An idle connection holds no execution slot; a request takes one of the
+worker's `max_tasks` slots only while its task runs. When a pooled connection turns out to
+be closed before the worker has sent a byte of its reply, the task is sent again on a new
+connection. A worker that closes after each reply, as older builds do, still works; it is
+just dialed per task. With a TLS identity the handshake runs once per connection.
+
+A failure to open a connection because this process has no free ephemeral port or file
+descriptor is not counted as a worker failure. The dial backs off and retries for about 15
+seconds, then fails with `LocalResourceExhausted`.
+
 ## Binary version safety
 
 The driver and workers run the same binary, but a worker can be left running an

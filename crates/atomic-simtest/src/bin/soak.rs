@@ -83,8 +83,8 @@ struct Cli {
     #[arg(long)]
     keep_driver: bool,
 
-    /// Least time one job takes. Each task and shuffle fetch opens a connection, so an unpaced
-    /// loop exhausts local ports on one machine; 0 turns the pacing off.
+    /// Least time one job takes. The engine reuses its connections, so 0 turns the pacing off
+    /// and runs jobs back to back, which is the hardest load on the local ports.
     #[arg(long, value_parser = parse_duration, default_value = "250ms")]
     job_interval: Duration,
 

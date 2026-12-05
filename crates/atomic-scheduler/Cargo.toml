@@ -16,6 +16,7 @@ parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 futures = { workspace = true }
 tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
 prometheus = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

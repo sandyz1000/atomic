@@ -103,6 +103,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The environment lock in `atomic-data` no longer poisons.
 - `atomic-utils` samplers have fallible constructors (`try_new`) and reject NaN and
   out-of-range fractions at construction.
+- The driver keeps connections to each worker's task port and reuses them for later
+  tasks (up to 64 idle per worker, 30 seconds), and shuffle fetches and map-output lookups
+  reuse HTTP keep-alive connections. A worker serves any number of requests on one
+  connection, holds no execution slot while it is idle, closes it after 60 seconds idle,
+  and survives an `accept` error. An unpaced loop of tiny jobs used to leave tens of
+  thousands of sockets in `TIME_WAIT`, ran out of ephemeral ports, and removed healthy
+  workers from the pool (27,800 `TIME_WAIT` sockets and 16 failed jobs in a 3-minute unpaced
+  soak); with the change the same run keeps the soak's own `TIME_WAIT` sockets under 50.
+- Running out of local ports, descriptors or socket buffers is told apart from a peer
+  failure: it never counts toward removing a worker, a dial backs off and retries, and a
+  shortage that persists surfaces as `SchedulerError::LocalResourceExhausted` (or
+  `ShuffleError::LocalResourceExhausted` on a fetch). `Context::registered_workers`
+  lists the workers a driver still dispatches to.
+- Local jobs no longer stall once a long-lived caller has run a few hundred of them. The
+  scheduler's event loop runs under `futures::executor::block_on`, inside the caller's
+  Tokio `block_on`, so Tokio's per-poll budget was never refreshed and every timer in the
+  loop answered `Pending` and woke itself at once. The loop now runs unconstrained.
 
 ### Streaming
 

@@ -15,6 +15,7 @@ use atomic_data::{
         EngineAction, PlatformInfo, StateMergePayload, Step, StepKind, TaskEnvelope, TaskRuntime,
         WireEncode, WorkerCapabilities, decode_payload,
     },
+    local_resource::Backoff,
     rdd::Rdd,
     task::{ShuffleMapTask, TaskOption},
     task_context::PartitionFn,
@@ -34,6 +35,7 @@ use crate::{
 
 mod allocator;
 mod cache_dispatch;
+mod connection_pool;
 mod inflight;
 mod job_runner;
 pub(crate) mod locality;
@@ -93,6 +95,11 @@ pub struct DistributedScheduler {
     pub(crate) capacity_freed: Arc<tokio::sync::Notify>,
     /// Consecutive TCP-level failure count per worker — reset on success, triggers removal at MAX_WORKER_FAILURES.
     pub(crate) worker_failures: Arc<DashMap<SocketAddrV4, u32>>,
+    /// How long a dial waits for local ports or descriptors to free up before it gives up
+    /// with `LocalResourceExhausted`.
+    pub(crate) local_backoff: Backoff,
+    /// Idle connections to each worker's task port, reused by later tasks.
+    pub(crate) connections: Arc<connection_pool::ConnectionPool>,
     /// Broadcast ids already shipped to each worker. The driver sends a broadcast's
     /// bytes only on the first task that reaches a given endpoint; later tasks carry
     /// just the ids and the worker reads from its process-global cache. Cleared when a
@@ -150,6 +157,8 @@ impl DistributedScheduler {
             inflight: Arc::new(DashMap::new()),
             capacity_freed: Arc::new(tokio::sync::Notify::new()),
             worker_failures: Arc::new(DashMap::new()),
+            local_backoff: Backoff::default(),
+            connections: Arc::new(connection_pool::ConnectionPool::default()),
             broadcast_sent: Arc::new(DashMap::new()),
             task_timeout: Some(Duration::from_secs(300)),
             server_uris: Arc::new(Mutex::new(VecDeque::new())),
@@ -187,6 +196,12 @@ impl DistributedScheduler {
     /// that cannot prove which task registry it runs is refused.
     pub fn with_allow_unversioned_workers(mut self, allow: bool) -> Self {
         self.allow_unversioned_workers = allow;
+        self
+    }
+
+    /// Replace the schedule a dial follows when this process is out of ports or descriptors.
+    pub fn with_local_backoff(mut self, backoff: Backoff) -> Self {
+        self.local_backoff = backoff;
         self
     }
 

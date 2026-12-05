@@ -126,6 +126,21 @@ Fix. Check that at least one worker is alive and registered, and see why the wor
 died. Enable `ATOMIC_HEARTBEAT_INTERVAL_SECS` so the driver removes dead workers
 promptly.
 
+## Local resource exhaustion
+
+Symptom. `local resource exhaustion: cannot connect to <worker>: Can't assign requested
+address` (`LocalResourceExhausted`), or the same text in a shuffle fetch.
+
+Cause. This process ran out of ephemeral ports, file descriptors or socket buffers, and
+kept running out through the whole backoff (about 15 seconds by default). The worker is
+fine: this error never counts toward removing a worker from the pool. The usual cause is
+a very tight loop of tiny jobs on one host, where closed sockets wait in `TIME_WAIT`.
+
+Fix. The driver keeps connections to each worker and reuses them, so this appears only
+when the shortage comes from elsewhere on the host. Check `netstat -an | grep -c TIME_WAIT`
+and `ulimit -n`, raise the descriptor limit, and stop other processes that open many
+short connections.
+
 ## Shuffle fetch waits and times out
 
 Symptom. A reduce task fails with a gateway timeout from the map-output server.

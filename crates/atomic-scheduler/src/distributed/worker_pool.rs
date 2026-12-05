@@ -11,6 +11,7 @@ use atomic_data::distributed::{
     EngineAction, SQL_STAGE_KEY, ShuffleMapPayload, Step, StepKind, WorkerCapabilities,
     decode_payload,
 };
+use atomic_data::local_resource::is_local_resource_error;
 use atomic_data::tls::TlsContext;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -30,13 +31,33 @@ pub(crate) enum WorkerProbe {
     Tcp,
 }
 
+/// What a [`WorkerProbe`] learned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeOutcome {
+    Alive,
+    Dead,
+    /// The probe could not be sent for lack of a local port or descriptor, so it says nothing
+    /// about the worker.
+    Unknown,
+}
+
 impl WorkerProbe {
+    #[cfg(test)]
     pub(crate) async fn is_alive(
         &self,
         endpoint: SocketAddrV4,
         timeout: Duration,
         tls: Option<Arc<TlsContext>>,
     ) -> bool {
+        self.probe(endpoint, timeout, tls).await == ProbeOutcome::Alive
+    }
+
+    pub(crate) async fn probe(
+        &self,
+        endpoint: SocketAddrV4,
+        timeout: Duration,
+        tls: Option<Arc<TlsContext>>,
+    ) -> ProbeOutcome {
         let port = match self {
             WorkerProbe::Http { port } => *port,
             WorkerProbe::Tcp => endpoint.port(),
@@ -44,22 +65,27 @@ impl WorkerProbe {
         let http = matches!(self, WorkerProbe::Http { .. });
         let host = endpoint.ip().to_string();
         let probe = async move {
-            let tcp = tokio::net::TcpStream::connect((*endpoint.ip(), port))
-                .await
-                .ok()?;
-            match tls {
-                Some(tls) => {
-                    let stream = tls.connect(&host, tcp).await.ok()?;
-                    Some(!http || Self::health_ok(stream, &host, port).await)
-                }
-                None => Some(!http || Self::health_ok(tcp, &host, port).await),
+            let tcp = match tokio::net::TcpStream::connect((*endpoint.ip(), port)).await {
+                Ok(tcp) => tcp,
+                Err(err) if is_local_resource_error(&err) => return ProbeOutcome::Unknown,
+                Err(_) => return ProbeOutcome::Dead,
+            };
+            let alive = match tls {
+                Some(tls) => match tls.connect(&host, tcp).await {
+                    Ok(stream) => !http || Self::health_ok(stream, &host, port).await,
+                    Err(_) => false,
+                },
+                None => !http || Self::health_ok(tcp, &host, port).await,
+            };
+            if alive {
+                ProbeOutcome::Alive
+            } else {
+                ProbeOutcome::Dead
             }
         };
         tokio::time::timeout(timeout, probe)
             .await
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+            .unwrap_or(ProbeOutcome::Dead)
     }
 
     /// `GET /health` with the cluster token; alive means an HTTP `200` status line.
@@ -131,9 +157,14 @@ impl DistributedScheduler {
                         Some(port) => WorkerProbe::Http { port },
                         None => WorkerProbe::Tcp,
                     };
-                    let healthy = probe.is_alive(endpoint, timeout, sched.tls_context()).await;
+                    let outcome = probe.probe(endpoint, timeout, sched.tls_context()).await;
 
-                    if healthy {
+                    if outcome == ProbeOutcome::Unknown {
+                        log::warn!(
+                            "heartbeat: could not probe worker {endpoint} for lack of a local \
+                             port or descriptor; leaving it in the pool"
+                        );
+                    } else if outcome == ProbeOutcome::Alive {
                         sched.worker_failures.remove(&endpoint);
                     } else {
                         let mut failures = sched.worker_failures.entry(endpoint).or_insert(0);
@@ -150,6 +181,11 @@ impl DistributedScheduler {
                 }
             }
         });
+    }
+
+    /// The workers currently in the active pool.
+    pub fn registered_workers(&self) -> Vec<SocketAddrV4> {
+        self.server_uris.lock().iter().copied().collect()
     }
 
     /// Whether `endpoint` is currently in the active worker pool.
@@ -184,6 +220,7 @@ impl DistributedScheduler {
         self.check_platform(endpoint, &capabilities)?;
         self.worker_capabilities.insert(endpoint, capabilities);
         self.broadcast_sent.remove(&endpoint);
+        self.connections.clear(&endpoint);
         let mut servers = self.server_uris.lock();
         if !servers.contains(&endpoint) {
             servers.push_back(endpoint);
@@ -287,6 +324,7 @@ impl DistributedScheduler {
         self.inflight.remove(&endpoint);
         self.worker_failures.remove(&endpoint);
         self.broadcast_sent.remove(&endpoint);
+        self.connections.clear(&endpoint);
         // Cached partitions on the dead worker are gone — forget their locations so
         // the next job recomputes them instead of dispatching a doomed cache read.
         self.invalidate_worker_cache(endpoint);

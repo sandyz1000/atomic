@@ -115,10 +115,11 @@ The binary finds the `integration` binary through `--integration-bin`, then
    | `kill_two` | kill two workers at once (three or more workers), restart both |
 
    `soak --print-plan --seed N` prints the schedule without running it.
-4. A job takes at least `--job-interval` (default 250 ms). The engine opens a connection per
-   task and per shuffle fetch, so an unpaced loop leaves tens of thousands of sockets in
-   `TIME_WAIT` and the machine runs out of local ports; the driver then reports worker
-   failures that are really local `EADDRNOTAVAIL`. `--job-interval 0` turns the pacing off.
+4. A job takes at least `--job-interval` (default 250 ms). `--job-interval 0` runs jobs back
+   to back. The engine reuses connections to workers and shuffle servers, so an unpaced run
+   keeps its own `TIME_WAIT` sockets under 50. Before that, one connection per task and per
+   shuffle fetch left tens of thousands of them, the machine ran out of local ports, and
+   the driver dropped healthy workers over local `EADDRNOTAVAIL`.
 5. After each fault ends it starts a fresh driver, because a driver does not take a
    restarted worker back into its pool. `--keep-driver` turns that off, and the pool then
    shrinks over the run.

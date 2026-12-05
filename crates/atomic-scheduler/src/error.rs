@@ -53,6 +53,12 @@ pub enum SchedulerError {
         timeout: std::time::Duration,
     },
 
+    /// This process ran out of a local resource (ephemeral ports, file descriptors, socket
+    /// buffers) and kept running out through the whole backoff. The peer is not at fault, so
+    /// this never counts toward declaring a worker dead.
+    #[error("local resource exhaustion: {0}")]
+    LocalResourceExhausted(String),
+
     /// A worker was refused at registration and will receive no tasks.
     #[error("worker {endpoint} rejected: {reason}")]
     WorkerRejected { endpoint: String, reason: String },
@@ -81,3 +87,15 @@ pub enum SchedulerError {
 }
 
 pub type LibResult<T> = Result<T, SchedulerError>;
+
+impl SchedulerError {
+    /// Whether the failure is this process running out of ports or descriptors rather than a
+    /// peer misbehaving.
+    pub fn is_local_resource(&self) -> bool {
+        match self {
+            SchedulerError::LocalResourceExhausted(_) => true,
+            SchedulerError::Io(io) => atomic_data::local_resource::is_local_resource_error(io),
+            _ => false,
+        }
+    }
+}

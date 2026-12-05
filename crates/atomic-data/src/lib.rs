@@ -29,6 +29,7 @@ pub mod distributed;
 pub mod env;
 pub mod error;
 pub mod fn_traits;
+pub mod local_resource;
 pub mod partial;
 pub mod partitioner;
 pub mod rdd;

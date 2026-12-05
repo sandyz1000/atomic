@@ -34,6 +34,12 @@ pub enum ShuffleError {
     #[error(transparent)]
     Tls(#[from] crate::tls::TlsError),
 
+    /// This process ran out of ephemeral ports or descriptors while dialing a shuffle server
+    /// and kept running out through the whole backoff. The server is not at fault, so the
+    /// map output is not treated as lost.
+    #[error("local resource exhaustion: {0}")]
+    LocalResourceExhausted(String),
+
     #[error("failed to start shuffle server")]
     FailedToStart,
 
@@ -77,6 +83,9 @@ pub enum NetworkError {
 
     #[error(transparent)]
     Tls(#[from] crate::tls::TlsError),
+
+    #[error("local resource exhaustion: {0}")]
+    LocalResourceExhausted(String),
 
     #[error("map-output master unreachable: {0}")]
     MasterUnreachable(String),
