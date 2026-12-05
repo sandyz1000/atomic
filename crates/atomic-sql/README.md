@@ -228,9 +228,17 @@ Limits and gaps:
   on the worker with a typed error.
 - Plan nodes outside the splitter's list are refused with `SplitError::Unsupported`. Workers
   also refuse write nodes (`DataSinkExec`).
-- Driver and workers must be the same build and architecture: hash join and aggregate buckets
-  use DataFusion's hash function, which is build-specific. The registry fingerprint and the wire
-  version check refuse a different build at registration.
+- Driver and workers must run the same `atomic` build, and the same DataFusion and Arrow
+  versions. They may run different CPU architectures and operating systems within the supported
+  set (64-bit little-endian: aarch64 and x86_64, Linux and macOS): bucket assignment uses the
+  fixed hash described under [Bucket hash](#bucket-hash), not DataFusion's, whose algorithm is an
+  implementation detail that changes between releases. The worker handshake refuses a different
+  endianness, pointer width, wire schema, `atomic`, DataFusion or Arrow version at registration,
+  naming the field. The support is established by golden vectors and an independent reference
+  implementation, run on aarch64 and on x86_64 (under Rosetta), and by the SQL cluster corpus run
+  with an arm64 driver and x86_64 workers and the reverse (both on one Mac, over loopback; see
+  `tests/test_sql_cluster.rs`, `test_mixed_workers` and `test_mixed_driver`). A cluster of
+  separate aarch64 and x86_64 machines has not been run.
 - A final-stage task returns its rows in one transport frame, capped by `ATOMIC_MAX_FRAME_LEN`
   (64 MiB by default). Set `max_rows` so a large result fails with a typed error instead.
 - Without `QueryLimits::timeout`, the driver waits for each task at most the scheduler's task
@@ -298,6 +306,32 @@ Stages end at `CoalescePartitionsExec`, `SortPreservingMergeExec` and hash `Repa
 Broadcast (`CollectLeft`) and nested-loop join build sides read a single-bucket stage. Joins
 that emit unmatched build rows gather their probe side into one partition. Plan nodes outside
 a fixed list are rejected.
+
+### Bucket hash
+
+A hash stage output sends row `r` to bucket `(h(r) * buckets) >> 64`, where `h` is the function
+in `stages/stable_hash.rs`. It is plain 64-bit integer arithmetic over canonical little-endian
+bytes with fixed constants, so the same key lands in the same bucket on every target. Writers
+on both sides of a join, and every map task of one stage, use it. Rules:
+
+- Integers, dates, times, timestamps (unit and time zone ignored) and durations hash as their
+  value sign-extended to 64 bits, so equal values of different widths agree.
+- Floats widen to `f64`; every NaN hashes alike and `-0.0` hashes as `0.0`.
+- Decimals hash as integers when the value fits 64 bits, otherwise as their bytes. The scale is
+  not normalised; the planner gives both sides of a join one type.
+- Strings and binary values hash their bytes. Dictionary arrays hash their decoded values.
+- Structs, lists and maps hash their children recursively, lists and maps with their length.
+- A null hashes as a fixed marker at any depth.
+- Several key columns combine in order. Union and run-end encoded keys are refused by the
+  splitter (`SplitError::Unsupported`) instead of being hashed some other way.
+
+The splitter also checks that the inputs of a partitioned hash join, a sort-merge join and an
+interleave have the same number of buckets and key columns.
+
+`tests/stable_hash.rs` pins the 64-bit hash and the buckets for 7 and 64 of representative values
+(a table of golden vectors) and compares the vectorized implementation with an independent scalar
+reference over random arrays of every supported type. `tests/stable_hash_bench.rs` (ignored; run
+with `--release`) times it against DataFusion's hashing.
 
 The differential tests in `tests/stages_corpus.rs` and `tests/stages_random.rs` compare every
 query against plain DataFusion. `ATOMIC_SIM_CASES` sets the generated case count (default 128)

@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use datafusion::arrow::array::{LargeBinaryArray, UInt32Array};
+use datafusion::arrow::array::{ArrayRef, LargeBinaryArray, UInt32Array};
+use datafusion::arrow::compute::take_record_batch;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::ipc::CompressionType;
 use datafusion::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
@@ -17,14 +18,14 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion::physical_plan::metrics::Time;
-use datafusion::physical_plan::repartition::BatchPartitioner;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties,
 };
 use futures::{StreamExt, stream};
+
+use super::stable_hash::{bucket_for, stable_hash_arrays};
 
 /// Default buffered bytes at which a task flushes its pending buckets as IPC blobs.
 const DEFAULT_FLUSH_BYTES: usize = 16 * 1024 * 1024;
@@ -35,7 +36,10 @@ const DEFAULT_FLUSH_BYTES: usize = 16 * 1024 * 1024;
 /// [`StageReaderExec`](super::StageReaderExec).
 #[derive(Debug, Clone)]
 pub enum OutputPartitioning {
-    /// Rows go to bucket `hash(exprs) % buckets`. Every map task writes every bucket.
+    /// Rows go to bucket `bucket_for(stable_hash(exprs), buckets)`. The hash is the build
+    /// independent function of [`stable_hash`](super::stable_hash), so every writer feeding one
+    /// downstream operator agrees on a key's bucket whatever its CPU. Every map task writes every
+    /// bucket.
     Hash {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
         buckets: usize,
@@ -284,16 +288,27 @@ impl ExecutionPlan for StageWriterExec {
 }
 
 enum Router {
-    Hash(Box<BatchPartitioner>),
+    Hash {
+        exprs: Vec<Arc<dyn PhysicalExpr>>,
+        buckets: usize,
+    },
     Fixed(u32),
 }
 
 impl Router {
     fn new(output: &OutputPartitioning, partition: usize) -> Result<Self> {
         match output {
-            OutputPartitioning::Hash { exprs, buckets } => Ok(Self::Hash(Box::new(
-                BatchPartitioner::new_hash_partitioner(exprs.clone(), *buckets, Time::new())?,
-            ))),
+            OutputPartitioning::Hash { exprs, buckets } => {
+                if *buckets == 0 {
+                    return Err(DataFusionError::Internal(
+                        "hash output needs at least one bucket".into(),
+                    ));
+                }
+                Ok(Self::Hash {
+                    exprs: exprs.clone(),
+                    buckets: *buckets,
+                })
+            }
             OutputPartitioning::Passthrough { .. } => Ok(Self::Fixed(bucket_id(partition)?)),
             OutputPartitioning::Single => Ok(Self::Fixed(0)),
             OutputPartitioning::Result => Err(DataFusionError::Internal(
@@ -308,12 +323,37 @@ impl Router {
                 sink(*bucket, batch);
                 Ok(())
             }
-            Self::Hash(partitioner) => partitioner.partition(batch, |bucket, part| {
-                sink(bucket_id(bucket)?, part);
+            Self::Hash { exprs, buckets } => {
+                let keys = exprs
+                    .iter()
+                    .map(|expr| expr.evaluate(&batch)?.into_array(batch.num_rows()))
+                    .collect::<Result<Vec<ArrayRef>>>()?;
+                let hashes = stable_hash_arrays(&keys, batch.num_rows())?;
+                let mut rows: Vec<Vec<u32>> = vec![Vec::new(); *buckets];
+                for (row, hash) in hashes.into_iter().enumerate() {
+                    rows[bucket_for(hash, *buckets)].push(row_index(row)?);
+                }
+                let all_in_one = rows.iter().filter(|r| !r.is_empty()).count() == 1;
+                for (bucket, indices) in rows.into_iter().enumerate() {
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    let part = if all_in_one {
+                        batch.clone()
+                    } else {
+                        take_record_batch(&batch, &UInt32Array::from(indices))?
+                    };
+                    sink(bucket_id(bucket)?, part);
+                }
                 Ok(())
-            }),
+            }
         }
     }
+}
+
+fn row_index(row: usize) -> Result<u32> {
+    u32::try_from(row)
+        .map_err(|_| DataFusionError::Internal(format!("row index {row} exceeds u32")))
 }
 
 fn bucket_id(bucket: usize) -> Result<u32> {
@@ -495,6 +535,23 @@ mod tests {
                 for key in keys {
                     assert_eq!(*bucket_of.entry(key).or_insert(bucket), bucket);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hash_buckets() {
+        let key: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let output = OutputPartitioning::Hash {
+            exprs: vec![key],
+            buckets: 5,
+        };
+        let writer = StageWriterExec::new(1, source(1, 60), output, IpcCompression::None);
+        for (bucket, keys) in blobs(&writer, 0).await {
+            let column: ArrayRef = Arc::new(Int64Array::from(keys.clone()));
+            let hashes = stable_hash_arrays(&[column], keys.len()).expect("hash");
+            for hash in hashes {
+                assert_eq!(bucket_for(hash, 5), bucket as usize);
             }
         }
     }

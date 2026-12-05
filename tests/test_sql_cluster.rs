@@ -82,13 +82,17 @@ struct Driver {
 }
 
 fn spawn_driver(cluster: &LocalCluster, env: &[(&str, String)]) -> Driver {
+    spawn_driver_from(&integration_bin(), cluster, env)
+}
+
+fn spawn_driver_from(binary: &Path, cluster: &LocalCluster, env: &[(&str, String)]) -> Driver {
     let workers = cluster
         .endpoints()
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let mut command = Command::new(integration_bin());
+    let mut command = Command::new(binary);
     command
         .args(["sql_cluster", "--driver", "--workers", &workers])
         .env("RUST_LOG", "warn")
@@ -672,4 +676,59 @@ fn test_udf_unknown() {
         result["error"].as_str().expect("error").contains("ghost"),
         "{result}"
     );
+}
+
+/// A build of the integration binary for another CPU architecture, named by `variable`. On an
+/// arm64 Mac, `cargo build --release -p atomic-engine --bin integration --target
+/// x86_64-apple-darwin` makes one that runs under Rosetta. Unset means there is no second
+/// architecture to test with.
+fn foreign_bin(variable: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os(variable)?);
+    assert!(path.is_file(), "{variable} does not name a file");
+    Some(path)
+}
+
+/// Workers built for another architecture than the driver run the whole corpus and agree with
+/// plain DataFusion: a hash join or aggregate buckets rows the same way on both sides.
+/// Set `ATOMIC_TEST_WORKER_BIN` to the other-architecture binary.
+#[test]
+#[ignore = "requires pre-built integration binaries for two architectures"]
+fn test_mixed_workers() {
+    let Some(worker_bin) = foreign_bin("ATOMIC_TEST_WORKER_BIN") else {
+        eprintln!("ATOMIC_TEST_WORKER_BIN is not set; skipping");
+        return;
+    };
+    for workers in [1, 2, 3] {
+        let cluster = LocalCluster::start(&worker_bin, workers).expect("cluster");
+        let run = spawn_driver_from(&integration_bin(), &cluster, &[]).finish(WITHIN, |_| {});
+        let names: Vec<&str> = run
+            .results
+            .iter()
+            .map(|r| r["name"].as_str().expect("name"))
+            .collect();
+        assert!(names.len() >= 60, "only {} results", names.len());
+        assert_correct_on_workers(&run, &cluster, &names);
+    }
+}
+
+/// The reverse: a driver built for another architecture than its workers.
+/// Set `ATOMIC_TEST_DRIVER_BIN` to the other-architecture binary.
+#[test]
+#[ignore = "requires pre-built integration binaries for two architectures"]
+fn test_mixed_driver() {
+    let Some(driver_bin) = foreign_bin("ATOMIC_TEST_DRIVER_BIN") else {
+        eprintln!("ATOMIC_TEST_DRIVER_BIN is not set; skipping");
+        return;
+    };
+    for workers in [1, 2, 3] {
+        let cluster = LocalCluster::start(&integration_bin(), workers).expect("cluster");
+        let run = spawn_driver_from(&driver_bin, &cluster, &[]).finish(WITHIN, |_| {});
+        let names: Vec<&str> = run
+            .results
+            .iter()
+            .map(|r| r["name"].as_str().expect("name"))
+            .collect();
+        assert!(names.len() >= 60, "only {} results", names.len());
+        assert_correct_on_workers(&run, &cluster, &names);
+    }
 }

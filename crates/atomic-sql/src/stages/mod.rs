@@ -21,6 +21,7 @@ mod input;
 mod reader;
 mod runner;
 mod splitter;
+mod stable_hash;
 mod writer;
 
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub use input::{
 pub use reader::StageReaderExec;
 pub use runner::{LocalStageRunner, StageRunError};
 pub use splitter::{SplitError, Stage, StageSplitter, StagedQuery};
+pub use stable_hash::{
+    StableHashError, bucket_for, stable_hash_arrays, supports as supports_stable_hash,
+};
 pub use writer::{IpcCompression, OutputPartitioning, StageWriterExec, blob_rows, blob_schema};
 
 /// Adjust `config` for staged execution.

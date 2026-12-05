@@ -24,17 +24,21 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::execution_props::ScalarSubqueryResults;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
+use datafusion::physical_plan::joins::{
+    HashJoinExec, NestedLoopJoinExec, PartitionMode, SortMergeJoinExec,
+};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::{ScalarSubqueryExec, ScalarSubqueryLink};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::InterleaveExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, displayable,
     with_new_children_if_necessary,
 };
 
 use super::reader::StageReaderExec;
+use super::stable_hash::supports as supports_stable_hash;
 use super::writer::{IpcCompression, OutputPartitioning, StageWriterExec};
 
 /// Nodes whose partitions execute independently. Anything else is rejected.
@@ -185,6 +189,10 @@ impl StageSplitter {
             children.push(self.walk(Arc::clone(child))?);
         }
 
+        if plan.is::<SortMergeJoinExec>() || plan.is::<InterleaveExec>() {
+            check_copartitioned(plan.name(), &children)?;
+        }
+
         if plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>() {
             // Each map task keeps its own output bucket, so per-partition row order survives for
             // the merge above the reader.
@@ -263,6 +271,7 @@ impl StageSplitter {
                 }
                 let left = self.walk(Arc::clone(join.left()))?;
                 let right = self.walk(Arc::clone(join.right()))?;
+                check_copartitioned("HashJoinExec", &[Arc::clone(&left), Arc::clone(&right)])?;
                 Ok(with_new_children_if_necessary(
                     Arc::clone(plan),
                     vec![left, right],
@@ -377,6 +386,15 @@ impl StageSplitter {
         let schema = input.schema();
         let partitioning = match &output {
             OutputPartitioning::Hash { exprs, buckets } => {
+                for expr in exprs {
+                    let data_type = expr.data_type(&schema)?;
+                    if !supports_stable_hash(&data_type) {
+                        return Err(unsupported(
+                            "StageWriterExec",
+                            &format!("hash key of type {data_type} has no stable hash"),
+                        ));
+                    }
+                }
                 Partitioning::Hash(exprs.clone(), *buckets)
             }
             other => Partitioning::UnknownPartitioning(other.buckets()),
@@ -414,6 +432,37 @@ impl StageSplitter {
         });
         Ok(id)
     }
+}
+
+/// Operators that pair partition `p` of every input need those inputs bucketed by the same
+/// function into the same number of buckets, over the same number of keys. Every writer uses the
+/// one stable hash, which also equates equal values of different widths, so the function agrees by
+/// construction; this guards the rest.
+fn check_copartitioned(node: &str, inputs: &[Arc<dyn ExecutionPlan>]) -> Result<(), SplitError> {
+    let counts: Vec<usize> = inputs
+        .iter()
+        .map(|input| input.output_partitioning().partition_count())
+        .collect();
+    if counts.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(unsupported(
+            node,
+            &format!("inputs have different bucket counts {counts:?}"),
+        ));
+    }
+    let arities: Vec<usize> = inputs
+        .iter()
+        .filter_map(|input| match input.output_partitioning() {
+            Partitioning::Hash(exprs, _) => Some(exprs.len()),
+            _ => None,
+        })
+        .collect();
+    if arities.windows(2).any(|pair| pair[0] != pair[1]) {
+        return Err(unsupported(
+            node,
+            &format!("inputs are hashed on different key counts {arities:?}"),
+        ));
+    }
+    Ok(())
 }
 
 /// True when the join emits rows only on behalf of the probe (right) side, so each probe task can
@@ -497,4 +546,45 @@ fn make_empty_exec_serde_safe(
         Ok(Transformed::yes(Arc::new(spread) as Arc<dyn ExecutionPlan>))
     })
     .data()
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, UnionFields, UnionMode};
+    use datafusion::physical_expr::expressions::Column;
+
+    use super::*;
+
+    fn hashed(data_type: DataType, buckets: usize) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", data_type, true)]));
+        let input = Arc::new(EmptyExec::new(schema));
+        let key = Arc::new(Column::new("k", 0));
+        let plan = RepartitionExec::try_new(input, Partitioning::Hash(vec![key], buckets))
+            .expect("repartition");
+        Arc::new(plan)
+    }
+
+    #[test]
+    fn test_hashable_key() {
+        let split = StageSplitter::split(hashed(DataType::Utf8, 3)).expect("split");
+        assert_eq!(split.stages.len(), 2);
+        assert_eq!(split.stages[0].output.buckets(), 3);
+    }
+
+    #[test]
+    fn test_unhashable_key() {
+        let union = DataType::Union(UnionFields::empty(), UnionMode::Dense);
+        let err = StageSplitter::split(hashed(union, 3)).expect_err("union keys have no hash");
+        assert!(matches!(err, SplitError::Unsupported { .. }), "{err}");
+    }
+
+    #[test]
+    fn test_bucket_counts_differ() {
+        let two = hashed(DataType::Int64, 2);
+        let three = hashed(DataType::Int64, 3);
+        let err = check_copartitioned("HashJoinExec", &[two, three]).expect_err("different counts");
+        assert!(err.to_string().contains("bucket counts"), "{err}");
+        let same = [hashed(DataType::Int64, 4), hashed(DataType::Utf8, 4)];
+        assert!(check_copartitioned("HashJoinExec", &same).is_ok());
+    }
 }
