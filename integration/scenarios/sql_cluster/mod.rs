@@ -13,8 +13,14 @@
 //!   test can act between stages;
 //! - `ATOMIC_SQL_CANCEL_MS`: cancel every job of the context after that long.
 //!
-//! The binary registers the scalar UDF `double_it(BIGINT) -> BIGINT` with `register_scalar_udf!`,
-//! so a query can name it on every worker.
+//! The binary registers the scalar UDF `double_it(BIGINT) -> BIGINT` with `register_scalar_udf!`
+//! and the aggregate UDFs `weighted_avg(DOUBLE, DOUBLE)` and `pop_var(DOUBLE)` with
+//! `register_aggregate_udf!`, so a query can name them on every worker.
+//!
+//! `ATOMIC_SQL_SCRIPT_UDFS` is a JSON array of script UDF declarations
+//! (`{"name", "language", "source", "arg_types", "return_type"}`), registered on the driver's
+//! context and, as the same function in one local session, on the oracle. Workers need
+//! `ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token to run them.
 //!
 //! `ATOMIC_SQL_SCRIPT` replaces the corpus run with scripted steps over RDD tables, cached
 //! tables and object stores; see [`tables`].
@@ -33,7 +39,8 @@ use atomic_sql::conf::{AtomicSqlConfig, QueryLimits};
 use atomic_sql::context::AtomicSqlContext;
 use atomic_sql::errors::AtomicSqlError;
 use atomic_sql::register_scalar_udf;
-use atomic_sql::udf_registry::register_scalar_udfs;
+use atomic_sql::script_udf::{ScriptScalarUdf, ScriptUdfSpec, parse_type};
+use atomic_sql::udf_registry::register_all_udfs;
 use datafusion::arrow::array::Int64Array;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::error::DataFusionError;
@@ -54,6 +61,9 @@ use compare::{Order, compare};
 use corpus::TPCH;
 
 mod tables;
+// The aggregate UDFs of the atomic-sql stage tests; including them registers them here.
+#[path = "../../../crates/atomic-sql/tests/udafs/mod.rs"]
+mod udafs;
 
 fn double_it() -> ScalarUDF {
     create_udf(
@@ -112,7 +122,8 @@ pub fn run_driver(ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
         let oracle = SessionContext::new_with_config(
             SessionConfig::new().with_target_partitions(parallelism),
         );
-        register_scalar_udfs(&oracle)?;
+        register_all_udfs(&oracle)?;
+        register_script_udfs(&sql, &oracle)?;
         if env_var("ATOMIC_SQL_GHOST").is_some() {
             // Known to the driver's session only: no worker has it in its registry.
             sql.inner().register_udf(create_udf(
@@ -160,6 +171,49 @@ pub fn run_driver(ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
         }
         Ok::<_, Box<dyn Error>>(())
     })
+}
+
+/// Register the script UDFs named by `ATOMIC_SQL_SCRIPT_UDFS` on the driver's context, and the
+/// same functions on the oracle session, which evaluates them in this process.
+fn register_script_udfs(
+    sql: &AtomicSqlContext,
+    oracle: &SessionContext,
+) -> Result<(), Box<dyn Error>> {
+    let Some(text) = env_var("ATOMIC_SQL_SCRIPT_UDFS") else {
+        return Ok(());
+    };
+    let declarations: Vec<Value> = serde_json::from_str(&text)?;
+    for declaration in declarations {
+        let text_of = |key: &str| -> Result<String, Box<dyn Error>> {
+            declaration[key]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("script UDF declaration lacks '{key}'").into())
+        };
+        let language = text_of("language")?.parse()?;
+        let spec = ScriptUdfSpec {
+            name: text_of("name")?,
+            language,
+            source: text_of("source")?,
+            arg_types: declaration["arg_types"]
+                .as_array()
+                .ok_or("script UDF declaration lacks 'arg_types'")?
+                .iter()
+                .map(|t| parse_type(t.as_str().unwrap_or_default()))
+                .collect::<Result<_, _>>()?,
+            return_type: parse_type(&text_of("return_type")?)?,
+            volatility: Volatility::Immutable,
+        };
+        oracle.register_udf(
+            ScriptScalarUdf::new(
+                spec.clone(),
+                atomic_compute::sandbox::SandboxLimits::from_env(),
+            )?
+            .into_udf(),
+        );
+        sql.register_script_udf(spec)?;
+    }
+    Ok(())
 }
 
 fn limits() -> QueryLimits {
@@ -275,6 +329,8 @@ fn error_kind(error: &AtomicSqlError) -> &'static str {
         AtomicSqlError::Distributed(_) => "distributed",
         AtomicSqlError::DriverOnly(_) => "driver_only",
         AtomicSqlError::Unsupported(_) => "unsupported",
+        AtomicSqlError::CodeShippingDisabled(_) => "code_shipping_disabled",
+        AtomicSqlError::ScriptUdf { .. } => "script_udf",
         _ => "other",
     }
 }

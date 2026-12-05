@@ -43,6 +43,11 @@ impl FromStr for Language {
 /// | `flat_map` | `row -> list` | array | all returned elements, concatenated |
 /// | `key_by` | `row -> key` | string, finite number, boolean or null | `[key, row]` pairs |
 /// | `reduce` | `(acc, row) -> value` | any JSON value | a single row (none for empty input) |
+/// | `apply` | `(...args) -> value` | any JSON value | one per input row |
+///
+/// `apply` is the batch entry point behind script UDFs: every input row is a JSON array and the
+/// function receives its elements as positional arguments. It is not accepted from user input
+/// (`FromStr` does not parse it), so agent-facing tools expose only the five ops above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SandboxOp {
     Map,
@@ -50,6 +55,7 @@ pub enum SandboxOp {
     FlatMap,
     Reduce,
     KeyBy,
+    Apply,
 }
 
 impl SandboxOp {
@@ -60,6 +66,7 @@ impl SandboxOp {
             Self::FlatMap => "flat_map",
             Self::Reduce => "reduce",
             Self::KeyBy => "key_by",
+            Self::Apply => "apply",
         }
     }
 }

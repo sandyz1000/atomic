@@ -28,6 +28,7 @@ use futures::TryStreamExt;
 use super::blob::{BlobError, StageBlob};
 use super::frames::pack_frames;
 use super::shuffle_input::{BucketSource, ShuffleStageInput};
+use crate::script_udf::{ScriptPolicy, ScriptUdfError};
 use crate::stages::{
     AtomicPhysicalCodec, OutputPartitioning, StageWriterExec, TableRef, TableScanExec, TableSource,
     blob_rows, configure_session, decode_ipc_blob, install_stage_input, install_table_source,
@@ -164,9 +165,11 @@ async fn execute(
     *state.config_mut() = config;
     let context = state.task_ctx();
 
+    // A worker runs shipped scripts only when its code-shipping gate is open.
     let plan = AtomicPhysicalCodec::default()
+        .with_script_policy(ScriptPolicy::Gated)
         .decode_plan(&blob.plan, &context)
-        .map_err(|e| StageTaskError::new(SqlFailureKind::Decode, format!("stage plan: {e}")))?;
+        .map_err(decode_failure)?;
     check_runnable(&plan, task_index)?;
     check_tables(&plan, &blob.tables)?;
     let writer = plan.downcast_ref::<StageWriterExec>().ok_or_else(|| {
@@ -330,6 +333,25 @@ fn task_session(
         hook(&env);
     }
     Ok(SessionContext::new_with_config_rt(config, env))
+}
+
+/// A plan that does not decode is a `Decode` failure, except when the gate refused shipped code:
+/// that is an unsupported request, and keeps its stable `code_shipping_*` code in the message.
+fn decode_failure(error: DataFusionError) -> StageTaskError {
+    let refused = matches!(
+        error.find_root(),
+        DataFusionError::External(source)
+            if matches!(
+                source.downcast_ref::<ScriptUdfError>(),
+                Some(ScriptUdfError::CodeShipping(_))
+            )
+    );
+    let kind = if refused {
+        SqlFailureKind::Unsupported
+    } else {
+        SqlFailureKind::Decode
+    };
+    StageTaskError::new(kind, format!("stage plan: {error}"))
 }
 
 /// Refuse plans a worker must not run: write sinks, and a partition the plan does not have.

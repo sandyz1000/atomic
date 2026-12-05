@@ -1,5 +1,6 @@
-//! A registered SQL UDF is part of the registry fingerprint: a worker built without it
-//! advertises another fingerprint and the driver refuses it at registration.
+//! A registered SQL UDF (scalar or aggregate) is part of the registry fingerprint: a worker built
+//! without it advertises another fingerprint and the driver refuses it at registration. A script
+//! UDF is data in the plan, so registering one leaves the fingerprint alone.
 
 use std::sync::Arc;
 
@@ -9,10 +10,16 @@ use atomic_compute::registry::{
 use atomic_data::distributed::WorkerCapabilities;
 use atomic_scheduler::{DistributedScheduler, SchedulerError};
 use atomic_simtest::{Behavior, FakeWorker};
-use atomic_sql::register_scalar_udf;
-use atomic_sql::udf_registry::{UDF_TASK_PREFIX, body_hash};
+use atomic_sql::udf_registry::{UDAF_TASK_PREFIX, UDF_TASK_PREFIX, UDWF_TASK_PREFIX, body_hash};
+use atomic_sql::{
+    AtomicSqlContext, Language, ScriptUdfSpec, register_aggregate_udf, register_scalar_udf,
+};
+use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{
+    Accumulator, AggregateUDF, ColumnarValue, ScalarUDF, Volatility, create_udaf, create_udf,
+};
 
 fn identity() -> ScalarUDF {
     create_udf(
@@ -26,6 +33,45 @@ fn identity() -> ScalarUDF {
 
 register_scalar_udf!("fingerprinted_udf", || identity());
 
+#[derive(Debug)]
+struct Rows(i64);
+
+impl Accumulator for Rows {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+        self.0 += values[0].len() as i64;
+        Ok(())
+    }
+
+    fn evaluate(&mut self) -> datafusion::error::Result<ScalarValue> {
+        Ok(ScalarValue::Int64(Some(self.0)))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+
+    fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Int64(Some(self.0))])
+    }
+
+    fn merge_batch(&mut self, _states: &[ArrayRef]) -> datafusion::error::Result<()> {
+        Ok(())
+    }
+}
+
+fn rows_agg() -> AggregateUDF {
+    create_udaf(
+        "fingerprinted_agg",
+        vec![DataType::Int64],
+        std::sync::Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        std::sync::Arc::new(|_| Ok(Box::new(Rows(0)))),
+        std::sync::Arc::new(vec![DataType::Int64]),
+    )
+}
+
+register_aggregate_udf!("fingerprinted_agg", || rows_agg());
+
 fn caps(fingerprint: u64) -> WorkerCapabilities {
     WorkerCapabilities::new("w".to_string(), 2, vec![]).with_registry_fingerprint(fingerprint)
 }
@@ -36,7 +82,11 @@ fn fingerprint_without_udfs() -> u64 {
     fingerprint_of(
         TASK_REGISTRY
             .values()
-            .filter(|entry| !entry.task_name.starts_with(UDF_TASK_PREFIX))
+            .filter(|entry| {
+                ![UDF_TASK_PREFIX, UDAF_TASK_PREFIX, UDWF_TASK_PREFIX]
+                    .iter()
+                    .any(|prefix| entry.task_name.starts_with(prefix))
+            })
             .map(|entry| (entry.task_name, effective_body_hash(entry))),
     )
 }
@@ -50,6 +100,41 @@ fn test_udf_in_registry() {
     assert_eq!(
         entry.body_hash,
         body_hash("fingerprinted_udf", "|| identity()")
+    );
+}
+
+#[test]
+fn test_udaf_in_registry() {
+    let entry = TASK_REGISTRY
+        .get("sql_udaf::fingerprinted_agg")
+        .expect("udaf task entry");
+
+    assert_eq!(
+        entry.body_hash,
+        body_hash("fingerprinted_agg", "|| rows_agg()")
+    );
+}
+
+#[test]
+fn test_script_not_fingerprinted() {
+    let before = *REGISTRY_FINGERPRINT;
+    let ctx = AtomicSqlContext::new();
+
+    ctx.register_script_udf(ScriptUdfSpec {
+        name: "scripted".into(),
+        language: Language::Python,
+        source: "lambda x: x".into(),
+        arg_types: vec![DataType::Int64],
+        return_type: DataType::Int64,
+        volatility: Volatility::Immutable,
+    })
+    .expect("register");
+
+    assert_eq!(*REGISTRY_FINGERPRINT, before);
+    assert!(
+        TASK_REGISTRY
+            .values()
+            .all(|entry| !entry.task_name.contains("scripted"))
     );
 }
 

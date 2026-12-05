@@ -220,8 +220,8 @@ pass `atomic_sql::read_only_options()` for SQL from an untrusted caller, and DDL
 and session statements fail with `AtomicSqlError::NotAllowed` before anything runs.
 `explain_stages_with` takes the same options. `AtomicSqlError::kind()` returns a `SqlErrorKind`
 (`memory_limit`, `row_limit`, `timeout`, `driver_only`, `unsupported`, `not_allowed`,
-`cancelled`, `stage`, `distributed`, `sql`, `other`), the names the Node and Python bindings
-expose. With no workers, the timeout and the memory limit apply to the in-process run too.
+`cancelled`, `stage`, `distributed`, `script_udf`, `code_shipping_disabled`, `sql`, `other`), the
+names the Node and Python bindings expose. With no workers, the timeout and the memory limit apply to the in-process run too.
 
 Cancelling the job (`Context::cancel_job`) or losing the driver closes the connection to each
 worker, and the worker stops the running stage task.
@@ -239,9 +239,12 @@ Limits and gaps:
 - A table registered from in-memory batches is embedded in the serialized plan of every stage
   that reads it. Keep such tables small; a plan larger than the frame cap
   (`ATOMIC_MAX_FRAME_LEN`) fails with a typed error.
-- Only scalar UDFs registered with `register_scalar_udf!` are available on workers; see
-  [Scalar UDFs by name](#scalar-udfs-by-name). A plan that names any other UDF fails to decode
-  on the worker with a typed error.
+- Only UDFs registered with `register_scalar_udf!`, `register_aggregate_udf!` or
+  `register_window_udf!` are available on workers by name, and Python and JavaScript scalar
+  functions travel as source; see [Scalar UDFs by name](#scalar-udfs-by-name),
+  [Aggregate and window UDFs by name](#aggregate-and-window-udfs-by-name) and
+  [Script UDFs](#script-udfs-python-and-javascript-source-in-the-plan). A plan that names any
+  other UDF fails to decode on the worker with a typed error.
 - Plan nodes outside the splitter's list are refused with `SplitError::Unsupported`. Workers
   also refuse write nodes (`DataSinkExec`).
 - Driver and workers must run the same `atomic` build, and the same DataFusion and Arrow
@@ -267,6 +270,10 @@ Limits and gaps:
 - A sorted `DataSourceExec` loses `sort_order_for_reorder` and `reverse_row_groups` across
   `datafusion-proto` 54.1. The differential corpus passes; the semantic effect is not otherwise
   verified.
+
+Node and Python expose the same call: `SqlContext.sqlDistributed(sql, { memoryBytes, maxRows,
+timeoutMs })` in `@atomic-compute/js` and `SqlContext.sql_distributed(sql, memory_bytes=,
+max_rows=, timeout_ms=)` in `atomic-compute`. Both always apply the read-only options.
 
 ### RDD tables and cached tables
 
@@ -384,7 +391,7 @@ register_scalar_udf!("double_it", || double_it());
 - The name must equal the `name()` of the UDF the constructor builds, and must not collide
   with a built-in function. `AtomicSqlContext::new`, `with_config`, `with_compute` and the
   builder register every UDF of the binary on their session. A context made with
-  `from_session` does not; call `atomic_sql::udf_registry::register_scalar_udfs` on it.
+  `from_session` does not; call `atomic_sql::udf_registry::register_all_udfs` on it.
 - Each registration also submits a task-registry entry named `sql_udf::<name>`, so it is part
   of the registry fingerprint. A worker built without the UDF, or with a different constructor
   expression, advertises another fingerprint and is refused at registration. The hash covers
@@ -392,12 +399,129 @@ register_scalar_udf!("double_it", || double_it());
   only a callee changes.
 - A plan that names a UDF the worker does not have (for example one registered only on the
   driver's session with `register_udf`) fails with a typed decode error that names it.
-- Scalar UDFs only. Aggregate and window UDFs, Python UDFs and JavaScript UDFs are not
-  shipped.
 
-Node and Python expose the same call: `SqlContext.sqlDistributed(sql, { memoryBytes, maxRows,
-timeoutMs })` in `@atomic-compute/js` and `SqlContext.sql_distributed(sql, memory_bytes=,
-max_rows=, timeout_ms=)` in `atomic-compute`. Both always apply the read-only options.
+### Aggregate and window UDFs by name
+
+```rust
+use atomic_sql::{register_aggregate_udf, register_window_udf};
+
+register_aggregate_udf!("weighted_avg", || weighted_avg_udaf());   // fn() -> AggregateUDF
+register_window_udf!("running_total", || running_total_udwf());    // fn() -> WindowUDF
+```
+
+They follow the scalar rules: the plan carries the name, the registration is part of the
+registry fingerprint (`sql_udaf::<name>`, `sql_udwf::<name>`), and a worker without it is refused
+at registration. An aggregate runs in two phases. Each worker task folds its rows with
+`update_batch` and emits the accumulator's `state()` columns, which cross the shuffle as Arrow;
+the final stage rebuilds an accumulator, combines the states with `merge_batch` and calls
+`evaluate`. Declare `state_fields` that describe `state()` exactly, and make `merge_batch`
+associative and independent of arrival order. The stage tests run an aggregate with a
+three-field state through the splitter, the codec, the in-process runner and `sql_distributed`,
+and a two-worker cluster test compares two such aggregates with plain DataFusion. A window UDF
+is tested through the codec and `sql_distributed` without workers, not on a cluster.
+
+### Script UDFs: Python and JavaScript source in the plan
+
+`register_script_udf` defines a scalar function from source text. The plan carries the
+language, source and signature, and a worker rebuilds the function from them, so no worker
+binary has to know it in advance.
+
+```rust
+use atomic_sql::{Language, ScriptUdfSpec};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::logical_expr::Volatility;
+
+ctx.register_script_udf(ScriptUdfSpec {
+    name: "net_price".into(),
+    language: Language::JavaScript,
+    source: "(price, discount) => price * (1 - discount)".into(),
+    arg_types: vec![DataType::Float64, DataType::Float64],
+    return_type: DataType::Float64,
+    volatility: Volatility::Immutable,
+})?;
+let result = ctx.sql_distributed("SELECT region, SUM(net_price(price, discount)) FROM sales GROUP BY 1").await?;
+```
+
+Function contract. The SQL arguments reach the function positionally, once per row, and the
+function runs once per Arrow batch in one sandbox call:
+
+- JavaScript: one function expression, `(a, b) => a + b` or `function (a, b) { return a + b; }`.
+  It runs in a fresh V8 isolate with no globals: no `require`, `import`, `process`, `fetch`,
+  file system, timers or async.
+- Python: one lambda, `lambda a, b: a + b`, or source that defines `def fn(a, b): ...` (named
+  `fn`, otherwise the last `def`). Imports are limited to `math`, `json`, `re`, `datetime`,
+  `statistics`, `collections`, `itertools`, `functools`, `decimal`, `fractions`, `string` and
+  `operator`; `eval`, `exec`, `open` and `__import__` are removed. Python needs `python3` on the
+  machine that runs it, and runs in a hardened subprocess per call.
+
+Type mapping, the same in both languages:
+
+| Arrow type | Type name | The function receives | The function returns |
+| --- | --- | --- | --- |
+| `Boolean` | `boolean` | `true` / `false` | a boolean |
+| `Int8` .. `Int64`, `UInt8` .. `UInt64` | `int8` .. `int64`, `uint8` .. `uint64` | an integer | an integer in the type's range (a float such as `2.5`, or `2.0` from Python, is an error) |
+| `Float32`, `Float64` | `float32`, `float64` | a finite number | any finite number |
+| `Utf8`, `LargeUtf8` | `utf8`, `large_utf8` | a string | a string |
+| `Binary`, `LargeBinary` | `binary`, `large_binary` | a base64 string (standard alphabet, padded) | a base64 string |
+| `Date32` | `date32` | `"2024-01-31"` | an ISO-8601 date string |
+| `Timestamp(unit, tz)` | `timestamp(us)`, `timestamp(ns, UTC)` (units `s`, `ms`, `us`, `ns`) | an ISO-8601 string; a zone-aware value carries its offset (`Z` for UTC) | an ISO-8601 string; without an offset it is read in the type's zone, or as naive when it has none |
+| `Decimal128(p, s)` | `decimal(10, 2)` | a decimal string such as `"12.30"` | a decimal string that fits `p` and `s` |
+| `NULL` (any type) | | `null` (`None`) | `null` (`None`) |
+
+Nested types (list, struct, map) are refused at registration with kind `unsupported_type`.
+Accepted aliases: `bool`, `tinyint`, `smallint`, `int`, `integer`, `bigint`, `long`, `float`,
+`real`, `double`, `string`, `text`, `varchar`, `bytes`, `date`.
+A NaN or infinite float cannot be sent to a function, and a function cannot return one: both
+fail with a typed error. A JavaScript number holds integers exactly only up to 2^53 - 1, so a
+64-bit integer beyond that fails in either direction with kind `bad_value` instead of rounding;
+use Python, or pass the column as a string or decimal. Python integers are exact.
+
+The name is lowercase letters, digits and underscores (at most 64), the function takes 1 to 16
+arguments, and the source is at most 64 KiB. Registration checks the declaration, then
+validates the source in the sandbox (size, syntax, and for Python the import allowlist), so a
+bad function fails before any query runs. Registering a name again replaces the function. A
+failure is an `AtomicSqlError::ScriptUdf { kind, message, line, column, row }`; `kind` is
+`syntax`, `rejected`, `source_too_large`, `unsupported_type`, `invalid_spec`, `unavailable`,
+`runtime`, `timeout`, `memory_limit`, `output_too_large`, `wrong_return_type`,
+`not_serializable`, `bad_value` or `bad_result`. `row` and the "row N" in a `bad_value`
+message are the 0-based index within the batch the function was called on, and no message
+quotes row data. `dry_run_script_udf(spec, rows)` runs a declaration on sample argument rows
+without registering it.
+
+Where it runs. With no workers, or through `sql()`, the driver evaluates the function in the
+sandbox; no gate is involved, and the sandbox limits still apply. A constant call such as
+`SELECT net_price(1.0, 0.1)` is folded by the planner on the driver the same way. On a cluster,
+a worker decodes the function only when code shipping is enabled on it
+(`ATOMIC_ALLOW_CODE_SHIPPING=1`) and it has a non-empty auth token (`ATOMIC_AUTH_TOKEN`); it
+shares that gate with every other shipped Python or JavaScript step. Otherwise the plan fails
+before any row is read, with `AtomicSqlError::CodeShippingDisabled` whose message starts with
+`code_shipping_disabled` (gate off) or `code_shipping_no_token` (gate on, no token). The worker
+keeps running and the next query works. Script UDFs are data in the plan, not compiled code, so
+they are not part of the registry fingerprint.
+
+Limits. Each call runs under the sandbox limits: 60 s, 256 MiB, 64 MiB of output and 64 KiB of
+source by default, lowered by `ATOMIC_CODE_TIMEOUT_SECS`, `ATOMIC_CODE_HEAP_MB`,
+`ATOMIC_CODE_MAX_OUTPUT_MB` and `ATOMIC_CODE_MAX_SOURCE_BYTES`, and by the context's
+`QueryLimits::timeout` at registration. `register_script_udf_with(spec, &limits)` lowers them
+further for one function. The plan carries the limits the function was registered with; a worker
+applies the lower of those and its own and never a higher one. An infinite loop, a memory bomb
+and runaway recursion each return a typed error inside the limits, and the next query runs. When
+`ATOMIC_AUDIT_LOG` names a file, every batch call appends one line (time, language, source hash
+and source, row count, duration, outcome kind; never row data or error messages).
+
+Speed. The session batch size (`AtomicSqlConfig::batch_size`, 8192 by default) is the knob: one
+batch is one sandbox call, which creates a V8 isolate or a Python process. On a release build, 100,000
+rows through `v => v * 3 + 1` took 0.11 s in JavaScript and 0.52 s in Python; the same JavaScript
+function over batches of 1,024, 8,192 and 65,536 rows took 0.25 s, 0.054 s and 0.026 s.
+
+JavaScript functions need the `js` cargo feature of `atomic-sql` (it pulls in V8); without it,
+registering one fails with kind `unavailable`. The Python wheel does not embed V8, so Python
+functions work there and JavaScript ones do not. From Node.js, `await sql.registerScriptUdf({
+name, language, source, argTypes, returnType }, limitsJson?)` and `sql.dryRunScriptUdf(declaration,
+rowsJson)`; from Python, `sql.register_script_udf(name, language, source, arg_types, return_type)`
+and `sql.dry_run_script_udf(...)`. A rejection carries `kind` (`script_udf` or
+`code_shipping_disabled`), `scriptKind` / `script_kind` (the tag above) and, where known, `line`,
+`column` and `rowIndex` / `row_index`.
 
 ## Distributed stages
 

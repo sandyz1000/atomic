@@ -138,6 +138,15 @@
             arrayPush(parts, ser(v, i));
           }
           break;
+        case 'apply':
+          for (i = 0; i < n; i++) {
+            const args = rows[i];
+            if (!isArray(args)) throw new Typed({ kind: 'invalid_input', message: 'apply rows must be arrays of arguments', row_index: i });
+            const v = fn(...args);
+            notPromise(op, v, i);
+            arrayPush(parts, ser(v, i));
+          }
+          break;
         case 'filter':
           for (i = 0; i < n; i++) {
             const keep = fn(rows[i]);

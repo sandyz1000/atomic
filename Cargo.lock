@@ -859,6 +859,8 @@ dependencies = [
  "atomic-data",
  "atomic-scheduler",
  "atomic-simtest",
+ "atomic-sql",
+ "base64 0.23.0",
  "datafusion",
  "datafusion-proto",
  "futures",

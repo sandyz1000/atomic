@@ -106,6 +106,8 @@ struct WorkerProcess {
 /// ```
 pub struct LocalCluster {
     binary: PathBuf,
+    /// Extra environment of every worker process, kept so a restarted worker matches the rest.
+    env: Vec<(String, String)>,
     workers: Vec<WorkerProcess>,
 }
 
@@ -117,13 +119,27 @@ impl LocalCluster {
     /// Fails if a process cannot be spawned, exits early, or never opens its port. Workers
     /// already started are killed when the partially built cluster is dropped.
     pub fn start(binary: &Path, count: usize) -> ClusterResult<Self> {
+        Self::start_with_env(binary, count, &[])
+    }
+
+    /// [`start`](Self::start) with extra environment variables for every worker, for example
+    /// `ATOMIC_ALLOW_CODE_SHIPPING=1` and `ATOMIC_AUTH_TOKEN`. A restarted worker gets the same.
+    pub fn start_with_env(
+        binary: &Path,
+        count: usize,
+        env: &[(&str, &str)],
+    ) -> ClusterResult<Self> {
         let mut cluster = Self {
             binary: binary.to_path_buf(),
+            env: env
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
             workers: Vec::with_capacity(count),
         };
         for _ in 0..count {
             let port = free_port()?;
-            let child = spawn_worker(binary, port)?;
+            let child = spawn_worker(binary, port, &cluster.env)?;
             cluster.workers.push(WorkerProcess {
                 port,
                 child: Some(child),
@@ -211,7 +227,7 @@ impl LocalCluster {
             self.kill(index)?;
         }
         let port = self.workers[index].port;
-        let child = spawn_worker(&self.binary, port)?;
+        let child = spawn_worker(&self.binary, port, &self.env)?;
         let worker = &mut self.workers[index];
         worker.child = Some(child);
         worker.stopped = false;
@@ -278,10 +294,11 @@ fn free_port() -> ClusterResult<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn spawn_worker(binary: &Path, port: u16) -> ClusterResult<Child> {
+fn spawn_worker(binary: &Path, port: u16, env: &[(String, String)]) -> ClusterResult<Child> {
     Command::new(binary)
         .args(["--worker", "--port", &port.to_string()])
         .env("RUST_LOG", "warn")
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()

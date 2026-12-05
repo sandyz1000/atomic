@@ -183,6 +183,14 @@ def run_op(fn, op, rows):
                 if is_awaitable(v):
                     raise wrong(op, "a plain value (async functions are not supported)", v, i)
                 parts.append(dumps(v, i))
+        elif op == "apply":
+            for i, row in enumerate(rows):
+                if not isinstance(row, list):
+                    raise Fail("invalid_input", "apply rows must be arrays of arguments", row_index=i)
+                v = fn(*row)
+                if is_awaitable(v):
+                    raise wrong(op, "a plain value (async functions are not supported)", v, i)
+                parts.append(dumps(v, i))
         elif op == "filter":
             for i, row in enumerate(rows):
                 keep = fn(row)

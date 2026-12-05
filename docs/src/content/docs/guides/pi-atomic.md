@@ -79,6 +79,8 @@ million rows).
 |---|---|
 | `atomic_transform({ language, op, source, input, sample_rows?, dry_run_only? })` | Run a function the agent writes (`js` recommended, or `python`) over rows with `op` `map`, `filter`, `flat_map`, `reduce` or `key_by`. `input` is a handle or up to 1,000 inline rows. Validates the source, dry-runs the first `sample_rows` rows (default 100, at most 1,000), then runs on all rows unless `dry_run_only` is true. Returns a handle, `rows_in`, `rows_out`, `duration_ms` and a 20-row preview |
 
+| `atomic_define_udf({ name, language, source, arg_types, return_type, sample_args? })` | Define a scalar SQL function in `js` or `python` and call it from `atomic_sql` by name. The parameters of the function are the SQL arguments in order; `arg_types` and `return_type` are `boolean`, `int8`..`int64`, `uint8`..`uint64`, `float32`, `float64`, `utf8`, `large_utf8`, `binary`, `large_binary`, `date32`, `timestamp(unit[, zone])` or `decimal(p, s)`. Validates the source in the sandbox, runs the optional `sample_args` (one argument array per call, at most 100), then registers it. At most `ATOMIC_MCP_MAX_UDFS` (32) functions per server |
+
 The code is untrusted, because a model wrote it and the data may carry prompt injection,
 so it never runs in the server's process. It goes through the engine's sandbox. JavaScript
 runs in a fresh V8 isolate per call with no filesystem, network, process or environment
@@ -236,7 +238,8 @@ task fails with `worker handshake failed: no reachable workers found`.
 | `ATOMIC_MCP_CLUSTER` | none | Cluster JSON document |
 | `ATOMIC_MCP_SQL_DISTRIBUTED` | `0` | Run queries as stages on the cluster (beta); needs `ATOMIC_MCP_CLUSTER` |
 | `ATOMIC_MCP_SQL_TASK_MEMORY_BYTES` | unlimited | Memory pool of each distributed stage task |
-| `ATOMIC_MCP_AGENT_CODE` | `1` for stdio and loopback HTTP, `0` otherwise | Register `atomic_transform` |
+| `ATOMIC_MCP_AGENT_CODE` | `1` for stdio and loopback HTTP, `0` otherwise | Register `atomic_transform` and `atomic_define_udf` |
+| `ATOMIC_MCP_MAX_UDFS` | `32` | Most different functions `atomic_define_udf` may keep registered |
 | `ATOMIC_MCP_CODE_TIMEOUT_SECS` | engine default (60) | Per-job wall-clock limit; can only be lowered |
 | `ATOMIC_MCP_CODE_HEAP_MB` | engine default (256) | Per-job memory limit; can only be lowered |
 | `ATOMIC_MCP_CODE_MAX_INLINE_ROWS` | `1000` | Most rows `atomic_transform` accepts inline |

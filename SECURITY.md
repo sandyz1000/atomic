@@ -80,6 +80,22 @@ setting below, so read it with the operator checklist that follows.
   read the worker's files, open network connections, and read the worker's environment,
   which holds `ATOMIC_AUTH_TOKEN` when the token is supplied that way. The `ATOMIC_*` and AWS
   credential variables are visible to it.
+- **SQL script UDFs** (`AtomicSqlContext::register_script_udf`, the `atomic_define_udf` MCP tool)
+  are Python or JavaScript source that travels in a distributed SQL plan. They run in the same
+  sandbox and under the same limits and audit log as `atomic_transform`: a fresh V8 isolate or a
+  hardened subprocess per batch, the timeout, memory, output and source limits, and one audit
+  line per batch call without row data. A worker decodes one only when code shipping is enabled
+  on it and an auth token is set; otherwise the plan fails with the typed
+  `code_shipping_disabled` or `code_shipping_no_token` error before any row is read. The plan
+  can lower a worker's limits and never raise them. On the driver, in-process evaluation needs
+  no gate, because it runs in the sandbox with the limits and not in the driver's own
+  interpreter. The containment is what the sandbox gives: JavaScript has no file, network,
+  process or environment access; Python is limited by the import allowlist (a readable error,
+  not the boundary) and process limits, and is not contained against a determined attacker, and
+  on macOS has no network or file-system deny. A function sees only the argument values of the
+  rows in its batch. It can encode them into its output, and the output reaches the query's
+  caller; the policy does not stop that. A script UDF is not part of the registry fingerprint,
+  since it is data, not compiled code; the gate is its only check on a worker.
 - The baseline has no `ATOMIC_ALLOW_CODE_SHIPPING` switch and no sandbox module. The auth
   token is the only gate on Python and JavaScript execution, so treat the token as a
   credential that grants code execution on every worker.

@@ -21,7 +21,8 @@ started with `--worker` (or the `atomic-worker` binary) that receive `TaskEnvelo
 | Actions without a task (`collect`, `count`, `take`, `first`, `top`, closure `reduce`, `for_each`) | The preceding `_task` steps | Receiving every partition's bytes; counting, taking and closure bodies |
 | SQL, `sql_distributed` (`atomic-sql`) | Stage tasks: file scans, filters, partial aggregates, joins, sorts, windows; the final stage | Parsing, planning, stage splitting and plan serialization; receiving the final rows |
 | SQL, `sqlDistributed` / `sql_distributed` (`atomic-js`, `atomic-py`) | The same stage tasks as the Rust `sql_distributed`, on the workers of the `Context` the SQL context was built with | Everything the Rust row says, plus converting the final rows to JSON or Python objects. Tables registered from an RDD are copied into driver memory and embedded in the stage plans |
-| SQL scalar UDFs by name (`register_scalar_udf!`) | The UDF, built from the worker binary's own registry | The same UDF, for planning and for the in-process fallback |
+| SQL scalar, aggregate and window UDFs by name (`register_scalar_udf!`, `register_aggregate_udf!`, `register_window_udf!`) | The UDF, built from the worker binary's own registry; an aggregate's partial phase runs on the workers and its final merge in the last stage | The same UDF, for planning and for the in-process fallback |
+| SQL script UDFs (`register_script_udf`: Python or JavaScript source in the plan) | The function, in the worker's sandbox, once per Arrow batch, only when code shipping is enabled and a token is set | The same sandbox, with no gate, for `sql()`, for the in-process fallback and for constant folding at planning time |
 | SQL, `sql_distributed` over RDD tables (`register_rdd`) | The scan of each partition, on the worker that holds it, and every stage above it | Planning, stage splitting, registering the table (computing the RDD and sending each partition to a worker), recomputing a partition a worker lost |
 | SQL, cached tables (`register_cached_table`) | The producing query's stages, whose final stage stores its output on the workers; every later scan of the table | Planning, splitting, and the stored plan used to rebuild a lost partition |
 | SQL object stores (`register_object_store`) | Building the store from the worker's own environment and reading through it | Building the store from the driver's environment, for planning and file listing |
@@ -88,7 +89,7 @@ each partition after the merge. See [Shuffle](/architecture/shuffle/).
 filter, aggregate, join, sort) in the driver process. An RDD-backed table is read one
 partition at a time by `RddScanExec`, which calls `Context::run_job_with_partitions` on the
 driver scheduler. `RddTableProvider::scan` ignores filters and limits. Parquet, CSV and JSON
-files are read by DataFusion's file sources on the driver. Python SQL UDFs are driver-local.
+files are read by DataFusion's file sources on the driver. Python SQL UDFs registered with `register_udf` are driver-local.
 SQL speed and size on this path are bounded by one machine regardless of worker count.
 
 **`sql_distributed()` runs stages on workers.** The driver plans the query, splits the
@@ -131,11 +132,16 @@ and puts its spec (region, endpoint, `allow_http`, `virtual_hosted_style`) in ev
 worker builds the store from the spec and its own environment before it decodes the plan. The
 spec and the plan carry no credential; give each worker the credentials it needs through its
 environment (keys, web identity, instance profile).
-Scalar UDFs registered with `register_scalar_udf!` are available to workers by name: the
+Scalar, aggregate and window UDFs registered with `register_scalar_udf!`,
+`register_aggregate_udf!` and `register_window_udf!` are available to workers by name: the
 plan carries the name and each worker builds the function from its own binary. The
 registration is part of `REGISTRY_FINGERPRINT`, so a worker without it is refused at
-registration. Other UDFs, aggregate and window UDFs, and Python or JavaScript UDFs are not
-shipped; a plan that names one fails on the worker with a typed error. Driver and workers must run the same
+registration. Python and JavaScript scalar functions registered with `register_script_udf`
+travel in the plan as source and run in the sandbox on the worker, under the code-shipping gate
+(`ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token) and the sandbox limits; they are data, so they
+are not part of the fingerprint, and a worker without the gate fails the plan with the typed
+`code_shipping_disabled` error. Other UDFs are not shipped; a plan that names one fails on the
+worker with a typed error. Driver and workers must run the same
 `atomic` build. They may differ in CPU architecture and operating system: join and aggregate bucketing uses a
 fixed hash of its own, not DataFusion's, so a key lands in the same bucket on an aarch64 driver and an x86_64
 worker. See [Mixed architectures](/guides/deployment/#mixed-architectures).

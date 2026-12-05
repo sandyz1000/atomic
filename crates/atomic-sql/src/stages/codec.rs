@@ -24,7 +24,11 @@ use prost::Message;
 use super::reader::StageReaderExec;
 use super::table_scan::{KIND_TABLE_SCAN, TableScanExec};
 use super::writer::{IpcCompression, OutputPartitioning, StageWriterExec};
-use crate::udf_registry::{UdfError, lookup_scalar_udf};
+use crate::script_udf::{ScriptPolicy, ScriptScalarUdf, wire as script_wire};
+use crate::udf_registry::{
+    UdfError, UdfKind, lookup_aggregate_udf, lookup_scalar_udf, lookup_window_udf,
+};
+use atomic_compute::sandbox::SandboxLimits;
 
 const KIND_WRITER: u32 = 1;
 const KIND_READER: u32 = 2;
@@ -63,6 +67,7 @@ struct StageNodeProto {
 #[derive(Debug)]
 pub struct AtomicPhysicalCodec {
     inner: Arc<dyn PhysicalExtensionCodec>,
+    script_policy: ScriptPolicy,
 }
 
 impl Default for AtomicPhysicalCodec {
@@ -74,7 +79,16 @@ impl Default for AtomicPhysicalCodec {
 impl AtomicPhysicalCodec {
     /// Compose with `inner`, which handles every node and UDF this codec does not own.
     pub fn new(inner: Arc<dyn PhysicalExtensionCodec>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            script_policy: ScriptPolicy::Open,
+        }
+    }
+
+    /// Decode script UDF references under `policy`. A worker uses [`ScriptPolicy::Gated`].
+    pub fn with_script_policy(mut self, policy: ScriptPolicy) -> Self {
+        self.script_policy = policy;
+        self
     }
 
     /// Encode a stage plan as `datafusion-proto` bytes.
@@ -230,18 +244,19 @@ impl PhysicalExtensionCodec for AtomicPhysicalCodec {
     /// inner codec, which may know them; if it does not either, the error is
     /// [`UdfError::Unknown`], wrapped as `DataFusionError::External`.
     fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
-        match lookup_scalar_udf(name) {
-            Ok(udf) => Ok(udf),
-            Err(UdfError::Unknown { .. }) => self.inner.try_decode_udf(name, buf).map_err(|_| {
-                DataFusionError::External(Box::new(UdfError::Unknown {
-                    name: name.to_string(),
-                }))
-            }),
-            Err(other) => Err(DataFusionError::External(Box::new(other))),
+        if script_wire::is_script_reference(buf) {
+            return decode_script_udf(buf, self.script_policy);
         }
+        resolve_by_name(UdfKind::Scalar, name, lookup_scalar_udf(name), || {
+            self.inner.try_decode_udf(name, buf)
+        })
     }
 
     fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if let Some(script) = node.inner().downcast_ref::<ScriptScalarUdf>() {
+            return script_wire::encode(script.spec(), script.limits(), buf)
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+        }
         if lookup_scalar_udf(node.name()).is_ok() {
             return Ok(());
         }
@@ -249,18 +264,59 @@ impl PhysicalExtensionCodec for AtomicPhysicalCodec {
     }
 
     fn try_decode_udaf(&self, name: &str, buf: &[u8]) -> Result<Arc<AggregateUDF>> {
-        self.inner.try_decode_udaf(name, buf)
+        resolve_by_name(UdfKind::Aggregate, name, lookup_aggregate_udf(name), || {
+            self.inner.try_decode_udaf(name, buf)
+        })
     }
 
     fn try_encode_udaf(&self, node: &AggregateUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if lookup_aggregate_udf(node.name()).is_ok() {
+            return Ok(());
+        }
         self.inner.try_encode_udaf(node, buf)
     }
 
     fn try_decode_udwf(&self, name: &str, buf: &[u8]) -> Result<Arc<WindowUDF>> {
-        self.inner.try_decode_udwf(name, buf)
+        resolve_by_name(UdfKind::Window, name, lookup_window_udf(name), || {
+            self.inner.try_decode_udwf(name, buf)
+        })
     }
 
     fn try_encode_udwf(&self, node: &WindowUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if lookup_window_udf(node.name()).is_ok() {
+            return Ok(());
+        }
         self.inner.try_encode_udwf(node, buf)
+    }
+}
+
+/// Rebuild a script UDF from its reference. The gate runs here, before any code is reachable.
+fn decode_script_udf(buf: &[u8], policy: ScriptPolicy) -> Result<Arc<ScalarUDF>> {
+    let external = |e| DataFusionError::External(Box::new(e));
+    policy.check().map_err(external)?;
+    let reference = script_wire::decode(buf).map_err(external)?;
+    let limits = script_wire::lowest(&SandboxLimits::from_env(), &reference.requested);
+    let udf = ScriptScalarUdf::new(reference.spec, limits).map_err(external)?;
+    Ok(Arc::new(udf.into_udf()))
+}
+
+/// The registry's answer for a UDF named in a plan, with the inner codec as the fallback for
+/// names the registry does not know. A name neither knows is [`UdfError::Unknown`], wrapped as
+/// `DataFusionError::External`.
+fn resolve_by_name<T>(
+    kind: UdfKind,
+    name: &str,
+    registered: std::result::Result<Arc<T>, UdfError>,
+    fallback: impl FnOnce() -> Result<Arc<T>>,
+) -> Result<Arc<T>> {
+    match registered {
+        Ok(udf) => Ok(udf),
+        Err(UdfError::Unknown { .. }) => fallback().map_err(|_| {
+            DataFusionError::External(Box::new(UdfError::Unknown {
+                kind,
+                name: name.to_string(),
+            }))
+        }),
+        Err(other) => Err(DataFusionError::External(Box::new(other))),
     }
 }

@@ -37,6 +37,7 @@ pub mod errors;
 pub mod object_stores;
 pub mod rdd_table;
 pub mod schema;
+pub mod script_udf;
 pub mod stages;
 pub mod tables;
 pub mod udf_registry;
@@ -50,8 +51,9 @@ pub use dataframe::DataFrame;
 pub use errors::{AtomicSqlError, Result, SqlErrorKind};
 pub use object_stores::{ObjectStoreError, ObjectStoreSpec, S3Spec};
 pub use rdd_table::RddTableProvider;
+pub use script_udf::{Language, ScriptPolicy, ScriptScalarUdf, ScriptUdfError, ScriptUdfSpec};
 pub use tables::{CachedTable, TableLocation};
-pub use udf_registry::{ScalarUdfEntry, UdfError};
+pub use udf_registry::{AggregateUdfEntry, ScalarUdfEntry, UdfError, UdfKind, WindowUdfEntry};
 
 // Re-export DataFusion's expression helpers so users don't need a direct
 // `datafusion` dependency for common operations.

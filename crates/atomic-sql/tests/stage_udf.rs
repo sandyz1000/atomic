@@ -172,7 +172,7 @@ async fn test_unknown_udf() {
 
     match error.find_root() {
         DataFusionError::External(source) => match source.downcast_ref::<UdfError>() {
-            Some(UdfError::Unknown { name }) => assert_eq!(name, "ghost_udf"),
+            Some(UdfError::Unknown { name, .. }) => assert_eq!(name, "ghost_udf"),
             other => panic!("expected UdfError::Unknown, got {other:?}"),
         },
         other => panic!("expected an external UdfError, got {other}"),

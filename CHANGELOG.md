@@ -9,6 +9,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] — Beta Hardening
 
+### Added
+
+- Aggregate and window UDFs by name: `register_aggregate_udf!` and `register_window_udf!` sit
+  next to `register_scalar_udf!`, resolve through the same registry and join the registry
+  fingerprint (`sql_udaf::<name>`, `sql_udwf::<name>`), and the plan codec encodes them by
+  name. An aggregate's partial state columns cross the shuffle as Arrow and the final stage
+  merges them; a three-field-state aggregate is tested through the splitter, the codec, the
+  in-process runner and a two-worker cluster against plain DataFusion. `UdfError` now carries
+  the kind of function that failed to resolve.
+- Script UDFs: `AtomicSqlContext::register_script_udf(ScriptUdfSpec { name, language, source,
+  arg_types, return_type, volatility })` defines a scalar function in Python or JavaScript. The
+  plan carries the source and signature (a one-byte-tagged UDF reference, distinct from by-name
+  references) and a worker rebuilds the function and runs it once per Arrow batch in the
+  sandbox under the sandbox limits and audit log. A worker runs it only when code shipping is
+  enabled and an auth token is set, and otherwise fails the plan with the typed
+  `code_shipping_disabled` / `code_shipping_no_token` error (`AtomicSqlError::CodeShippingDisabled`).
+  Script UDFs are not part of the registry fingerprint. Type mapping, function contracts and
+  limits are in the SQL guide. `atomic-sql` has a new `js` feature (V8); `atomic-js` and the
+  integration binary enable it.
+- `SqlContext.registerScriptUdf` and `dryRunScriptUdf` in `@atomic-compute/js`, and
+  `register_script_udf` and `dry_run_script_udf` in `atomic-compute` (Python), with the typed
+  `script_udf` and `code_shipping_disabled` error kinds (`SqlScriptUdfError`,
+  `SqlCodeShippingError` in Python).
+- `atomic_define_udf` in `pi-atomic`: validates in the sandbox, dry-runs optional sample calls,
+  registers the function so `atomic_sql` can call it, behind the `ATOMIC_MCP_AGENT_CODE` switch,
+  with `ATOMIC_MCP_MAX_UDFS` (default 32) and a 64 KiB source limit.
+- `SandboxOp::Apply`, a batch entry point that calls a function with each row's elements as
+  positional arguments; it is not accepted from user input. `LocalCluster::start_with_env`
+  starts test workers with extra environment variables.
+
 ### Security
 
 - Workers read no more than a 4 KiB `Auth` frame from a peer before the token is checked,

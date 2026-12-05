@@ -8,6 +8,9 @@ authors.workspace = true
 [features]
 # Enables the Avro data source, forwarding to DataFusion's optional Avro support.
 avro = ["datafusion/avro"]
+# Runs JavaScript script UDFs: forwards to the V8 runtime of atomic-compute. Without it a
+# JavaScript UDF is refused at registration with a typed `unavailable` error; Python needs no feature.
+js = ["atomic-compute/js"]
 
 [dependencies]
 datafusion = { workspace = true }
@@ -29,8 +32,12 @@ parking_lot = { workspace = true }
 # of a plan or a store spec.
 object_store = { version = "0.13.2", features = ["aws"] }
 url = "2"
+base64 = { workspace = true }
 
 [dev-dependencies]
+# The script UDF tests run JavaScript, so they need the V8 runtime even when the package is
+# tested alone.
+atomic-sql = { path = ".", features = ["js"] }
 tempfile = { workspace = true }
 atomic-simtest = { workspace = true }
 proptest = "1.12"

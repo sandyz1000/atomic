@@ -539,3 +539,41 @@ fn test_unknown_names() {
     let e = "sort".parse::<SandboxOp>().unwrap_err();
     assert!(matches!(e, SandboxError::InvalidInput(_)));
 }
+
+#[test]
+fn test_apply_args() {
+    for lang in BOTH {
+        let source = match lang {
+            Language::JavaScript => "(a, b) => a + b",
+            Language::Python => "lambda a, b: a + b",
+        };
+        assert_eq!(
+            run_ok(lang, SandboxOp::Apply, source, "[[1,2],[3,4]]"),
+            json!([3, 7])
+        );
+    }
+}
+
+#[test]
+fn test_apply_not_array() {
+    for lang in BOTH {
+        let source = match lang {
+            Language::JavaScript => "(a) => a",
+            Language::Python => "lambda a: a",
+        };
+        let error = run_err(lang, SandboxOp::Apply, source, "[[1],2]", &quick());
+        assert_eq!(error.kind(), "invalid_input", "{lang:?}: {error}");
+    }
+}
+
+#[test]
+fn test_apply_row_index() {
+    for lang in BOTH {
+        let source = match lang {
+            Language::JavaScript => "(a) => { if (a === 2) throw new Error('boom'); return a; }",
+            Language::Python => "lambda a: 1 // (a - 2)",
+        };
+        let error = run_err(lang, SandboxOp::Apply, source, "[[1],[2],[3]]", &quick());
+        assert_eq!(error.to_report().row_index, Some(1), "{lang:?}: {error}");
+    }
+}

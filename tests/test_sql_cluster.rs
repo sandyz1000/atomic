@@ -732,3 +732,188 @@ fn test_mixed_driver() {
         assert_correct_on_workers(&run, &cluster, &names);
     }
 }
+
+const GROUPED_UDAF: &str = "SELECT l_returnflag, l_linestatus, \
+     weighted_avg(l_extendedprice, l_quantity) AS wa, pop_var(l_extendedprice) AS v, \
+     COUNT(*) AS n FROM lineitem GROUP BY l_returnflag, l_linestatus";
+
+const GLOBAL_UDAF: &str = "SELECT weighted_avg(l_extendedprice, l_discount + 1) AS wa, pop_var(l_quantity) AS v FROM lineitem";
+
+/// An aggregate UDF with multi-field state runs as partial aggregates on both workers; the
+/// final stage merges the state columns that crossed the shuffle, and the answer equals the
+/// same UDAF in one plain DataFusion session.
+#[test]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
+fn test_udaf_workers() {
+    let cluster = LocalCluster::start(&integration_bin(), 2).expect("cluster");
+    for query in [GROUPED_UDAF, GLOBAL_UDAF] {
+        let run = run(
+            &cluster,
+            &[
+                ("ATOMIC_SQL_SQL", query.to_string()),
+                ("ATOMIC_SQL_ORACLE", "1".to_string()),
+            ],
+            WITHIN,
+        );
+        assert!(run.success, "driver failed: {}", run.stderr);
+        let result = run.result("literal");
+        assert_eq!(
+            result["ok"], true,
+            "{query}: {} {}",
+            result["diff"], run.stderr
+        );
+        assert_eq!(result["placement"], "Workers", "{query}");
+        let plan = result["plan"].as_str().expect("plan");
+        assert!(plan.contains("mode=Partial"), "{plan}");
+        assert!(plan.contains("weighted_avg"), "{plan}");
+        let first = &result["stages"].as_array().expect("stages")[0];
+        assert_eq!(
+            first["workers"].as_object().expect("workers").len(),
+            2,
+            "{query}: the scan did not use both workers"
+        );
+    }
+}
+
+const TOKEN: &str = "script-udf-cluster-token";
+
+/// A JavaScript and a Python UDF, declared the way the scenario reads them.
+fn script_udfs() -> String {
+    serde_json::json!([
+        {
+            "name": "net_js",
+            "language": "js",
+            "source": "(price, discount) => price * (1 - discount)",
+            "arg_types": ["float64", "float64"],
+            "return_type": "float64"
+        },
+        {
+            "name": "net_py",
+            "language": "python",
+            "source": "lambda price, discount: price * (1 - discount)",
+            "arg_types": ["float64", "float64"],
+            "return_type": "float64"
+        },
+        {
+            "name": "key_js",
+            "language": "js",
+            "source": "(order, line) => order * 100 + line",
+            "arg_types": ["int64", "int64"],
+            "return_type": "int64"
+        },
+        {
+            "name": "flag_py",
+            "language": "python",
+            "source": "lambda flag, line: None if line is None else flag + '-' + str(line)",
+            "arg_types": ["utf8", "int64"],
+            "return_type": "utf8"
+        }
+    ])
+    .to_string()
+}
+
+const SCRIPT_AGG: &str = "SELECT l_returnflag, SUM(net_js(l_extendedprice, l_discount)) AS js, \
+     SUM(net_py(l_extendedprice, l_discount)) AS py FROM lineitem GROUP BY l_returnflag";
+
+const SCRIPT_ROWS: &str = "SELECT l_orderkey, key_js(l_orderkey, l_linenumber) AS k, \
+     flag_py(l_returnflag, l_linenumber) AS f FROM lineitem WHERE l_orderkey < 300";
+
+/// Both languages run on the workers (opted in with the gate and a token), and the results
+/// equal the same functions evaluated in one local session.
+#[test]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
+fn test_script_workers() {
+    let cluster = LocalCluster::start_with_env(
+        &integration_bin(),
+        2,
+        &[
+            ("ATOMIC_ALLOW_CODE_SHIPPING", "1"),
+            ("ATOMIC_AUTH_TOKEN", TOKEN),
+        ],
+    )
+    .expect("cluster");
+    for query in [SCRIPT_AGG, SCRIPT_ROWS] {
+        let run = run(
+            &cluster,
+            &[
+                ("ATOMIC_SQL_SQL", query.to_string()),
+                ("ATOMIC_SQL_ORACLE", "1".to_string()),
+                ("ATOMIC_SQL_SCRIPT_UDFS", script_udfs()),
+                ("ATOMIC_AUTH_TOKEN", TOKEN.to_string()),
+            ],
+            WITHIN,
+        );
+        assert!(run.success, "driver failed: {}", run.stderr);
+        let result = run.result("literal");
+        assert_eq!(
+            result["ok"], true,
+            "{query}: {} {}",
+            result["diff"], run.stderr
+        );
+        assert_eq!(result["placement"], "Workers", "{query}");
+        assert!(
+            result["rows"].as_u64().expect("rows") > 0,
+            "{query}: no rows"
+        );
+        let stages = result["stages"].as_array().expect("stages");
+        assert!(
+            stages
+                .iter()
+                .any(|stage| stage["workers"].as_object().expect("workers").len() == 2),
+            "{query}: no stage used both workers"
+        );
+    }
+}
+
+/// Without the gate a worker refuses the plan with a typed error, never a silent skip, and
+/// keeps serving: a plan without scripts runs on the same cluster right after.
+#[test]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
+fn test_script_gate_off() {
+    for (workers_env, kind) in [
+        (vec![], "code_shipping_disabled"),
+        (
+            vec![("ATOMIC_ALLOW_CODE_SHIPPING", "1")],
+            "code_shipping_no_token",
+        ),
+    ] {
+        let cluster =
+            LocalCluster::start_with_env(&integration_bin(), 2, &workers_env).expect("cluster");
+        let run = run(
+            &cluster,
+            &[
+                ("ATOMIC_SQL_SQL", SCRIPT_AGG.to_string()),
+                ("ATOMIC_SQL_SCRIPT_UDFS", script_udfs()),
+            ],
+            WITHIN,
+        );
+        let result = run.result("literal");
+        assert_eq!(
+            result["error_kind"], "code_shipping_disabled",
+            "{result} {}",
+            run.stderr
+        );
+        assert!(
+            result["error"].as_str().expect("error").contains(kind),
+            "{kind}: {result}"
+        );
+
+        let after = run_plain(&cluster);
+        assert_eq!(after["ok"], true, "{after}");
+    }
+}
+
+fn run_plain(cluster: &LocalCluster) -> Value {
+    let run = run(
+        cluster,
+        &[
+            (
+                "ATOMIC_SQL_SQL",
+                "SELECT COUNT(*) FROM lineitem".to_string(),
+            ),
+            ("ATOMIC_SQL_ORACLE", "1".to_string()),
+        ],
+        WITHIN,
+    );
+    run.result("literal").clone()
+}

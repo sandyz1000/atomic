@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use atomic_compute::context::Context;
 use atomic_compute::rdd::TypedRdd;
+use atomic_compute::sandbox::SandboxLimits;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::datasource::MemTable;
@@ -20,6 +21,8 @@ use crate::distributed::{self, DistributedQuery, JobExtras, Placement};
 use crate::errors::{AtomicSqlError, Result};
 use crate::object_stores::{ObjectStoreSpec, StoreSpec};
 use crate::rdd_table::RddTableProvider;
+use crate::script_udf::wire::lowest as lowest_limits;
+use crate::script_udf::{ScriptScalarUdf, ScriptUdfError, ScriptUdfSpec};
 use crate::stages::{
     LocalStageRunner, OutputPartitioning, StageSplitter, TableSourceHandle, plan_for_dataframe,
     plan_for_stages_with,
@@ -27,7 +30,7 @@ use crate::stages::{
 use crate::tables::{
     CachedTable, RegisteredTable, TableData, TableEntry, TableLocation, TableRegistry,
 };
-use crate::udf_registry::register_scalar_udfs;
+use crate::udf_registry::{register_all_udfs, registered_udf_names};
 
 /// Infer a schema from the first non-empty batch in a flat list.
 fn infer_schema(batches: &[RecordBatch]) -> Result<SchemaRef> {
@@ -209,10 +212,10 @@ impl AtomicSqlContextBuilder {
 }
 
 impl AtomicSqlContext {
-    /// Wrap `session` and register the scalar UDFs of this binary's registry on it.
+    /// Wrap `session` and register the UDFs of this binary's registry on it.
     fn wrap(session: SessionContext, sc: Option<Arc<Context>>) -> Self {
-        if let Err(error) = register_scalar_udfs(&session) {
-            log::warn!("scalar UDF registry is inconsistent: {error}");
+        if let Err(error) = register_all_udfs(&session) {
+            log::warn!("UDF registry is inconsistent: {error}");
         }
         Self::assemble(session, sc)
     }
@@ -740,6 +743,92 @@ impl AtomicSqlContext {
             self.session.register_avro(name, path, options).await?;
             Ok(())
         }
+    }
+
+    /// Register a scalar UDF whose body is Python or JavaScript source, so SQL can call it by
+    /// `spec.name`.
+    ///
+    /// The declaration is checked and the source is validated in the sandbox (size, syntax, and
+    /// for Python the import allowlist) before anything is registered; nothing runs on data yet.
+    /// The function is evaluated once per Arrow batch inside the sandbox, with the sandbox limits
+    /// (`ATOMIC_CODE_*` environment variables, the context's [`QueryLimits`] timeout as an upper
+    /// bound) and an audit record per batch. Registering a name again replaces the function.
+    ///
+    /// In [`sql_distributed`](Self::sql_distributed) the plan carries the spec, and each worker
+    /// rebuilds and runs the function only when code shipping is enabled on it; without the gate
+    /// the query fails with [`AtomicSqlError::CodeShippingDisabled`]. Script UDFs are data, not
+    /// compiled code, so they do not change the registry fingerprint.
+    ///
+    /// # Errors
+    ///
+    /// [`AtomicSqlError::ScriptUdf`] when the declaration or source is rejected, or the name
+    /// belongs to a UDF registered at compile time.
+    pub fn register_script_udf(&self, spec: ScriptUdfSpec) -> Result<()> {
+        self.register_script_udf_with(spec, &SandboxLimits::default())
+    }
+
+    /// [`register_script_udf`](Self::register_script_udf) under tighter limits: each limit is
+    /// the lowest of the environment's, the context's timeout and `limits`. A plan carries the
+    /// result to workers, which can lower it further and never raise it.
+    pub fn register_script_udf_with(
+        &self,
+        spec: ScriptUdfSpec,
+        limits: &SandboxLimits,
+    ) -> Result<()> {
+        let udf = self.script_udf(spec, limits)?;
+        udf.validate()?;
+        self.session.register_udf(udf.into_udf());
+        Ok(())
+    }
+
+    /// Run the function declared by `spec` on `rows`, each an array of argument values, and
+    /// return what it returned as JSON, with every value checked against the declared types.
+    /// Nothing is registered or stored: use it to show a function's behavior on samples before
+    /// it is registered or run on data. The source is validated first, and the same limits as
+    /// [`register_script_udf`](Self::register_script_udf) apply.
+    ///
+    /// # Errors
+    ///
+    /// [`AtomicSqlError::ScriptUdf`] when the declaration or source is rejected, an argument
+    /// does not fit its declared type, or the function fails.
+    pub fn dry_run_script_udf(
+        &self,
+        spec: ScriptUdfSpec,
+        rows: &[Vec<serde_json::Value>],
+    ) -> Result<Vec<serde_json::Value>> {
+        self.dry_run_script_udf_with(spec, rows, &SandboxLimits::default())
+    }
+
+    /// [`dry_run_script_udf`](Self::dry_run_script_udf) under tighter limits, as in
+    /// [`register_script_udf_with`](Self::register_script_udf_with).
+    pub fn dry_run_script_udf_with(
+        &self,
+        spec: ScriptUdfSpec,
+        rows: &[Vec<serde_json::Value>],
+        limits: &SandboxLimits,
+    ) -> Result<Vec<serde_json::Value>> {
+        let udf = self.script_udf(spec, limits)?;
+        udf.validate()?;
+        Ok(udf.dry_run(rows)?)
+    }
+
+    fn script_udf(
+        &self,
+        spec: ScriptUdfSpec,
+        requested: &SandboxLimits,
+    ) -> Result<ScriptScalarUdf> {
+        if registered_udf_names().contains(&spec.name.as_str()) {
+            return Err(ScriptUdfError::invalid(
+                &spec.name,
+                "the name belongs to a UDF registered at compile time",
+            )
+            .into());
+        }
+        let mut limits = lowest_limits(&SandboxLimits::from_env(), requested);
+        if let Some(timeout) = self.limits().timeout {
+            limits.timeout = limits.timeout.min(timeout);
+        }
+        Ok(ScriptScalarUdf::new(spec, limits)?)
     }
 
     /// Remove a previously registered table. An RDD or cached table also frees its partitions

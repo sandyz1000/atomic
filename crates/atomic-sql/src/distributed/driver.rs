@@ -23,6 +23,7 @@ use crate::conf::QueryLimits;
 use crate::errors::{AtomicSqlError, Result};
 use crate::object_stores::StoreSpec;
 use crate::rdd_table::RddScanExec;
+use crate::script_udf::kind_in_message;
 use crate::stages::{
     AtomicPhysicalCodec, LocalStageRunner, Stage, StageRunError, StageSplitter, StagedQuery,
     TableRef, TableScanExec, TableSourceKind, plan_for_stages_with,
@@ -333,6 +334,9 @@ pub(crate) fn map_compute_error(error: ComputeError, limits: &QueryLimits) -> At
             task,
             failure,
         } => match failure.kind {
+            _ if kind_in_message(&failure.message).is_some() => {
+                AtomicSqlError::from_script_message(failure.message)
+            }
             SqlFailureKind::MemoryExceeded => AtomicSqlError::MemoryLimitExceeded(failure.message),
             SqlFailureKind::Timeout => AtomicSqlError::Timeout(limits.timeout.unwrap_or_default()),
             SqlFailureKind::RowLimit => AtomicSqlError::RowLimitExceeded {
