@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atomic_data::distributed::{
-    TaskEnvelope, TaskResultEnvelope, TransportFrameKind, WireDecode, WireEncode,
+    PlatformInfo, TaskEnvelope, TaskResultEnvelope, TransportFrameKind, WireDecode, WireEncode,
     WorkerCapabilities,
 };
 use parking_lot::Mutex;
@@ -81,6 +81,7 @@ struct Shared {
     worker_id: String,
     max_tasks: u16,
     default_fingerprint: u64,
+    platform: Option<PlatformInfo>,
     received: Mutex<Vec<TaskEnvelope>>,
 }
 
@@ -122,6 +123,7 @@ pub struct FakeWorkerBuilder {
     worker_id: String,
     max_tasks: u16,
     default_fingerprint: u64,
+    platform: Option<PlatformInfo>,
 }
 
 impl FakeWorkerBuilder {
@@ -158,6 +160,13 @@ impl FakeWorkerBuilder {
         self
     }
 
+    /// Platform advertised in the handshake. The default is the platform of this build; `None`
+    /// stands in for a worker that predates platform reporting.
+    pub fn platform(mut self, platform: Option<PlatformInfo>) -> Self {
+        self.platform = platform;
+        self
+    }
+
     /// Binds a loopback port and starts accepting connections.
     ///
     /// # Errors
@@ -175,6 +184,7 @@ impl FakeWorkerBuilder {
             worker_id: self.worker_id,
             max_tasks: self.max_tasks,
             default_fingerprint: self.default_fingerprint,
+            platform: self.platform,
             received: Mutex::new(Vec::new()),
         });
         let accept_loop = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
@@ -224,6 +234,7 @@ impl FakeWorker {
             worker_id: "fake-worker".to_string(),
             max_tasks: 4,
             default_fingerprint: 0,
+            platform: Some(PlatformInfo::current()),
         }
     }
 
@@ -300,7 +311,8 @@ async fn serve_connection(mut stream: TcpStream, shared: Arc<Shared>) {
 
 async fn reply_capabilities(stream: &mut TcpStream, shared: &Shared) -> bool {
     let capabilities = WorkerCapabilities::new(shared.worker_id.clone(), shared.max_tasks, vec![])
-        .with_registry_fingerprint(shared.handshake_fingerprint());
+        .with_registry_fingerprint(shared.handshake_fingerprint())
+        .with_platform(shared.platform.clone());
     match capabilities.encode_wire() {
         Ok(payload) => {
             let frame = RawFrame::new(TransportFrameKind::WorkerCapabilities, &payload);

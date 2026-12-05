@@ -196,6 +196,18 @@ Without `--dynamic-workers`, point the driver at standing workers with
 `kubectl logs -f job/<name> -n <namespace> -c driver`; the CLI prints the name and the
 command after it creates the Job.
 
+### Mixed-architecture node pools
+
+The driver pod and the worker pods may run on nodes of different CPU architectures (for
+example an arm64 driver node and amd64 workers) as long as every image is built from the same
+source, `Cargo.lock` and `atomic` release. A registered worker is checked against the driver's
+platform as described in [Deployment](/guides/deployment/#mixed-architectures): architecture and
+operating system may differ; endianness, pointer width, the wire schema and the `atomic`,
+DataFusion and Arrow versions must not. A worker that fails the check is refused with an error
+naming the field (see [Troubleshooting](/guides/troubleshooting/#worker-rejected-platform-field-differs)),
+so a pool built from a stale image fails at registration, not mid-query. With `--binary`, the
+staged binary must match the architecture of the node that runs the driver pod.
+
 ### `atomic-bootstrap`
 
 With `--binary` the CLI reads the file, computes its SHA-256, uploads it with the

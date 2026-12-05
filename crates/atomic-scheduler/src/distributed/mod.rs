@@ -12,8 +12,8 @@ use atomic_data::{
     data::Data,
     dependency::ShuffleDependency,
     distributed::{
-        EngineAction, StateMergePayload, Step, StepKind, TaskEnvelope, TaskRuntime, WireEncode,
-        WorkerCapabilities, decode_payload,
+        EngineAction, PlatformInfo, StateMergePayload, Step, StepKind, TaskEnvelope, TaskRuntime,
+        WireEncode, WorkerCapabilities, decode_payload,
     },
     rdd::Rdd,
     task::{ShuffleMapTask, TaskOption},
@@ -107,6 +107,9 @@ pub struct DistributedScheduler {
     /// Fingerprint of the driver's compiled task registry.
     pub(crate) driver_fingerprint: u64,
 
+    /// The driver's own platform and build, compared with each worker's at registration.
+    pub(crate) driver_platform: PlatformInfo,
+
     /// Registered worker endpoints, round-robined for task dispatch.
     pub(crate) server_uris: Arc<Mutex<VecDeque<SocketAddrV4>>>,
 
@@ -155,6 +158,7 @@ impl DistributedScheduler {
             scheduler_lock: Arc::new(Mutex::new(false)),
             job_cancel_tokens: Arc::new(DashMap::new()),
             driver_fingerprint: 0,
+            driver_platform: PlatformInfo::current(),
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
             tls: None,
             sql_observer: Arc::new(std::sync::OnceLock::new()),
@@ -231,6 +235,13 @@ impl DistributedScheduler {
     /// Set the driver's registry fingerprint for worker mismatch detection at registration.
     pub fn with_driver_fingerprint(mut self, fp: u64) -> Self {
         self.driver_fingerprint = fp;
+        self
+    }
+
+    /// Compare workers against `platform` instead of the platform this build runs on. Used by
+    /// tests to stand in for a driver on another target.
+    pub fn with_driver_platform(mut self, platform: PlatformInfo) -> Self {
+        self.driver_platform = platform;
         self
     }
 

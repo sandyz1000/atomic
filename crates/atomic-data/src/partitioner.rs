@@ -7,10 +7,25 @@ use crate::data::Data;
 use crate::distributed::{WireDecode, WireEncode, WireSerde, WireUsize};
 use crate::error::{DataError, DataResult};
 
-pub fn hash<T: Hash>(t: &T) -> u64 {
+/// The 64-bit hash behind every RDD hash partition: `FxHasher` over the key's `Hash` impl.
+///
+/// The result is the same on every supported target (64-bit little-endian): `FxHasher` is plain
+/// integer arithmetic, `usize` is 64 bits, and the std `Hash` impls for integers, strings, tuples
+/// and slices feed it identical values. Golden tests pin partition ids for representative keys.
+pub fn hash<T: Hash + ?Sized>(t: &T) -> u64 {
     let mut s: FxHasher = Default::default();
     t.hash(&mut s);
     s.finish()
+}
+
+/// The partition of `key` among `num_partitions`, as used by hash partitioners and by the
+/// worker-side shuffle writers.
+///
+/// # Panics
+///
+/// Panics if `num_partitions` is zero.
+pub fn hash_partition<T: Hash + ?Sized>(key: &T, num_partitions: usize) -> usize {
+    (hash(key) as usize) % num_partitions
 }
 
 /// Trait for user-defined partitioners, used with `TypedRdd::partition_by()`.
@@ -176,9 +191,7 @@ impl Partitioner {
     pub fn hash<K: Data + Hash + Eq>(num_partitions: usize) -> Self {
         let get_partition_fn = Arc::new(move |key: &dyn Any| -> DataResult<usize> {
             let key = key.downcast_ref::<K>().ok_or_else(key_mismatch::<K>)?;
-            let mut s: FxHasher = Default::default();
-            key.hash(&mut s);
-            Ok((s.finish() as usize) % num_partitions)
+            Ok(hash_partition(key, num_partitions))
         });
 
         Partitioner::Hash {

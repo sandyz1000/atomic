@@ -55,6 +55,15 @@ atomic build
 atomic build --target aarch64-unknown-linux-musl
 ```
 
+**Building on one architecture for another.** The target does not have to match the machine
+that runs the driver. An arm64 Mac can run the driver natively and ship an
+`x86_64-unknown-linux-musl` build to Linux workers (or the reverse). The worker handshake
+accepts a different CPU architecture or operating system and refuses a different endianness,
+pointer width, wire schema, `atomic` version, DataFusion version or Arrow version, naming the
+field. Build the driver and the workers from the same commit and `Cargo.lock`. Supported
+targets are 64-bit little-endian (`aarch64`, `x86_64`; Linux, macOS). See the
+[deployment guide](../../docs/src/content/docs/guides/deployment.md).
+
 ---
 
 ### `ship` — Upload a binary to remote workers

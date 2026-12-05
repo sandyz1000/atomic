@@ -36,13 +36,11 @@
 //! [`write_buckets`] is the shared, non-generic encode-and-cache tail both wrappers call into.
 
 use std::any::TypeId;
-use std::hash::Hasher;
 
 use atomic_data::distributed::{TaskAction, WireDecode, WireEncode, WireSerde, WireUsize};
 use atomic_data::error::DataResult;
 use atomic_data::partitioner::PartitionerSchema;
 use once_cell::sync::Lazy;
-use rustc_hash::FxHasher;
 use std::collections::HashMap;
 
 use crate::error::{ComputeError, ComputeResult};
@@ -175,11 +173,10 @@ impl HashShuffleWriter {
             Some(p) => Ok(p
                 .try_get_partition(k as &dyn std::any::Any)?
                 .min(num_reduce_partitions.saturating_sub(1))),
-            None => {
-                let mut hasher = FxHasher::default();
-                k.hash(&mut hasher);
-                Ok((hasher.finish() as usize) % num_reduce_partitions)
-            }
+            None => Ok(atomic_data::partitioner::hash_partition(
+                k,
+                num_reduce_partitions,
+            )),
         })
     }
 }

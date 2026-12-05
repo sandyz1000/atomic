@@ -24,6 +24,43 @@ atomic build --target aarch64-unknown-linux-musl
 
 `atomic build` uses [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild) (install it with `cargo install --locked cargo-zigbuild`; `atomic build` prints the instruction and stops if it is missing) to produce a statically-linked musl binary. The result is in `target/<target>/release/`.
 
+### Mixed architectures
+
+You can build on one architecture and run on another. A common case is an arm64 Mac that builds
+`x86_64-unknown-linux-musl` and ships it to Linux workers, while the driver runs natively on the
+Mac. The supported targets are 64-bit little-endian: `aarch64` and `x86_64`, on Linux and macOS.
+Other targets fail to compile.
+
+At registration the driver compares its platform with each worker's:
+
+| Field | Rule |
+| --- | --- |
+| `target_arch`, `target_os` | May differ. The worker is accepted and the driver logs the difference at info level. Bucket assignment and the wire format do not depend on them. |
+| `endian`, `pointer_width` | Must match. |
+| `wire_schema_version` | Must match. |
+| `atomic_version` | Must match. |
+| `datafusion_version`, `arrow_version` | Must match: they change the plan format and the Arrow IPC format. |
+| registry fingerprint | Must match, as before. |
+
+A worker that fails a rule is refused with an error that names the field, for example
+`platform field endian differs: driver little, worker big`, and never receives a task. A worker
+that advertises no platform at all, an older binary, is refused unless
+`allow_unversioned_workers` is set.
+
+Three things make a mixed cluster give the same answers as one machine. The wire layout is
+pinned to little-endian with fixed-width ids. SQL hash joins and aggregates assign rows to
+buckets with a fixed hash (`atomic-sql`, `stages/stable_hash.rs`) instead of DataFusion's, whose
+algorithm is an implementation detail that changes between releases. RDD hash partitioning uses
+`FxHasher` over the key's `Hash` value, which is plain 64-bit arithmetic. Golden vectors in the
+test suite pin all three. They pass on aarch64 and, run under Rosetta, on x86_64. The SQL cluster
+corpus (62 queries, 1, 2 and 3 workers) also ran with an arm64 driver and x86_64 workers, and the
+reverse, on one Mac over loopback. A cluster of separate aarch64 and x86_64 machines has not been
+run.
+
+Keep the Rust toolchain version, cargo features and `Cargo.lock` identical between the driver
+and worker builds. The fingerprint and the version fields catch different sources and
+dependency versions; they do not read the compiler version.
+
 ---
 
 ## 2. Ship to workers

@@ -165,20 +165,78 @@ impl DistributedScheduler {
     /// without a fingerprint of its own has nothing to compare against and accepts any
     /// worker.
     ///
+    /// The worker's [`PlatformInfo`](atomic_data::distributed::PlatformInfo) is checked too:
+    /// endianness, pointer width, wire schema, `atomic`, DataFusion and Arrow versions must equal
+    /// the driver's. A different CPU architecture or operating system is accepted and logged,
+    /// because stage bucketing and the wire layout do not depend on them. A worker that
+    /// advertises no platform is refused unless `allow_unversioned_workers` is set.
+    ///
     /// # Errors
     ///
-    /// [`SchedulerError::WorkerRejected`] when the fingerprint check fails.
+    /// [`SchedulerError::WorkerRejected`] when the fingerprint check fails or the platform is
+    /// missing, [`SchedulerError::IncompatiblePlatform`] when a platform field differs.
     pub fn register_worker(
         &self,
         endpoint: SocketAddrV4,
         capabilities: WorkerCapabilities,
     ) -> LibResult<()> {
         self.check_fingerprint(endpoint, &capabilities)?;
+        self.check_platform(endpoint, &capabilities)?;
         self.worker_capabilities.insert(endpoint, capabilities);
         self.broadcast_sent.remove(&endpoint);
         let mut servers = self.server_uris.lock();
         if !servers.contains(&endpoint) {
             servers.push_back(endpoint);
+        }
+        Ok(())
+    }
+
+    fn check_platform(
+        &self,
+        endpoint: SocketAddrV4,
+        capabilities: &WorkerCapabilities,
+    ) -> LibResult<()> {
+        let Some(worker) = &capabilities.platform else {
+            if self.allow_unversioned_workers {
+                log::warn!(
+                    "worker {endpoint} (id={}) advertises no platform info; accepted because \
+                     unversioned workers are allowed",
+                    capabilities.worker_id
+                );
+                return Ok(());
+            }
+            let reason = "no platform info advertised (old binary?); \
+                          allow_unversioned_workers is off"
+                .to_string();
+            log::error!(
+                "refusing worker {endpoint} (id={}): {reason}",
+                capabilities.worker_id
+            );
+            return Err(SchedulerError::WorkerRejected {
+                endpoint: endpoint.to_string(),
+                reason,
+            });
+        };
+        if let Err(mismatch) = self.driver_platform.check_compatible(worker) {
+            log::error!(
+                "refusing worker {endpoint} (id={}): {mismatch}",
+                capabilities.worker_id
+            );
+            return Err(SchedulerError::IncompatiblePlatform {
+                endpoint: endpoint.to_string(),
+                mismatch,
+            });
+        }
+        if self.driver_platform.differs_in_target(worker) {
+            log::info!(
+                "worker {endpoint} (id={}) runs {}/{}, the driver {}/{}; accepted, because bucket \
+                 assignment and the wire format do not depend on the target",
+                capabilities.worker_id,
+                worker.target_arch,
+                worker.target_os,
+                self.driver_platform.target_arch,
+                self.driver_platform.target_os
+            );
         }
         Ok(())
     }

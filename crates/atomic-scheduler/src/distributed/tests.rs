@@ -1,7 +1,7 @@
 use super::*;
 use atomic_data::distributed::{
-    ResultStatus, Step, StepKind, TRANSPORT_HEADER_LEN, TaskAction, TaskEnvelope,
-    TaskResultEnvelope, TaskRuntime, TransportFrameKind, WireDecode, WireEncode,
+    PlatformField, PlatformInfo, ResultStatus, Step, StepKind, TRANSPORT_HEADER_LEN, TaskAction,
+    TaskEnvelope, TaskResultEnvelope, TaskRuntime, TransportFrameKind, WireDecode, WireEncode,
     encode_transport_frame, parse_transport_header,
 };
 
@@ -501,6 +501,171 @@ mod sim {
         let sched = driver(0);
         let _ = sched.register_worker(endpoint(33005), caps("w", 1));
         assert!(sched.is_worker_registered(&endpoint(33005)));
+    }
+
+    fn register_platform(
+        sched: &DistributedScheduler,
+        port: u16,
+        platform: Option<PlatformInfo>,
+    ) -> Result<(), SchedulerError> {
+        sched.register_worker(endpoint(port), caps("w", 1).with_platform(platform))
+    }
+
+    fn changed(edit: impl FnOnce(&mut PlatformInfo)) -> Option<PlatformInfo> {
+        let mut platform = PlatformInfo::current();
+        edit(&mut platform);
+        Some(platform)
+    }
+
+    fn rejected_field(result: Result<(), SchedulerError>) -> PlatformField {
+        match result {
+            Err(SchedulerError::IncompatiblePlatform { mismatch, .. }) => mismatch.field,
+            other => panic!("expected IncompatiblePlatform, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_platform_current() {
+        let sched = DistributedScheduler::new(1);
+        register_platform(&sched, 33010, Some(PlatformInfo::current())).expect("same build");
+        assert!(sched.is_worker_registered(&endpoint(33010)));
+    }
+
+    #[test]
+    fn test_arch_os_allowed() {
+        let sched = DistributedScheduler::new(1);
+        let other = changed(|p| {
+            p.target_arch = "riscv64".into();
+            p.target_os = "freebsd".into();
+        });
+        register_platform(&sched, 33011, other).expect("another target is allowed");
+        assert!(sched.is_worker_registered(&endpoint(33011)));
+    }
+
+    #[test]
+    fn test_mixed_arch_pair() {
+        let mut driver = PlatformInfo::current();
+        driver.target_arch = "aarch64".into();
+        driver.target_os = "macos".into();
+        let sched = DistributedScheduler::new(1).with_driver_platform(driver);
+        let mut worker = PlatformInfo::current();
+        worker.target_arch = "x86_64".into();
+        worker.target_os = "linux".into();
+        register_platform(&sched, 33012, Some(worker)).expect("aarch64 driver, x86_64 worker");
+        assert!(sched.is_worker_registered(&endpoint(33012)));
+    }
+
+    #[test]
+    fn test_endian_rejected() {
+        let sched = DistributedScheduler::new(1);
+        let big = changed(|p| p.endian = "big".into());
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33013, big)),
+            PlatformField::Endian
+        );
+        assert!(!sched.is_worker_registered(&endpoint(33013)));
+    }
+
+    #[test]
+    fn test_width_rejected() {
+        let sched = DistributedScheduler::new(1);
+        let narrow = changed(|p| p.pointer_width = 32);
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33014, narrow)),
+            PlatformField::PointerWidth
+        );
+    }
+
+    #[test]
+    fn test_schema_rejected() {
+        let sched = DistributedScheduler::new(1);
+        let older = changed(|p| p.wire_schema_version -= 1);
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33015, older)),
+            PlatformField::WireSchemaVersion
+        );
+    }
+
+    #[test]
+    fn test_version_rejected() {
+        let sched = DistributedScheduler::new(1);
+        let other = changed(|p| p.atomic_version = "0.0.1".into());
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33016, other)),
+            PlatformField::AtomicVersion
+        );
+    }
+
+    #[test]
+    fn test_engine_versions_rejected() {
+        let sched = DistributedScheduler::new(1);
+        let datafusion = changed(|p| p.datafusion_version = "0.0.1".into());
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33017, datafusion)),
+            PlatformField::DatafusionVersion
+        );
+        let arrow = changed(|p| p.arrow_version = "0.0.1".into());
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33018, arrow)),
+            PlatformField::ArrowVersion
+        );
+    }
+
+    #[test]
+    fn test_mismatch_named() {
+        let sched = DistributedScheduler::new(1);
+        let big = changed(|p| p.endian = "big".into());
+        let err = register_platform(&sched, 33019, big).expect_err("rejected");
+        let text = err.to_string();
+        assert!(text.contains("endian"), "{text}");
+        assert!(text.contains("little") && text.contains("big"), "{text}");
+    }
+
+    #[test]
+    fn test_no_platform_rejected() {
+        let sched = DistributedScheduler::new(1);
+        assert!(matches!(
+            register_platform(&sched, 33020, None),
+            Err(SchedulerError::WorkerRejected { .. })
+        ));
+        assert!(!sched.is_worker_registered(&endpoint(33020)));
+    }
+
+    #[test]
+    fn test_no_platform_allowed() {
+        let sched = DistributedScheduler::new(1).with_allow_unversioned_workers(true);
+        register_platform(&sched, 33021, None).expect("unversioned workers are allowed");
+        assert!(sched.is_worker_registered(&endpoint(33021)));
+    }
+
+    #[test]
+    fn test_allowed_still_checked() {
+        let sched = DistributedScheduler::new(1).with_allow_unversioned_workers(true);
+        let big = changed(|p| p.endian = "big".into());
+        assert_eq!(
+            rejected_field(register_platform(&sched, 33022, big)),
+            PlatformField::Endian
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handshake_platform() {
+        let ok = FakeWorker::builder().spawn().await.expect("worker");
+        let big = FakeWorker::builder()
+            .platform(changed(|p| p.endian = "big".into()))
+            .spawn()
+            .await
+            .expect("worker");
+        let sched = DistributedScheduler::new(1);
+        let advertised = probe_capabilities(ok.addr()).await.expect("handshake");
+        sched
+            .register_worker(ok.addr(), advertised)
+            .expect("same platform");
+        let advertised = probe_capabilities(big.addr()).await.expect("handshake");
+        assert_eq!(
+            rejected_field(sched.register_worker(big.addr(), advertised)),
+            PlatformField::Endian
+        );
     }
 
     #[tokio::test]

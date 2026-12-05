@@ -57,6 +57,14 @@ pub enum SchedulerError {
     #[error("worker {endpoint} rejected: {reason}")]
     WorkerRejected { endpoint: String, reason: String },
 
+    /// A worker was refused at registration because its platform or build differs from the
+    /// driver's in a field that must match. `mismatch.field` names the field.
+    #[error("worker {endpoint} rejected: {mismatch}")]
+    IncompatiblePlatform {
+        endpoint: String,
+        mismatch: atomic_data::distributed::PlatformMismatch,
+    },
+
     #[error(transparent)]
     PartialJobError(#[from] PartialJobError),
 

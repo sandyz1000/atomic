@@ -93,7 +93,9 @@ setting below, so read it with the operator checklist that follows.
   seconds. A malformed frame is answered with an `Error` frame and ends only that connection.
 - **Token comparison** is constant time.
 - **Wire decoding.** Envelopes are `rkyv` with validation, carry a schema version, and are
-  rejected on a version mismatch. `fuzz/` holds targets for the frame and envelope decoders.
+  rejected on a version mismatch. At registration the driver also compares the worker's platform
+  (endianness, pointer width, wire schema, `atomic`, DataFusion and Arrow versions) and refuses a
+  worker that differs. `fuzz/` holds targets for the frame and envelope decoders.
 - **TLS.** Set `ATOMIC_TLS_CA_CERT`, `ATOMIC_TLS_CERT` and `ATOMIC_TLS_KEY` (all three; a
   partial set stops the process at startup) and every connection between Atomic processes is
   mutual TLS, in both directions:

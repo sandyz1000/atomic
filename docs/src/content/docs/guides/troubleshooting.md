@@ -35,6 +35,36 @@ the environment is read (see [Configuration](/guides/configuration/#reliability)
 this only on a trusted network, because the driver cannot check which code the worker
 runs.
 
+## Worker rejected: platform field differs
+
+Symptom. The driver logs `refusing worker <addr> (id=...): platform field <field> differs:
+driver <a>, worker <b>`, and registration fails with `worker <addr> rejected: platform field
+<field> differs ...`. Over `POST /register` the worker gets HTTP 409 with the same text.
+
+Cause. The worker runs a build or platform that cannot join this driver. The field names the
+difference:
+
+| Field | Meaning | Fix |
+| --- | --- | --- |
+| `endian`, `pointer_width` | The worker is big-endian or not 64-bit. | Not supported. Use an aarch64 or x86_64 worker. |
+| `wire_schema_version` | A different wire protocol. | Deploy the same release to the driver and every worker. |
+| `atomic_version` | A different `atomic` release. | Same. |
+| `datafusion_version`, `arrow_version` | A different plan or Arrow IPC format. | Build driver and workers from the same `Cargo.lock`. |
+
+A different CPU architecture or operating system is not an error. The driver logs
+`worker <addr> (id=...) runs x86_64/linux, the driver aarch64/macos; accepted` at info level.
+
+## Worker rejected: no platform info
+
+Symptom. `no platform info advertised (old binary?); allow_unversioned_workers is off`.
+
+Cause. The worker did not report its platform, as a binary built before the platform check
+does not. The driver refuses it by default. Workers of the previous wire schema fail earlier,
+with `unsupported wire schema version`.
+
+Fix. Redeploy the worker with a current build. `allow_unversioned_workers` accepts such a worker
+without checking its platform; use it only on a trusted network.
+
 ## Worker authentication failures
 
 Symptom. A task submission fails with an I/O error such as an unexpected end of file or a

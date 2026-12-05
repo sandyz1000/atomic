@@ -71,7 +71,11 @@ base64 = { version = "0.23.0" }
 syn = { version = "3.0.3", features = ["full"] }
 quote = "1.0.47"
 proc-macro2 = "1.0.107"
-rkyv = { version = "0.8.17", features = ["std", "bytecheck"] }
+# The wire byte layout is part of the protocol: little-endian, 32-bit relative pointers, aligned
+# archived types. These are rkyv's defaults, pinned so no feature change can move them. Ids that
+# must not truncate use `WireUsize` (64-bit). `crates/atomic-data/tests/wire_golden.rs` pins the
+# bytes.
+rkyv = { version = "0.8.17", features = ["std", "bytecheck", "little_endian", "pointer_width_32", "aligned"] }
 http = "1.4.2"
 tempfile = "3.27.0"
 dyn-clone = "1.0.20"

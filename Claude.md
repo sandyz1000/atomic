@@ -171,8 +171,14 @@ Distributed tasks use `atomic_data::distributed`:
 
 - `TaskEnvelope` — rkyv metadata + `Vec<Step>` + input partition bytes.
 - `TaskResultEnvelope` — rkyv result or failure, with `partition_id` for ordering.
-- `WorkerCapabilities` — advertised limits (`max_tasks`, `registry_fingerprint`); the scheduler
-  skips workers at capacity and logs a clear error on fingerprint mismatch.
+- `WorkerCapabilities` — advertised limits (`max_tasks`, `registry_fingerprint`) and a
+  `PlatformInfo`; the scheduler skips workers at capacity and logs a clear error on fingerprint
+  mismatch. Platform rules: targets are 64-bit little-endian (aarch64, x86_64; Linux, macOS).
+  A driver and its workers may differ in `target_arch` and `target_os`, because SQL buckets use
+  the fixed hash in `atomic-sql` `stages/stable_hash.rs` and the wire format is pinned; endian,
+  pointer width, wire schema, `atomic`, DataFusion and Arrow versions must match or
+  `register_worker` rejects the worker, naming the field. Never use DataFusion's hashing to assign
+  stage buckets.
 - `EngineAction::SqlStage` — one task of a distributed SQL stage. The step `payload` is a
   `SqlStagePayload`; its `inputs[..].locations` are bound by the scheduler at dispatch. A
   non-final stage stores its buckets in the worker's shuffle cache under `(shuffle_id, task,

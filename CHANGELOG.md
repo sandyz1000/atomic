@@ -170,6 +170,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Without workers, `sql_distributed` now enforces the timeout and memory limit on the
   in-process run too.
 
+### Mixed-architecture clusters
+
+- SQL stage writers assign hash buckets with a fixed hash (`atomic-sql`,
+  `stages/stable_hash.rs`) instead of DataFusion's `BatchPartitioner`. DataFusion's hash is not a
+  cross-build contract: its algorithm changes between releases, and earlier releases used a
+  hasher that picks its algorithm from CPU features. With the DataFusion 54.2 in `Cargo.lock`
+  the fixed-seed hashes of sample values were identical on aarch64 and x86_64
+  (`dump_datafusion_hashes` in `tests/stable_hash_bench.rs`), so no wrong result was reproduced;
+  the change makes the property a tested contract. The new hash covers integers, floats (NaN and
+  `-0.0` canonical), booleans, strings, binary, dates, timestamps, durations, intervals,
+  decimals, dictionaries, structs, lists and maps; a union or run-end encoded key is refused by
+  the splitter. On 1M rows the hash costs about 1.8x to 2.5x DataFusion's and the whole routing
+  step (hash plus gathering each bucket's rows) 1.9x to 2.5x: 2.9 ns per row for one integer
+  key, 13.9 ns for an integer and a string key (`tests/stable_hash_bench.rs`). The splitter checks that the inputs of a partitioned join,
+  sort-merge join and interleave have equal bucket counts.
+- Tests: golden vectors for the hash, the RDD partition ids and the wire bytes, plus an
+  independent scalar reference compared with the vectorized hash over random arrays of every
+  type. The vectors also pass on x86_64 (run under Rosetta on an arm64 Mac). The SQL cluster
+  corpus ran with an arm64 driver and x86_64 workers, and the reverse, on one Mac
+  (`test_mixed_workers`, `test_mixed_driver`). No cluster of separate aarch64 and x86_64
+  machines has been run.
+- RDD hash partition ids are unchanged: `FxHasher` over `Hash` is already identical on every
+  64-bit little-endian target. `hash_partition` is now the one function behind driver and
+  worker bucketing.
+- rkyv features are pinned (`little_endian`, `pointer_width_32`, `aligned`) with golden bytes
+  for sample envelopes. `atomic-data` refuses to compile on big-endian or non-64-bit targets.
+- Wire schema 5: `WorkerCapabilities` carries a `PlatformInfo` (`target_arch`, `target_os`,
+  `endian`, `pointer_width`, `atomic_version`, `datafusion_version`, `arrow_version`,
+  `wire_schema_version`). `register_worker`, and so `POST /register`, refuses a worker whose
+  endianness, pointer width, wire schema, `atomic`, DataFusion or Arrow version differs
+  (`SchedulerError::IncompatiblePlatform`, naming the field), and a worker that reports no
+  platform unless `allow_unversioned_workers` is set. A different architecture or operating
+  system is accepted and logged at info level. The `/register` conflict response now includes
+  the reason.
+- Docs: the statement that the driver and workers must share an architecture is replaced by
+  these rules in the deployment, Kubernetes, troubleshooting and CLI pages.
+
 ### Deploy
 
 - `deploy/Dockerfile` builds with Rust 1.90 and runs as a non-root user; the new

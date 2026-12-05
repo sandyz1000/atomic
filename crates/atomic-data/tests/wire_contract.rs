@@ -4,10 +4,11 @@
 use atomic_data::accumulator::{Accumulator, drain_deltas};
 use atomic_data::broadcast::{BROADCAST_CACHE_MISS, BroadcastVar};
 use atomic_data::distributed::{
-    EngineAction, FetchFailedInfo, ReduceKind, ResultStatus, ShuffleReducePayload, SqlFailure,
-    SqlFailureKind, SqlStageInputRef, SqlStagePayload, SqlTaskLimits, StepKind, TaskEnvelope,
-    TaskResultEnvelope, TaskRuntime, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3, WIRE_SCHEMA_V4,
-    WIRE_SCHEMA_VERSION, WireDecode, WireEncode, WorkerCapabilities,
+    EngineAction, FetchFailedInfo, PlatformField, PlatformInfo, ReduceKind, ResultStatus,
+    ShuffleReducePayload, SqlFailure, SqlFailureKind, SqlStageInputRef, SqlStagePayload,
+    SqlTaskLimits, StepKind, TaskEnvelope, TaskResultEnvelope, TaskRuntime, WIRE_SCHEMA_V2,
+    WIRE_SCHEMA_V3, WIRE_SCHEMA_V4, WIRE_SCHEMA_V5, WIRE_SCHEMA_VERSION, WireDecode, WireEncode,
+    WorkerCapabilities,
 };
 use atomic_data::error::DataError;
 use atomic_data::partitioner::{Partitioner, PartitionerSchema};
@@ -51,7 +52,7 @@ fn test_caps_version_checked() {
 
 #[test]
 fn test_old_schema_rejected() {
-    for old in [1, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3] {
+    for old in [1, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3, WIRE_SCHEMA_V4] {
         let mut task = envelope();
         task.version = old;
         let bytes = task.encode_wire().expect("encode");
@@ -66,9 +67,9 @@ fn test_old_schema_rejected() {
 }
 
 #[test]
-fn test_current_schema_v4() {
-    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V4);
-    assert_eq!(envelope().version, 4);
+fn test_current_schema_v5() {
+    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V5);
+    assert_eq!(envelope().version, 5);
 }
 
 #[test]
@@ -321,4 +322,49 @@ fn test_broadcast_miss_error() {
         .try_value()
         .expect_err("uncached id");
     assert!(err.to_string().contains(BROADCAST_CACHE_MISS));
+}
+
+#[test]
+fn test_platform_roundtrip() {
+    let caps = WorkerCapabilities::new("w".into(), 1, vec![]);
+    let decoded =
+        WorkerCapabilities::decode_wire(&caps.encode_wire().expect("encode")).expect("decode");
+    assert_eq!(decoded.platform, Some(PlatformInfo::current()));
+}
+
+#[test]
+fn test_platform_current() {
+    let platform = PlatformInfo::current();
+    assert_eq!(platform.endian, "little");
+    assert_eq!(platform.pointer_width, 64);
+    assert_eq!(platform.wire_schema_version, WIRE_SCHEMA_VERSION);
+    assert_eq!(platform.arrow_version, arrow::ARROW_VERSION);
+    assert!(!platform.datafusion_version.is_empty());
+    assert_ne!(
+        platform.datafusion_version, "unknown",
+        "built inside the workspace"
+    );
+}
+
+#[test]
+fn test_platform_target_free() {
+    let driver = PlatformInfo::current();
+    let mut worker = driver.clone();
+    worker.target_arch = "x86_64".into();
+    worker.target_os = "linux".into();
+    assert!(driver.check_compatible(&worker).is_ok());
+    worker.endian = "big".into();
+    let mismatch = driver
+        .check_compatible(&worker)
+        .expect_err("endian differs");
+    assert_eq!(mismatch.field, PlatformField::Endian);
+}
+
+#[test]
+fn test_caps_json_unversioned() {
+    let caps = WorkerCapabilities::new("w".into(), 1, vec![]);
+    let mut json = serde_json::to_value(&caps).expect("json");
+    json.as_object_mut().expect("object").remove("platform");
+    let decoded: WorkerCapabilities = serde_json::from_value(json).expect("old registration body");
+    assert_eq!(decoded.platform, None);
 }

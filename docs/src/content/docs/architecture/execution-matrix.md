@@ -114,8 +114,10 @@ Scalar UDFs registered with `register_scalar_udf!` are available to workers by n
 plan carries the name and each worker builds the function from its own binary. The
 registration is part of `REGISTRY_FINGERPRINT`, so a worker without it is refused at
 registration. Other UDFs, aggregate and window UDFs, and Python or JavaScript UDFs are not
-shipped; a plan that names one fails on the worker with a typed error. Driver and workers must
-be the same build, because join and aggregate bucketing uses a build-specific hash.
+shipped; a plan that names one fails on the worker with a typed error. Driver and workers must run the same
+`atomic` build. They may differ in CPU architecture and operating system: join and aggregate bucketing uses a
+fixed hash of its own, not DataFusion's, so a key lands in the same bucket on an aarch64 driver and an x86_64
+worker. See [Mixed architectures](/guides/deployment/#mixed-architectures).
 
 `@atomic-compute/js` (`SqlContext.sqlDistributed`) and `atomic-compute`
 (`SqlContext.sql_distributed`) call the same driver code. They always apply the read-only

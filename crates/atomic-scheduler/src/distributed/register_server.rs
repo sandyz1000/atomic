@@ -18,10 +18,10 @@ pub struct RegisterRequest {
     pub capabilities: atomic_data::distributed::WorkerCapabilities,
 }
 
-fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+fn text_response(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
-        .body(Full::new(Bytes::from(body)))
+        .body(Full::new(body.into()))
         .expect("static status/body response is always valid")
 }
 
@@ -73,7 +73,10 @@ async fn register(
         Ok(()) => Ok(text_response(StatusCode::OK, "registered")),
         Err(e) => {
             log::warn!("register: {e}");
-            Ok(text_response(StatusCode::CONFLICT, "worker rejected"))
+            Ok(text_response(
+                StatusCode::CONFLICT,
+                format!("worker rejected: {e}"),
+            ))
         }
     }
 }

@@ -29,8 +29,12 @@ pub const WIRE_SCHEMA_V3: u16 = 3;
 /// Wire schema 4: adds `EngineAction::SqlStage` and its payload types.
 pub const WIRE_SCHEMA_V4: u16 = 4;
 
+/// Wire schema 5: `WorkerCapabilities` carries a [`PlatformInfo`], the build and platform the
+/// driver checks at registration.
+pub const WIRE_SCHEMA_V5: u16 = 5;
+
 /// The schema version this build writes and the only one it accepts on decode.
-pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V4;
+pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V5;
 
 /// Decode an rkyv-encoded value from a byte slice.
 pub fn decode_payload<T: WireDecode>(bytes: &[u8]) -> crate::error::DataResult<T> {
