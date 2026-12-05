@@ -139,49 +139,34 @@ pub use distributed::{DistributedEngine, DistributedError};
 
 #[cfg(unix)]
 mod distributed {
-    use std::io::{BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::cluster::{ClusterError, LocalCluster};
+    use crate::driver::{DriverError, DriverProcess};
 
     use super::{Case, Engine, EngineFailure, Outcome};
-    use crate::pipeline_gen::spec::{REPLY_PREFIX, Reply};
 
     /// How long a driver may take to answer one case.
     const CASE_TIMEOUT: Duration = Duration::from_secs(90);
 
-    /// After this long without an answer the case is logged, so a hang names its case.
-    const SLOW_AFTER: Duration = Duration::from_secs(20);
-
-    /// Failure to start the workers or the driver process.
+    /// Failure to start the workers. The driver starts on the first case, and a failure to
+    /// start it surfaces as that case's [`EngineFailure`].
     #[derive(Debug, thiserror::Error)]
     pub enum DistributedError {
         #[error(transparent)]
         Cluster(#[from] ClusterError),
-        #[error("could not start the driver: {0}")]
-        Driver(#[source] std::io::Error),
     }
 
     /// Runs cases on real worker processes through a long-lived driver process.
     ///
-    /// The driver is `<binary> <scenario> --driver --workers ...`: it reads one JSON
-    /// [`Case`] per line from stdin and answers each with one JSON
-    /// [`Reply`](crate::pipeline_gen::spec::Reply) line on stdout. A driver that dies or
-    /// stops answering is killed and restarted for the next case.
+    /// The driver is `<binary> <scenario> --driver --workers ...`, see [`DriverProcess`].
+    /// A driver that dies or stops answering is killed and restarted for the next case.
     pub struct DistributedEngine {
         binary: PathBuf,
         scenario: String,
         cluster: LocalCluster,
-        driver: Option<Driver>,
-    }
-
-    struct Driver {
-        child: Child,
-        stdin: ChildStdin,
-        replies: Receiver<String>,
+        driver: Option<DriverProcess>,
     }
 
     impl DistributedEngine {
@@ -203,75 +188,21 @@ mod distributed {
             })
         }
 
-        fn spawn_driver(&self) -> Result<Driver, DistributedError> {
-            let endpoints = self
-                .cluster
-                .endpoints()
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut child = Command::new(&self.binary)
-                .args([&self.scenario, "--driver", "--workers", &endpoints])
-                .env("RUST_LOG", "warn")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(DistributedError::Driver)?;
-            let stdin = child.stdin.take().expect("driver stdin is piped");
-            let stdout = child.stdout.take().expect("driver stdout is piped");
-            let (sender, replies) = mpsc::channel();
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    if sender.send(line).is_err() {
-                        break;
-                    }
-                }
-            });
-            Ok(Driver {
-                child,
-                stdin,
-                replies,
-            })
-        }
-
-        fn discard_driver(&mut self) {
-            if let Some(mut driver) = self.driver.take() {
-                driver.child.kill().ok();
-                driver.child.wait().ok();
-            }
-        }
-
         fn exchange(&mut self, case: &Case) -> Result<Outcome, EngineFailure> {
-            let fail = |message: String| EngineFailure(message);
-            if self.driver.is_none() {
-                self.driver = Some(self.spawn_driver().map_err(|e| fail(e.to_string()))?);
-            }
-            let driver = self.driver.as_mut().expect("driver was just started");
-            let line = serde_json::to_string(case).map_err(|e| fail(e.to_string()))?;
-            writeln!(driver.stdin, "{line}")
-                .and_then(|()| driver.stdin.flush())
-                .map_err(|e| fail(format!("driver stopped reading: {e}")))?;
-            let started = Instant::now();
-            let reply = loop {
-                match driver.replies.recv_timeout(SLOW_AFTER) {
-                    Ok(line) => {
-                        if let Some(reply) = line.strip_prefix(REPLY_PREFIX) {
-                            break reply.to_string();
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) if started.elapsed() < CASE_TIMEOUT => {
-                        eprintln!("still waiting after {:?} on {case:?}", started.elapsed());
-                    }
-                    Err(e) => return Err(fail(format!("driver gave no answer: {e}"))),
-                }
+            let failure = |error: DriverError| match error {
+                DriverError::Failed(failure) => failure,
+                other => EngineFailure(other.to_string()),
             };
-            match serde_json::from_str::<Reply>(&reply) {
-                Ok(Reply::Done(outcome)) => Ok(outcome),
-                Ok(Reply::Failed(failure)) => Err(failure),
-                Err(e) => Err(fail(format!("unreadable driver reply {reply:?}: {e}"))),
+            if self.driver.is_none() {
+                let endpoints = self.cluster.endpoints();
+                let driver = DriverProcess::spawn(&self.binary, &self.scenario, &endpoints)
+                    .map_err(failure)?;
+                self.driver = Some(driver);
             }
+            let Some(driver) = self.driver.as_mut() else {
+                return Err(EngineFailure("driver is not running".to_string()));
+            };
+            driver.run(case, CASE_TIMEOUT).map_err(failure)
         }
     }
 
@@ -280,15 +211,9 @@ mod distributed {
             let result = self.exchange(case);
             // A failure may have left the driver mid-job; start the next case clean.
             if result.is_err() {
-                self.discard_driver();
+                self.driver = None;
             }
             result
-        }
-    }
-
-    impl Drop for DistributedEngine {
-        fn drop(&mut self) {
-            self.discard_driver();
         }
     }
 }

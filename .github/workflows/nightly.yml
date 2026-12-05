@@ -1,0 +1,459 @@
+name: Nightly
+
+# The long-running verification tiers: differential pipelines at high case counts, fault
+# simulation over many seeds, every real-process test, fuzzing, loom models, a one-hour soak,
+# the Kafka feature tests, and the Python and JavaScript suites.
+#
+# `release-gate.yml` calls this workflow (without its soak) and adds the six-hour soak.
+# Budget on GitHub-hosted runners: every job runs in parallel; the longest are the soak
+# (60 minutes plus build) and the fuzz targets (10 minutes each plus build).
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds_per_shard:
+        description: "ATOMIC_SIM_SEED values per fault-simulation shard (10 shards)"
+        default: "100"
+        type: string
+      soak_duration:
+        description: "Soak length, for example 30m or 1h"
+        default: "60m"
+        type: string
+      skip_soak:
+        description: "Skip the soak job"
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      seeds_per_shard:
+        default: "100"
+        type: string
+      soak_duration:
+        default: "60m"
+        type: string
+      skip_soak:
+        default: false
+        type: boolean
+
+concurrency:
+  group: nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  SEEDS_PER_SHARD: ${{ inputs.seeds_per_shard || '100' }}
+  SOAK_DURATION: ${{ inputs.soak_duration || '60m' }}
+
+jobs:
+  # Local-mode random pipelines at 50,000 cases, and the distributed ones at 1,000 per test
+  # on 1, 2 and 3 workers. A failure prints the shrunk case and ATOMIC_SIM_SEED=<n>.
+  differential:
+    name: Differential pipelines
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-differential-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-differential-
+
+      - name: Build the integration binary and the test
+        run: |
+          cargo build --release -p atomic-engine --bin integration
+          cargo test --release -p atomic-engine --test test_pipeline_diff --no-run
+
+      - name: Local mode, 50000 cases
+        env:
+          ATOMIC_SIM_CASES: "50000"
+        run: cargo test --release -p atomic-engine --test test_pipeline_diff test_local -- --test-threads=1
+
+      - name: Distributed mode, 1000 cases per test
+        env:
+          ATOMIC_SIM_CASES: "1000"
+        run: cargo test --release -p atomic-engine --test test_pipeline_diff -- --ignored --test-threads=1
+
+  # Fault simulation: the seed-driven and real-process fault tests, once per seed. Ten shards
+  # of SEEDS_PER_SHARD seeds each (1000 seeds with the default). A failing seed is printed
+  # and the loop carries on, so one run lists every failing seed.
+  fault-simulation:
+    name: Fault simulation (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-faults-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-faults-
+
+      - name: Build the fault tests
+        run: |
+          cargo build --release -p atomic-engine --bin integration
+          cargo test --release -p atomic-engine --no-run \
+            --test test_fault_cluster \
+            --test test_scheduler_faults \
+            --test test_shuffle_fetch_faults \
+            --test test_shuffle_recovery \
+            --test test_pipeline_diff
+
+      - name: Run every seed of the shard
+        shell: bash
+        run: |
+          first=$(( ${{ matrix.shard }} * SEEDS_PER_SHARD + 1 ))
+          last=$(( first + SEEDS_PER_SHARD - 1 ))
+          failed=""
+          for seed in $(seq "$first" "$last"); do
+            echo "::group::ATOMIC_SIM_SEED=$seed"
+            if ! ATOMIC_SIM_SEED="$seed" ATOMIC_SIM_CASES=50 cargo test --release -p atomic-engine \
+                --test test_fault_cluster \
+                --test test_scheduler_faults \
+                --test test_shuffle_fetch_faults \
+                --test test_shuffle_recovery \
+                --test test_pipeline_diff \
+                -- --include-ignored --test-threads=1; then
+              failed="$failed $seed"
+              echo "::error::ATOMIC_SIM_SEED=$seed failed"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "Failing seeds:$failed"
+            exit 1
+          fi
+
+  # Every #[ignore]d test that needs only this machine: real worker and driver processes
+  # over loopback. Kafka and Kubernetes tests are not compiled without their features.
+  real-process:
+    name: Ignored real-process tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-real-process-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-real-process-
+
+      - name: Build
+        run: cargo build --release --workspace --exclude atomic-py --exclude atomic-worker --all-targets
+
+      - name: Run the ignored tests
+        run: |
+          cargo test --release --workspace --exclude atomic-py --exclude atomic-worker \
+            -- --ignored --test-threads=1
+
+  # cargo-fuzz needs nightly. One matrix entry per target under fuzz/fuzz_targets, 10 minutes
+  # each. The corpus is restored from the previous run's cache and uploaded as an artifact;
+  # a crash uploads its reproducer.
+  fuzz-targets:
+    name: List fuzz targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          targets=$(ls fuzz/fuzz_targets/*.rs | xargs -n1 basename | sed 's/\.rs$//' | jq -R . | jq -sc .)
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "$targets"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: fuzz-targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            fuzz/target
+          key: nightly-fuzz-${{ hashFiles('fuzz/Cargo.toml', 'crates/atomic-data/**') }}
+          restore-keys: nightly-fuzz-
+
+      - name: Restore the corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Fuzz for 10 minutes
+        working-directory: fuzz
+        run: |
+          mkdir -p corpus/${{ matrix.target }}
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600 -rss_limit_mb=4096
+
+      - name: Upload the corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus-${{ matrix.target }}
+          path: fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: ignore
+
+      - name: Upload crash reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+
+  # Loom models of the map output tracker slots and fetch marks, the in-flight slot
+  # accounting, and the completed-partition set. The cfg is `atomic_loom`, not `loom`:
+  # setting `--cfg loom` also reconfigures tokio, which then drops `tokio::net`.
+  loom:
+    name: Loom models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/loom
+          key: nightly-loom-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-loom-
+
+      - name: Run the models
+        env:
+          RUSTFLAGS: --cfg atomic_loom
+          CARGO_TARGET_DIR: target/loom
+        run: cargo test --release -p atomic-data -p atomic-scheduler --lib loom_
+
+  # Random pipelines against four real workers while a seeded chaos driver kills, freezes
+  # and restarts them. Fails on a wrong result, a hang, an unexplained error, a dead worker,
+  # or steady growth of rss, fds or threads. Skipped by release-gate.yml, which runs its own.
+  soak:
+    name: Soak
+    if: ${{ inputs.skip_soak != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-soak-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-soak-
+
+      - name: Build
+        run: |
+          cargo build --release -p atomic-engine --bin integration
+          cargo build --release -p atomic-simtest --bin soak
+
+      - name: Soak
+        run: |
+          ./target/release/soak \
+            --duration "$SOAK_DURATION" \
+            --workers 4 \
+            --integration-bin target/release/integration \
+            --out-dir soak-out
+
+      - name: Upload samples, summary and replay files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-nightly
+          path: soak-out
+          if-no-files-found: warn
+
+  # The Kafka source and sink tests need a broker. Kafka runs as a service container.
+  kafka:
+    name: Kafka feature tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      kafka:
+        image: apache/kafka:3.8.0
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build tools for librdkafka
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-kafka-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-kafka-
+
+      - name: Streaming and structured streaming with the kafka feature
+        run: |
+          cargo test --release -p atomic-streaming -p atomic-structured --features kafka
+          cargo test --release -p atomic-structured --features kafka --test test_kafka \
+            -- --ignored --test-threads=1
+
+  # The Kubernetes tests (atomic-k8s, atomic-cli --features k8s) need a reachable cluster and
+  # a worker image, which a hosted runner does not provide. They stay #[ignore]d and out of
+  # this workflow; run them against a kind cluster by hand. This job only proves the
+  # feature still compiles, tests included.
+  k8s-compile:
+    name: Kubernetes feature compiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-k8s-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-k8s-
+      - name: Build the k8s feature and its tests
+        run: |
+          cargo test -p atomic-k8s --no-run
+          cargo test -p atomic-cli --features k8s --no-run
+
+  python:
+    name: Python suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-python-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-python-
+      - name: Build atomic-py with maturin
+        working-directory: crates/atomic-py
+        run: |
+          python -m venv ../../.venv
+          source ../../.venv/bin/activate
+          pip install maturin
+          maturin develop --release --extras dev
+      - name: Run pytest
+        run: |
+          source .venv/bin/activate
+          pytest crates/atomic-py/tests
+
+  javascript:
+    name: JavaScript suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: nightly-js-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: nightly-js-
+
+      - name: atomic-js, install
+        working-directory: crates/atomic-js
+        run: npm ci
+      - name: atomic-js, type-check and build
+        working-directory: crates/atomic-js
+        run: |
+          npm run type-check
+          npm run build:debug
+      - name: atomic-js, vitest
+        working-directory: crates/atomic-js
+        run: npm test
+
+      # --ignore-scripts: the linked @atomic-compute/js dependency builds on prepare, which
+      # needs its own devDependencies; pi-atomic only needs its type declarations.
+      - name: pi-atomic, install and build
+        working-directory: packages/pi-atomic
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: pi-atomic, tests
+        working-directory: packages/pi-atomic
+        run: npm test --if-present

@@ -1,0 +1,87 @@
+name: Release gate
+
+# The checks that must pass before a release tag is trusted: the whole nightly set (without
+# its one-hour soak) and a six-hour soak with random faults. Run it by hand before tagging,
+# or let it run on the tag.
+#
+# Budget: the soak job has the 360-minute limit of a GitHub-hosted job. It runs the soak for
+# 340 minutes, which leaves about 20 minutes for the build, the summary and the artifact
+# upload.
+
+on:
+  workflow_dispatch:
+    inputs:
+      soak_duration:
+        description: "Soak length; the release gate is 340m"
+        default: "340m"
+        type: string
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-gate-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  nightly-set:
+    name: Nightly set
+    uses: ./.github/workflows/nightly.yml
+    with:
+      seeds_per_shard: "100"
+      skip_soak: true
+
+  soak:
+    name: Soak (6 hours)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-soak-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: release-soak-
+
+      - name: Build
+        run: |
+          cargo build --release -p atomic-engine --bin integration
+          cargo build --release -p atomic-simtest --bin soak
+
+      - name: Soak
+        env:
+          SOAK_DURATION: ${{ inputs.soak_duration || '340m' }}
+        run: |
+          ./target/release/soak \
+            --duration "$SOAK_DURATION" \
+            --workers 4 \
+            --integration-bin target/release/integration \
+            --out-dir soak-out
+
+      - name: Upload samples, summary and replay files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-release
+          path: soak-out
+          if-no-files-found: warn
+
+  gate:
+    name: Release gate
+    needs: [nightly-set, soak]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every tier passed
+        run: echo "nightly set and the 6-hour soak passed"

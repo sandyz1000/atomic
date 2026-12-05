@@ -96,6 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   need the caller's runtime to be driven.
 - Lost map outputs are tracked per map id, so a lost output is recomputed on a live worker;
   a loss that cannot be recovered fails the job with `JobAborted`.
+- A stale `unregister_map_output` no longer erases a newer registration of the same map id
+  (the comparison and the clear are one step), and `register_shuffle` no longer resets
+  outputs registered between its check and its insert. A `loom` model found the first.
+- A second result for an output partition is counted once, whichever thread delivers it.
 - The environment lock in `atomic-data` no longer poisons.
 - `atomic-utils` samplers have fallible constructors (`try_new`) and reject NaN and
   out-of-range fractions at construction.
@@ -194,6 +198,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tasks, tool contracts, and the native engine.
 - CI runs on push and pull request, with separate format, clippy, Python, Node.js,
   `pi-atomic`, distributed and forbidden-term jobs.
+- New `soak` binary in `atomic-simtest`: random pipelines against a real worker cluster
+  while a seeded chaos driver kills, restarts and freezes workers, with an oracle check on
+  every result, a hang limit, and RSS, descriptor and thread growth analysis. It writes a
+  CSV, a JSON summary and replay files, and `soak --replay` reruns a failing pipeline.
+  `soak --smoke` is a one-minute run for CI.
+- `loom` models of the map output tracker slots and fetch marks, the in-flight slot
+  accounting and the completed-partition set (`RUSTFLAGS="--cfg atomic_loom" cargo test
+  --release -p atomic-data -p atomic-scheduler --lib loom_`).
+- `.github/workflows/nightly.yml` runs the differential pipelines at 50,000 local and 1,000
+  distributed cases, fault simulation over 1,000 seeds, every ignored real-process test,
+  the fuzz targets for 10 minutes each, the loom models, a one-hour soak, the Kafka feature
+  tests, and the Python and JavaScript suites. `.github/workflows/release-gate.yml` runs
+  the nightly set and a six-hour soak on version tags.
 
 ### Removed
 

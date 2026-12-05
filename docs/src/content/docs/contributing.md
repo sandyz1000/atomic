@@ -71,6 +71,33 @@ cd fuzz
 cargo fuzz run parse_transport_header
 ```
 
+### Running the simulation tiers
+
+Each tier has a command, a duration, and a place where CI runs it. All of them need the
+`integration` binary for anything that starts real processes
+(`cargo build --release -p atomic-engine --bin integration`).
+
+| Tier | Command | Time | CI |
+| --- | --- | --- | --- |
+| Differential pipelines, local mode | `cargo test --release -p atomic-engine --test test_pipeline_diff test_local` (256 cases; `ATOMIC_SIM_CASES=50000` for the nightly size) | seconds at 256 | `ci.yml` default size, `nightly.yml` 50,000 |
+| Differential pipelines, distributed | `ATOMIC_SIM_CASES=1000 cargo test --release -p atomic-engine --test test_pipeline_diff -- --ignored --test-threads=1` | minutes | `nightly.yml` |
+| Fault simulation, one seed | `ATOMIC_SIM_SEED=7 cargo test --release -p atomic-engine --test test_fault_cluster --test test_scheduler_faults --test test_shuffle_fetch_faults -- --include-ignored --test-threads=1` | about 20 s per seed | `nightly.yml`, 1,000 seeds in 10 shards |
+| Real-process tests | `cargo test --release --workspace --exclude atomic-py --exclude atomic-worker -- --ignored --test-threads=1` | tens of minutes | `ci.yml` (root package), `nightly.yml` (workspace) |
+| Fuzzing | `cd fuzz && cargo +nightly fuzz run parse_transport_header -- -max_total_time=600` | 10 minutes per target | `nightly.yml` |
+| Loom models | `RUSTFLAGS="--cfg atomic_loom" cargo test --release -p atomic-data -p atomic-scheduler --lib loom_` | seconds | `nightly.yml` |
+| Soak, smoke | `cargo run --release -p atomic-simtest --bin soak -- --smoke` | 1 minute | none (an ignored test: `cargo test -p atomic-simtest --test soak_smoke -- --ignored`) |
+| Soak, laptop | `cargo run --release -p atomic-simtest --bin soak -- --duration 30m --workers 4` | 30 minutes | none |
+| Soak, nightly | `soak --duration 60m --workers 4` | 1 hour | `nightly.yml` |
+| Soak, release gate | `soak --duration 340m --workers 4` | 5 hours 40 minutes | `release-gate.yml`, on `v*` tags and by hand |
+
+A failure prints `ATOMIC_SIM_SEED=<n>`; set it to replay. A soak failure also writes a replay
+file that `soak --replay <file>` reruns. The soak's failure conditions and outputs are in
+the [atomic-simtest README](https://github.com/sandyz1000/atomic/blob/main/crates/atomic-simtest/README.md).
+
+The Kafka feature tests need a broker (`localhost:9092`); `nightly.yml` starts one as a
+service container. The Kubernetes tests need a cluster and a worker image, so CI only checks
+that they compile.
+
 ## Lint
 
 ```bash

@@ -7,6 +7,7 @@ description = "Dev-only simulation harness: fake workers, chaos proxy, fault scr
 
 [dependencies]
 atomic-data = { workspace = true }
+clap = { workspace = true }
 libc = { workspace = true }
 parking_lot = { workspace = true }
 proptest = { workspace = true }
@@ -14,3 +15,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

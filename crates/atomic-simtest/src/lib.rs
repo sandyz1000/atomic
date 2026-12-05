@@ -13,6 +13,8 @@
 //! | [`pipeline_gen`] | `proptest` pipeline generator and differential runner (oracle, local, distributed) |
 //! | [`shuffle_stub`] | Loopback shuffle server that records which map outputs are read |
 //! | `cluster` | Real worker processes with kill, freeze and restart (unix only) |
+//! | `driver` | A long-lived driver process answering one pipeline case per line (unix only) |
+//! | `soak` | Long-running chaos run behind the `soak` binary (unix only) |
 //! | [`task_fixture`] | Minimal task envelopes |
 //! | [`wire_frame`] | Whole-frame I/O shared by the fake worker and the proxy |
 //!
@@ -23,6 +25,8 @@
 //! Re-run with that variable set to replay the same fault schedule.
 
 pub mod chaos_proxy;
+#[cfg(unix)]
+pub mod driver;
 pub mod fake_worker;
 pub mod fault_script;
 pub mod oracle;
@@ -33,6 +37,8 @@ pub mod wire_frame;
 
 #[cfg(unix)]
 pub mod cluster;
+#[cfg(unix)]
+pub mod soak;
 
 pub use chaos_proxy::{AppliedFault, ChaosProxy};
 #[cfg(unix)]

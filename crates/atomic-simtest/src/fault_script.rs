@@ -250,7 +250,7 @@ impl FaultScript {
 /// SplitMix64: a small, well-distributed 64-bit mixer (Steele et al.). Stateless use
 /// here is deliberate: hashing `(seed, kind, index)` avoids any shared mutable PRNG, so
 /// the answer for one event never depends on how many other events were asked about.
-fn splitmix64(state: u64) -> u64 {
+pub(crate) fn splitmix64(state: u64) -> u64 {
     let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
