@@ -22,6 +22,7 @@ mod reader;
 mod runner;
 mod splitter;
 mod stable_hash;
+mod table_scan;
 mod writer;
 
 use std::sync::Arc;
@@ -42,7 +43,20 @@ pub use splitter::{SplitError, Stage, StageSplitter, StagedQuery};
 pub use stable_hash::{
     StableHashError, bucket_for, stable_hash_arrays, supports as supports_stable_hash,
 };
+pub use table_scan::{
+    TableRef, TableScanExec, TableSource, TableSourceHandle, TableSourceKind, install_table_source,
+};
 pub use writer::{IpcCompression, OutputPartitioning, StageWriterExec, blob_rows, blob_schema};
+
+/// Marks a session config as planning for stages. A table provider that can scan either on the
+/// driver or on workers reads it to choose a scan that serializes.
+#[derive(Debug, Clone, Copy)]
+pub struct StagedPlanning;
+
+/// True when `config` was adjusted by [`configure_session`].
+pub fn is_staged_planning(config: &SessionConfig) -> bool {
+    config.get_extension::<StagedPlanning>().is_some()
+}
 
 /// Adjust `config` for staged execution.
 ///
@@ -58,7 +72,7 @@ pub fn configure_session(mut config: SessionConfig) -> SessionConfig {
     options.optimizer.enable_topk_dynamic_filter_pushdown = false;
     options.optimizer.enable_aggregate_dynamic_filter_pushdown = false;
     options.execution.enable_file_stream_work_stealing = false;
-    config
+    config.with_extension(Arc::new(StagedPlanning))
 }
 
 /// Plan `sql` on `session` under [`configure_session`] and return the physical plan to split.
@@ -76,6 +90,15 @@ pub async fn plan_for_stages_with(
     options: SQLOptions,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let (mut state, plan) = session.sql_with_options(sql, options).await?.into_parts();
+    *state.config_mut() = configure_session(state.config().clone());
+    state.create_physical_plan(&plan).await
+}
+
+/// [`plan_for_stages`] for a `DataFrame` that already holds its logical plan.
+pub async fn plan_for_dataframe(
+    df: datafusion::dataframe::DataFrame,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let (mut state, plan) = df.into_parts();
     *state.config_mut() = configure_session(state.config().clone());
     state.create_physical_plan(&plan).await
 }

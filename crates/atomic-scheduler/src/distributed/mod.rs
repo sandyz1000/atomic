@@ -43,6 +43,7 @@ mod register_server;
 pub(crate) mod retry;
 mod shuffle_stage;
 mod sql_job;
+mod table_pin;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -57,6 +58,7 @@ pub use shuffle_stage::ActiveShuffleStage;
 pub use sql_job::{
     SqlJob, SqlJobObserver, SqlJobOutput, SqlJobStage, SqlStageEvent, SqlStageStats,
 };
+pub use table_pin::{TableHolder, TablePin, TableRecovery};
 pub use worker_pool::InflightGuard;
 
 /// Consecutive TCP-level failure count per worker before removal.
@@ -123,6 +125,9 @@ pub struct DistributedScheduler {
     /// Per-RDD cached partition holders, keyed by full worker endpoint.
     pub(crate) cache_endpoints: Arc<DashMap<usize, Vec<Vec<SocketAddrV4>>>>,
 
+    /// Holder of each partition of a persisted SQL result table, keyed by table id.
+    pub(crate) table_holders: Arc<DashMap<usize, Vec<Option<TableHolder>>>>,
+
     /// State shard → holding worker, built from `TaskResultEnvelope.held_state_ids`.
     /// Mirrors `cache_endpoints` for `MergeState` tasks: the driver routes each shard
     /// to its registered worker (the one that holds the shard's in-memory state), falling
@@ -163,6 +168,7 @@ impl DistributedScheduler {
             task_timeout: Some(Duration::from_secs(300)),
             server_uris: Arc::new(Mutex::new(VecDeque::new())),
             cache_endpoints: Arc::new(DashMap::new()),
+            table_holders: Arc::new(DashMap::new()),
             state_locs: Arc::new(DashMap::new()),
             scheduler_lock: Arc::new(Mutex::new(false)),
             job_cancel_tokens: Arc::new(DashMap::new()),

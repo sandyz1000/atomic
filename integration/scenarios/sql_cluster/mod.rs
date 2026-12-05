@@ -16,6 +16,9 @@
 //! The binary registers the scalar UDF `double_it(BIGINT) -> BIGINT` with `register_scalar_udf!`,
 //! so a query can name it on every worker.
 //!
+//! `ATOMIC_SQL_SCRIPT` replaces the corpus run with scripted steps over RDD tables, cached
+//! tables and object stores; see [`tables`].
+//!
 //! Output, one line each on stdout: `EVENT started <stage>` and `EVENT finished <stage>
 //! <json stats>` as stages progress, then `RESULT <json>` per query.
 
@@ -49,6 +52,8 @@ mod corpus;
 
 use compare::{Order, compare};
 use corpus::TPCH;
+
+mod tables;
 
 fn double_it() -> ScalarUDF {
     create_udf(
@@ -128,6 +133,10 @@ pub fn run_driver(ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
                 .await?;
         }
 
+        if let Some(script) = env_var("ATOMIC_SQL_SCRIPT") {
+            tables::run_script(&sql, &oracle, ctx, &data, &script).await?;
+            return Ok(());
+        }
         if let Some(query) = env_var("ATOMIC_SQL_SQL") {
             let outcome = if env_var("ATOMIC_SQL_ORACLE").is_some() {
                 run_checked(&sql, &oracle, &query, Order::Unordered).await

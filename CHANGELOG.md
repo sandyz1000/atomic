@@ -161,8 +161,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cap. Failures are typed (`SqlFailure`, `SchedulerError::SqlTask`, `AtomicSqlError`) and never
   take a worker down. A worker stops a running stage task when the driver closes its
   connection (job cancelled, timed out or driver died).
-- A query over an RDD-backed table fails `sql_distributed` with `AtomicSqlError::DriverOnly`;
-  `sql()` still runs it on the driver. Workers refuse write nodes.
+- A query over a driver-only RDD table (`register_rdd_on_driver`) fails `sql_distributed` with
+  `AtomicSqlError::DriverOnly`; `sql()` still runs it on the driver. Workers refuse write nodes.
 - `atomic-sql` registers the `SqlStage` handler as a task, so a binary without `atomic-sql` has
   a different registry fingerprint and receives no SQL stage.
 - Tests: scheduler tests over scripted workers, worker-handler tests over an in-memory store,
@@ -186,6 +186,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Python and JavaScript UDFs are not shipped.
 - Without workers, `sql_distributed` now enforces the timeout and memory limit on the
   in-process run too.
+- RDD tables run on the workers. `TableScanExec` is a serializable scan leaf (table id, schema,
+  partition count, projection, source kind) that reads partition `i` through a `TableSource`
+  installed in the task's session, as `StageReaderExec` reads through a `StageInput`.
+  `register_rdd` on a distributed context stores each partition in a worker's partition cache
+  with the engine's `Cache` step; `sql_distributed` scans it with one task per partition,
+  pinned to the holder. A partition a worker lost fails the scan with a typed `TableMiss`;
+  the scheduler recomputes it from the RDD lineage and retries the scan.
+  `register_rdd_on_driver` keeps the driver-only table, which `sql_distributed` still refuses
+  with `DriverOnly`. Without workers the same plan runs in process.
+- `register_cached_table(name, sql)` and `register_cached_dataframe` run a query as stages whose
+  final stage stores each task's output on the worker that ran it (`SqlJobStage::persist`) and
+  returns nothing to the driver. Later queries scan the table pinned to its holders. A lost
+  partition is rebuilt by rerunning its producing task from the stored plan
+  (`SqlJob::final_tasks`). `drop_cached_table`, `deregister_table` and dropping the context free
+  the worker storage through a `table_op` task to each holder. Tables are not tied to a job and
+  nothing cleans them up when a context dies without dropping; a worker restart loses them.
+  `table_locations(name)` reports the holder of each partition.
+- `register_object_store("s3://bucket", ObjectStoreSpec)` registers an S3-compatible store on
+  the driver and in every stage plan. The plan bytes are now a prost `StageBlob` (stores,
+  declared tables, plan); the rkyv wire types are unchanged. Workers build the store from the
+  spec and their own environment (`AmazonS3Builder::from_env()`), so no credential is in a spec,
+  a plan or an error. `ObjectStoreSpec::Local` runs the same path without S3 and is accepted
+  only with `ATOMIC_ALLOW_LOCAL_STORE_SPEC=1`. Unknown schemes fail with a typed error.
+- Atomic TLS configurations now name their crypto provider (`atomic_data::tls::crypto_provider`,
+  aws-lc-rs) instead of relying on rustls feature selection, because the S3 client enables a
+  second provider.
+- Tests: scheduler tests over scripted workers for pinning, miss recovery and persisted
+  stages; in-process tests of RDD and cached tables against plain DataFusion; real-process
+  cluster tests (`tests/test_sql_tables.rs`) for RDD tables on 1, 2 and 3 workers with placement
+  checks, a killed and a restarted worker, cached tables, dropping, and the `Local` store spec.
+  An S3 test against MinIO runs when `ATOMIC_TEST_S3_*` is set.
 
 ### Mixed-architecture clusters
 

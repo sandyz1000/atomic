@@ -22,7 +22,10 @@ started with `--worker` (or the `atomic-worker` binary) that receive `TaskEnvelo
 | SQL, `sql_distributed` (`atomic-sql`) | Stage tasks: file scans, filters, partial aggregates, joins, sorts, windows; the final stage | Parsing, planning, stage splitting and plan serialization; receiving the final rows |
 | SQL, `sqlDistributed` / `sql_distributed` (`atomic-js`, `atomic-py`) | The same stage tasks as the Rust `sql_distributed`, on the workers of the `Context` the SQL context was built with | Everything the Rust row says, plus converting the final rows to JSON or Python objects. Tables registered from an RDD are copied into driver memory and embedded in the stage plans |
 | SQL scalar UDFs by name (`register_scalar_udf!`) | The UDF, built from the worker binary's own registry | The same UDF, for planning and for the in-process fallback |
-| SQL, `sql()` and RDD-backed tables | Nothing | Planning, every DataFusion operator, file reads, `RddScanExec` |
+| SQL, `sql_distributed` over RDD tables (`register_rdd`) | The scan of each partition, on the worker that holds it, and every stage above it | Planning, stage splitting, registering the table (computing the RDD and sending each partition to a worker), recomputing a partition a worker lost |
+| SQL, cached tables (`register_cached_table`) | The producing query's stages, whose final stage stores its output on the workers; every later scan of the table | Planning, splitting, and the stored plan used to rebuild a lost partition |
+| SQL object stores (`register_object_store`) | Building the store from the worker's own environment and reading through it | Building the store from the driver's environment, for planning and file listing |
+| SQL, `sql()` and driver-only RDD tables | Nothing | Planning, every DataFusion operator, file reads, `RddScanExec` |
 | DStream (`atomic-streaming`) | `DistributedSource` reads (file splits, Kafka offsets); `map_with_state` shard merges | The batch loop, closure transforms, windows, `update_state_by_key`, output operations |
 | Structured streaming (`atomic-structured`) | State merges when `.distributed(n)` is set; `KafkaDirectSource` reads when given a distributed context | Source reads, per-batch SQL, window and join engines (without `.distributed`), sinks, checkpoints |
 | Graph (`atomic-graph`) | Per-edge `send` tasks and vertex programs | Message collection each superstep, reduce side of the message shuffle, triangle count and component bookkeeping |
@@ -108,8 +111,26 @@ partition of a stage, through the same dispatch path as every other task:
   job (timeout, row count). Cancelling the job stops the tasks on the workers.
 
 Stays on the driver in distributed SQL: parsing, optimization, stage splitting, plan
-serialization, the stage scheduler and collection of the final rows. RDD-backed tables are
-refused by `sql_distributed` with `AtomicSqlError::DriverOnly`; they run through `sql()`.
+serialization, the stage scheduler and collection of the final rows.
+
+**RDD tables and cached tables run on the workers that hold them.** `register_rdd` stores each
+partition of a `TypedRdd<RecordBatch>` in a worker's partition cache. `register_cached_table`
+runs a query whose final stage stores each task's output in the worker's shuffle store and
+returns nothing to the driver. A scan of either is a `TableScanExec` leaf: one task per
+partition, pinned to the holder by the scheduler, reading the partition from the worker's own
+storage. A worker that lost a partition (restart, cache eviction) answers with a typed
+`TableMiss`; the scheduler has the partition rebuilt (RDD lineage recompute, or the producing
+task rerun from the stored plan) and retries the scan. Tables are freed by `drop_cached_table`,
+`deregister_table`, replacement or dropping the context, not at the end of a query. Limits: one
+table partition per task, no filter or limit pushdown, `sql()` on a cached table that lives on
+workers fails, and the RDD must compute on the driver without a shuffle stage. `register_rdd_on_driver`
+keeps the driver-only table, which `sql_distributed` refuses with `AtomicSqlError::DriverOnly`.
+
+**Object stores.** `register_object_store("s3://bucket", spec)` registers the store on the driver
+and puts its spec (region, endpoint, `allow_http`, `virtual_hosted_style`) in every stage plan. A
+worker builds the store from the spec and its own environment before it decodes the plan. The
+spec and the plan carry no credential; give each worker the credentials it needs through its
+environment (keys, web identity, instance profile).
 Scalar UDFs registered with `register_scalar_udf!` are available to workers by name: the
 plan carries the name and each worker builds the function from its own binary. The
 registration is part of `REGISTRY_FINGERPRINT`, so a worker without it is refused at

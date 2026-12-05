@@ -22,6 +22,7 @@ use super::shuffle_input::{BucketFetchError, BucketSource};
 use super::task::{
     RuntimeHook, StageOutput, StageOutputStore, StageRuntime, StageTaskError, run_stage_task,
 };
+use super::worker_tables::WorkerTables;
 
 /// Environment variable naming the directory a worker spills stage data to.
 pub const SPILL_DIR_ENV: &str = "ATOMIC_SQL_SPILL_DIR";
@@ -114,6 +115,7 @@ fn worker_runtime() -> Result<StageRuntime, StageTaskError> {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("atomic-sql-spill"));
     Ok(StageRuntime {
+        tables: Some(Arc::new(WorkerTables::new(Arc::clone(&cache)))),
         store: Arc::new(CacheStore(cache)),
         source: Arc::new(NetworkSource),
         spill_dir: Some(spill_dir),

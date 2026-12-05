@@ -55,6 +55,20 @@ impl LocalStageRunner {
 
     /// Execute `query` and return the final stage's batches in task order.
     pub async fn run(&self, query: &StagedQuery) -> Result<Vec<RecordBatch>, StageRunError> {
+        Ok(self
+            .run_partitions(query)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    /// Execute `query` and return the final stage's batches grouped by task, so a caller that
+    /// keeps the result as a table keeps its partitioning.
+    pub async fn run_partitions(
+        &self,
+        query: &StagedQuery,
+    ) -> Result<Vec<Vec<RecordBatch>>, StageRunError> {
         let input = Arc::new(InMemoryStageInput::new());
         let mut state = self.state.clone();
         *state.config_mut() = install_stage_input(state.config().clone(), input.clone());
@@ -74,7 +88,7 @@ impl LocalStageRunner {
         stage: &Stage,
         state: &SessionState,
         input: &InMemoryStageInput,
-    ) -> Result<Vec<RecordBatch>, StageRunError> {
+    ) -> Result<Vec<Vec<RecordBatch>>, StageRunError> {
         let stage_error = |source| StageRunError::Stage {
             stage: stage.id,
             source,
@@ -102,7 +116,7 @@ impl LocalStageRunner {
                 .await
                 .map_err(task_error)?;
             if matches!(stage.output, OutputPartitioning::Result) {
-                output.extend(batches);
+                output.push(batches);
                 continue;
             }
             for batch in &batches {

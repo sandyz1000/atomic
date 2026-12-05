@@ -73,11 +73,12 @@ async fn main() -> atomic_sql::errors::Result<()> {
     // Create SQL context backed by the compute context
     let ctx = AtomicSqlContext::with_compute(Arc::clone(&sc));
 
-    // Register the RDD as a table — schema is inferred automatically
+    // Register the RDD as a table — schema is inferred automatically. With a distributed
+    // context the partitions are stored on the workers (see "RDD tables and cached tables").
     ctx.register_rdd("events", rdd)?;
 
-    // Run SQL — atomic-compute materializes partitions in parallel,
-    // then DataFusion applies filter/aggregate/join operators
+    // Run SQL — `sql()` reads the partitions through the driver; `sql_distributed()` scans
+    // them on the workers that hold them
     let df = ctx.sql("SELECT user_id, COUNT(*) FROM events GROUP BY 1").await?;
     let results = df.collect().await?;
     Ok(())
@@ -89,7 +90,7 @@ async fn main() -> atomic_sql::errors::Result<()> {
 ## Data flow
 
 ```text
-TypedRdd<RecordBatch>  ──register_rdd()──►  RddTableProvider (in catalog)
+TypedRdd<RecordBatch>  ──register_rdd()──►  RegisteredTable (in catalog)
                                                     │
 AtomicSqlContext.sql("SELECT ...")                  │
         │                                           │
@@ -108,6 +109,13 @@ DataFusion: PhysicalPlan (leaf = RddScanExec) ◄────┘
                 │
                 ▼
         DataFrame.collect() → Vec<RecordBatch>
+
+AtomicSqlContext.sql_distributed("SELECT ...")      (staged planning)
+        │
+        ▼
+DataFusion: PhysicalPlan (leaf = TableScanExec), split into stages
+        │
+        └─ scan task i, pinned to the worker that holds partition i
 ```
 
 ---
@@ -119,11 +127,17 @@ DataFusion: PhysicalPlan (leaf = RddScanExec) ◄────┘
 | `AtomicSqlContext` | Primary entry point. Wraps DataFusion `SessionContext`. |
 | `AtomicSqlContext::new()` | Standalone mode — no atomic-compute context. |
 | `AtomicSqlContext::with_compute(sc)` | RDD-backed mode — uses atomic-compute for parallel scan. |
-| `AtomicSqlContext::register_rdd(name, rdd)` | Register a `TypedRdd<RecordBatch>` as a SQL table. |
+| `AtomicSqlContext::register_rdd(name, rdd)` | Register a `TypedRdd<RecordBatch>` as a SQL table; on a distributed context its partitions are stored on the workers. |
+| `AtomicSqlContext::register_rdd_on_driver(name, rdd)` | The driver-only table: `sql_distributed` refuses it with `DriverOnly`. |
+| `AtomicSqlContext::register_cached_table(name, sql)` | Run a query as stages and keep its result on the workers as a table. |
+| `AtomicSqlContext::drop_cached_table(name)` | Remove a cached table and free its worker storage. |
+| `AtomicSqlContext::table_locations(name)` | The worker that holds each partition of an RDD or cached table. |
+| `AtomicSqlContext::register_object_store(url, spec)` | Make `s3://bucket/...` URLs resolve through a store on the driver and the workers. |
 | `AtomicSqlContext::register_batches(name, batches)` | Register in-memory batches (standalone). |
 | `DataFrame` | Lazy result of a SQL query. Call `.collect()` to execute. |
 | `RddTableProvider` | DataFusion `TableProvider` backed by an atomic RDD. |
-| `RddScanExec` | DataFusion `ExecutionPlan` leaf that runs one RDD partition via atomic. |
+| `RddScanExec` | DataFusion `ExecutionPlan` leaf that runs one RDD partition via atomic, on the driver. |
+| `TableScanExec` | Serializable leaf that scans partition `i` of an RDD or cached table through a `TableSource` in the task's session. |
 
 ---
 
@@ -176,10 +190,11 @@ What runs where:
 | --- | --- |
 | SQL parsing, optimization, physical planning, stage splitting, plan serialization | Driver |
 | File scans (one task per DataFusion file group), filters, projections, partial aggregates, hash joins, per-partition sorts and windows | Workers |
+| Scans of RDD tables and cached tables (one task per partition, on the worker that holds it) | Workers |
 | Stage output | Arrow IPC buckets in the producing worker's shuffle store, served by its `ShuffleManager` over HTTP |
 | Reading a stage's input | The consuming worker, through its `ShuffleFetcher`, from every upstream task |
 | Final stage | A worker; its rows return to the driver in the task result |
-| `sql()`, RDD-backed tables, `register_batches` tables read through `sql()` | Driver |
+| `sql()`, driver-only RDD tables, `register_batches` tables read through `sql()` | Driver |
 
 How a stage task runs. The driver encodes each stage plan with `AtomicPhysicalCodec`
 (`datafusion-proto` bytes, opaque to the transport) and the scheduler sends one `SqlStage`
@@ -213,13 +228,14 @@ worker, and the worker stops the running stage task.
 
 Limits and gaps:
 
-- RDD-backed tables run on the driver. `sql_distributed` returns `AtomicSqlError::DriverOnly`
-  ("RDD-backed tables run on the driver; distributed SQL reads files") for a plan that contains
-  `RddScanExec`; use `sql()`.
+- `sql_distributed` returns `AtomicSqlError::DriverOnly` for a plan that contains
+  `RddScanExec`, which only `register_rdd_on_driver` or a hand-registered `RddTableProvider`
+  produces. Tables from `register_rdd` and `register_cached_table` are scanned on the workers.
 - Workers must open the same paths or object-store URLs the driver registered. Local and shared
-  filesystem paths are tested. Object stores other than the local one need a worker binary that
-  registers them with `set_runtime_hook`; credentials come from the worker's environment and
-  never from the plan. No S3 registration ships in this crate, and none is tested.
+  filesystem paths and the `Local` store spec are tested through worker processes. S3 stores
+  come from `register_object_store`; their credentials come from each process's environment and
+  never from the plan. The S3 path is not covered by a test that runs in CI (see
+  [Object stores](#object-stores)).
 - A table registered from in-memory batches is embedded in the serialized plan of every stage
   that reads it. Keep such tables small; a plan larger than the frame cap
   (`ATOMIC_MAX_FRAME_LEN`) fails with a typed error.
@@ -251,6 +267,105 @@ Limits and gaps:
 - A sorted `DataSourceExec` loses `sort_order_for_reorder` and `reverse_row_groups` across
   `datafusion-proto` 54.1. The differential corpus passes; the semantic effect is not otherwise
   verified.
+
+### RDD tables and cached tables
+
+`register_rdd` and `register_cached_table` make tables whose partitions live on the workers.
+Both are scanned by `TableScanExec`, a plan leaf that serializes `(table_id, schema,
+partition_count, projection, source)` and nothing else. At execution the worker installs a
+`TableSource` in the task's `SessionConfig`, the way it installs a `StageInput`, so the same plan
+bytes run on any worker, or in the driver process under `LocalStageRunner`.
+
+| | RDD table | Cached table |
+| --- | --- | --- |
+| Source kind | `RddCache { rdd_id }` | `StageOutput { shuffle_id }` |
+| Stored | Arrow IPC bytes of each partition in the worker's partition cache, by the engine's `Cache` step | The final stage's output, one map output per task, bucket 0, in the worker's shuffle store |
+| Scan | One task per partition, pinned to the holder | The same |
+| Lost partition | `TableMiss` reply; the driver recomputes the partition from the RDD lineage and stores it on a worker | `TableMiss` reply; the stored job reruns the producing task of that partition (its upstream stages rerun in full) |
+| Freed by | `deregister_table`, replacement, dropping the context | `drop_cached_table`, `deregister_table`, replacement, dropping the context |
+
+```rust
+ctx.register_rdd("events", rdd)?;
+let cached = ctx.register_cached_table("per_user", "SELECT user_id, COUNT(*) AS n FROM events GROUP BY 1").await?;
+let result = ctx.sql_distributed("SELECT n, COUNT(*) FROM per_user GROUP BY n").await?;
+println!("{:?}", ctx.table_locations("per_user")?);
+ctx.drop_cached_table("per_user").await?;
+```
+
+Placement is checked, not assumed: a scan stage of an RDD table ran exactly where
+`table_locations` says the partitions are, and the non-final stages returned no bytes to the
+driver (`tests/test_sql_tables.rs`).
+
+Lifetime and cleanup. A table is not tied to a query or a job, and no cleanup runs per job.
+Worker storage is process memory, so a worker restart loses what it held; the next scan of a lost
+partition rebuilds it. A table is released when it is dropped, replaced, deregistered, or when its
+`AtomicSqlContext` is dropped (the drop waits at most ten seconds for the holders). Release is a
+task sent to each holder (`atomic-sql::table_op`), over the same authenticated, optionally
+mTLS connection as every other task; the shuffle server gains no route. A context that dies
+without dropping leaves its tables on the workers until they restart.
+
+Limits:
+
+- One table partition per task. A task whose plan would read partitions of two tables (for
+  example a hand-built cross join of two scans) is refused with `AtomicSqlError::Unsupported`.
+  Joins hash-repartition both sides into separate stages, so SQL does not hit this. `UNION ALL`
+  works: each task reads one side.
+- `register_rdd` computes the RDD on the driver, one partition at a time, to store it. The RDD
+  must compute without a shuffle stage.
+- `sql()` (the driver path) cannot read a cached table that lives on workers; it fails and names
+  `sql_distributed`.
+- RDD partitions share the worker's partition cache, an LRU of 1024 partitions. A partition it
+  evicts is recomputed on the next scan, so a table larger than the cache works but recomputes.
+- Table scans do not push filters or limits down.
+- The Python and JavaScript bindings do not expose these calls yet.
+
+### Object stores
+
+`register_object_store(scheme_url, ObjectStoreSpec)` registers `s3://bucket` on the driver's
+session, and records its spec so every stage plan carries it. Plan bytes are a `StageBlob`
+(`distributed/blob.rs`, prost, opaque to the rkyv layer):
+
+```text
+StageBlob { stores: [StoreSpec { url, kind, region?, endpoint?, allow_http, virtual_hosted_style, root? }],
+            tables: [TableRef { table_id, source, source_id }],
+            plan:   datafusion-proto bytes }
+```
+
+A worker decodes the blob first, builds each store in its own process, registers it with the
+task's `RuntimeEnv`, and only then decodes the plan, so `s3://` URLs in `DataSourceExec` resolve.
+It also refuses a plan that scans a table its blob does not declare. Bytes without the blob magic
+decode as a bare plan.
+
+The spec has no credential field. `AmazonS3Builder::from_env()` supplies `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, web identity and instance profile credentials in
+every process that builds the store. A test plants a canary credential in the environment and
+asserts it appears in no plan bytes, spec or debug output. Unknown schemes fail with
+`ObjectStoreError::UnknownScheme`; a URL with a path fails with `InvalidUrl`.
+
+`ObjectStoreSpec::Local { root }` (`local://name`) exists so the worker-side path runs without
+S3. A process accepts it only when `ATOMIC_ALLOW_LOCAL_STORE_SPEC=1`; a worker without the
+variable refuses a plan that carries one (`unsupported`).
+
+Running the S3 test against MinIO:
+
+```bash
+docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minio -e MINIO_ROOT_PASSWORD=minio12345 \
+    minio/minio server /data
+# create the bucket once, for example with the mc client
+mc alias set local http://127.0.0.1:9000 minio minio12345 && mc mb local/atomic-test
+
+cargo build --release -p atomic-engine --bin integration
+ATOMIC_TEST_S3_ENDPOINT=http://127.0.0.1:9000 ATOMIC_TEST_S3_BUCKET=atomic-test \
+ATOMIC_TEST_S3_ACCESS_KEY=minio ATOMIC_TEST_S3_SECRET_KEY=minio12345 \
+ATOMIC_TEST_S3_REGION=us-east-1 \
+    cargo test --release -p atomic-engine --test test_sql_tables -- --ignored test_s3_minio
+```
+
+The test writes TPC-H-shaped Parquet files under a unique prefix of the bucket, registers them
+through `register_object_store`, and compares distributed queries with plain DataFusion. With
+the variables unset it prints what to set and passes. The S3 path has not been run against a
+live endpoint in this repository's development; the same worker code runs under the `Local`
+kind.
 
 ### Scalar UDFs by name
 
@@ -296,7 +411,8 @@ handler in `distributed/`.
 | `StageSplitter::split(plan)` | Returns a `StagedQuery` of `Stage`s in dependency order. Fails with `SplitError::Unsupported { node, .. }` instead of returning a plan it cannot show to be equivalent. |
 | `StageWriterExec` | Stage root. Writes each task's rows as Arrow IPC blobs, one per output bucket (hash, passthrough, single). |
 | `StageReaderExec` | Stage leaf. Reads one bucket of an upstream stage through a `StageInput` found in the task's `SessionConfig`, so a serialized plan runs anywhere. |
-| `AtomicPhysicalCodec` | `PhysicalExtensionCodec` for both nodes. `encode_plan` and `decode_plan` produce opaque `datafusion-proto` bytes. |
+| `TableScanExec` | Stage leaf. Scans partition `i` of an RDD or cached table through a `TableSource` in the task's `SessionConfig`. |
+| `AtomicPhysicalCodec` | `PhysicalExtensionCodec` for the stage nodes and `TableScanExec`. `encode_plan` and `decode_plan` produce opaque `datafusion-proto` bytes. |
 | `LocalStageRunner` | Runs a `StagedQuery` in process. It encodes and decodes every stage plan before each task. |
 | `configure_session` / `plan_for_stages` | Disable dynamic filter pushdown and file-stream work stealing, which share state between partitions. |
 

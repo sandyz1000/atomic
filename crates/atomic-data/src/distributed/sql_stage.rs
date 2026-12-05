@@ -93,6 +93,9 @@ pub enum SqlFailureKind {
     Input,
     /// The driver closed the connection, so the task stopped early.
     Cancelled,
+    /// A table partition the task scans is not in this worker's store. The message is a
+    /// [`TableMiss`] line; the scheduler rebuilds the partition and retries the task.
+    TableMiss,
 }
 
 impl SqlFailureKind {
@@ -106,6 +109,7 @@ impl SqlFailureKind {
             Self::RowLimit => "row_limit",
             Self::Input => "input",
             Self::Cancelled => "cancelled",
+            Self::TableMiss => "table_miss",
         }
     }
 
@@ -119,6 +123,7 @@ impl SqlFailureKind {
             Self::RowLimit,
             Self::Input,
             Self::Cancelled,
+            Self::TableMiss,
         ]
         .into_iter()
         .find(|kind| kind.tag() == tag)
@@ -163,10 +168,90 @@ impl SqlFailure {
     }
 }
 
+/// Where a persisted table partition lives on a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableStore {
+    /// An RDD partition in the worker's partition cache, keyed `(rdd_id, partition)`.
+    Cache,
+    /// A query-result partition in the worker's shuffle store, keyed `(shuffle_id, partition, 0)`.
+    Output,
+}
+
+impl TableStore {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Cache => "cache",
+            Self::Output => "output",
+        }
+    }
+
+    fn from_tag(tag: &str) -> Option<Self> {
+        [Self::Cache, Self::Output]
+            .into_iter()
+            .find(|store| store.tag() == tag)
+    }
+}
+
+/// One table partition a scan needed and the worker did not hold.
+///
+/// It is the message of a [`SqlFailureKind::TableMiss`] failure, so the scheduler learns which
+/// partition to rebuild from the failed result alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableMiss {
+    pub store: TableStore,
+    pub id: usize,
+    pub partition: usize,
+}
+
+impl TableMiss {
+    const MARKER: &'static str = "table-miss";
+
+    /// The failure a worker reports for this miss.
+    pub fn into_failure(self) -> SqlFailure {
+        SqlFailure::new(
+            SqlFailureKind::TableMiss,
+            format!(
+                "{} store={} id={} partition={}",
+                Self::MARKER,
+                self.store.tag(),
+                self.id,
+                self.partition
+            ),
+        )
+    }
+
+    /// Recover the miss from a failure message, however much context wraps it.
+    pub fn find_in(text: &str) -> Option<Self> {
+        let rest = &text[text.find(Self::MARKER)? + Self::MARKER.len()..];
+        let mut fields = rest.split_whitespace();
+        let store = TableStore::from_tag(fields.next()?.strip_prefix("store=")?)?;
+        let id = fields.next()?.strip_prefix("id=")?.parse().ok()?;
+        let partition = fields.next()?.strip_prefix("partition=")?.parse().ok()?;
+        Some(Self {
+            store,
+            id,
+            partition,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::distributed::{TaskEnvelope, WireDecode};
+
+    #[test]
+    fn table_miss_roundtrip() {
+        let miss = TableMiss {
+            store: TableStore::Output,
+            id: 41,
+            partition: 3,
+        };
+        let line = miss.into_failure().to_line();
+        let failure = SqlFailure::find_in(&format!("stage 2: {line}")).unwrap();
+        assert_eq!(failure.kind, SqlFailureKind::TableMiss);
+        assert_eq!(TableMiss::find_in(&failure.message), Some(miss));
+    }
 
     fn payload() -> SqlStagePayload {
         SqlStagePayload {

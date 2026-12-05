@@ -39,7 +39,7 @@ use std::sync::Arc;
 pub use crate::distributed::{
     ActiveShuffleStage, AllocatorError, AllocatorResult, RegisterRequest, ResourceProfile, SqlJob,
     SqlJobObserver, SqlJobOutput, SqlJobStage, SqlStageEvent, SqlStageStats, StaticAllocator,
-    WorkerAllocator, start_register_server,
+    TableHolder, TablePin, TableRecovery, WorkerAllocator, start_register_server,
 };
 pub use crate::job::PipelineJobData;
 pub use crate::{

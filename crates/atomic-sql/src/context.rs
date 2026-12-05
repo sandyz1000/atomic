@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use atomic_compute::context::Context;
 use atomic_compute::rdd::TypedRdd;
@@ -11,13 +12,21 @@ use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionConfig};
+use parking_lot::Mutex;
 
 use crate::conf::{AtomicSqlConfig, QueryLimits};
 use crate::dataframe::DataFrame;
-use crate::distributed::{self, DistributedQuery};
+use crate::distributed::{self, DistributedQuery, JobExtras, Placement};
 use crate::errors::{AtomicSqlError, Result};
+use crate::object_stores::{ObjectStoreSpec, StoreSpec};
 use crate::rdd_table::RddTableProvider;
-use crate::stages::{StageSplitter, plan_for_stages_with};
+use crate::stages::{
+    LocalStageRunner, OutputPartitioning, StageSplitter, TableSourceHandle, plan_for_dataframe,
+    plan_for_stages_with,
+};
+use crate::tables::{
+    CachedTable, RegisteredTable, TableData, TableEntry, TableLocation, TableRegistry,
+};
 use crate::udf_registry::register_scalar_udfs;
 
 /// Infer a schema from the first non-empty batch in a flat list.
@@ -61,6 +70,10 @@ pub struct AtomicSqlContext {
     session: SessionContext,
     /// Optional atomic-compute context for parallel RDD-backed execution.
     sc: Option<Arc<Context>>,
+    /// RDD tables and cached tables registered through this context.
+    tables: Arc<TableRegistry>,
+    /// Object stores registered through this context; their specs travel with every stage.
+    stores: Mutex<Vec<StoreSpec>>,
 }
 
 /// Data source format for [`AtomicSqlContext::read`].
@@ -132,6 +145,20 @@ fn rebounded_session(session: &SessionContext, limits: &QueryLimits) -> Result<S
     Ok(SessionContext::new_with_state(state))
 }
 
+/// A session over the same catalog and functions as `session` whose memory pool and spill
+/// directory follow `limits`, with `stores` registered on its new runtime environment.
+fn rebounded_session_with_stores(
+    session: &SessionContext,
+    limits: &QueryLimits,
+    stores: &[StoreSpec],
+) -> Result<SessionContext> {
+    let rebounded = rebounded_session(session, limits)?;
+    for store in stores {
+        store.register(&rebounded.runtime_env())?;
+    }
+    Ok(rebounded)
+}
+
 /// Options that accept queries only: DDL (`CREATE EXTERNAL TABLE`, `DROP`), DML (`INSERT`,
 /// `COPY ... TO`) and session statements (`SET`, transactions) are rejected before anything
 /// executes. Use them for SQL that comes from an untrusted caller.
@@ -187,7 +214,23 @@ impl AtomicSqlContext {
         if let Err(error) = register_scalar_udfs(&session) {
             log::warn!("scalar UDF registry is inconsistent: {error}");
         }
-        Self { session, sc }
+        Self::assemble(session, sc)
+    }
+
+    /// Attach the table registry, which is also the session's in-process table source.
+    fn assemble(session: SessionContext, sc: Option<Arc<Context>>) -> Self {
+        let tables = Arc::new(TableRegistry::new(sc.clone()));
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_extension(Arc::new(TableSourceHandle(Arc::clone(&tables) as _)));
+        Self {
+            session,
+            sc,
+            tables,
+            stores: Mutex::new(Vec::new()),
+        }
     }
 
     /// Start a builder that combines configuration, a compute context and query limits.
@@ -229,7 +272,7 @@ impl AtomicSqlContext {
     /// rules and physical planner. Prefer the other constructors unless you
     /// need to customize the `SessionState`.
     pub fn from_session(session: SessionContext, sc: Option<Arc<Context>>) -> Self {
-        Self { session, sc }
+        Self::assemble(session, sc)
     }
 
     /// Create a context backed by an atomic-compute [`Context`] for parallel execution.
@@ -259,11 +302,16 @@ impl AtomicSqlContext {
 
     /// Register a [`TypedRdd<RecordBatch>`] as a SQL table.
     ///
-    /// Each RDD partition becomes one DataFusion partition. When a query runs,
-    /// atomic-compute materializes each partition in parallel (via the scheduler
-    /// passed to [`with_compute`]) before DataFusion applies SQL operators.
+    /// Each RDD partition becomes one DataFusion partition. With a distributed compute context
+    /// the partitions are stored on the workers now, one per worker cache, and a table scan in
+    /// [`sql_distributed`](Self::sql_distributed) runs as one task per partition on the worker
+    /// that holds it. A partition a worker later loses is recomputed from the RDD and stored
+    /// again. Without workers the partitions are read through the RDD in this process.
     ///
-    /// Requires this context to have been created with [`with_compute`].
+    /// [`sql`](Self::sql) still scans the table through the driver, as before.
+    ///
+    /// The RDD is materialized on the driver partition by partition to be stored, so it must
+    /// compute without a shuffle stage. Requires a context created with [`with_compute`].
     ///
     /// # Example
     ///
@@ -278,9 +326,23 @@ impl AtomicSqlContext {
     /// # }
     /// ```
     pub fn register_rdd(&self, name: &str, rdd: TypedRdd<RecordBatch>) -> Result<()> {
+        let (entry, previous) = self.tables.register_rdd(name, rdd.into_rdd())?;
+        self.install_table(&entry, previous.is_some())?;
+        if let Some(previous) = previous {
+            self.tables.release_blocking(&previous);
+        }
+        Ok(())
+    }
+
+    /// Register a [`TypedRdd<RecordBatch>`] as a table that only the driver scans.
+    ///
+    /// The RDD stays in driver memory, so [`sql_distributed`](Self::sql_distributed) refuses
+    /// queries over it with [`AtomicSqlError::DriverOnly`]. Use [`register_rdd`](Self::register_rdd)
+    /// to scan on the workers.
+    pub fn register_rdd_on_driver(&self, name: &str, rdd: TypedRdd<RecordBatch>) -> Result<()> {
         let sc = self.sc.as_ref().ok_or_else(|| {
             AtomicSqlError::Internal(
-                "register_rdd requires AtomicSqlContext::with_compute(sc)".into(),
+                "register_rdd_on_driver requires AtomicSqlContext::with_compute(sc)".into(),
             )
         })?;
 
@@ -302,6 +364,207 @@ impl AtomicSqlContext {
         Ok(())
     }
 
+    /// Run `query` as stages and keep its result as a table named `name`.
+    ///
+    /// With workers, the final stage stores each task's output on the worker that ran it and
+    /// returns nothing to the driver; the table then scans one task per stored partition, pinned
+    /// to its holder. A lost partition is recomputed by rerunning its producing task from the
+    /// stored plan. Without workers the result is kept in memory.
+    ///
+    /// The table lives until [`drop_cached_table`](Self::drop_cached_table),
+    /// [`deregister_table`](Self::deregister_table) or the end of this context, whichever comes
+    /// first; none of them is tied to a query or job. Worker storage is process memory, so a
+    /// restarted worker has lost its partitions until they are recomputed.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`sql_distributed`](Self::sql_distributed), and
+    /// [`AtomicSqlError::NotAllowed`] for anything but a query.
+    pub async fn register_cached_table(&self, name: &str, query: &str) -> Result<CachedTable> {
+        let plan = plan_for_stages_with(&self.session, query, read_only_options()).await?;
+        self.register_cached_plan(name, plan).await
+    }
+
+    /// [`register_cached_table`](Self::register_cached_table) for a [`DataFrame`].
+    pub async fn register_cached_dataframe(
+        &self,
+        name: &str,
+        df: DataFrame,
+    ) -> Result<CachedTable> {
+        let plan = plan_for_dataframe(df.into_inner()).await?;
+        self.register_cached_plan(name, plan).await
+    }
+
+    async fn register_cached_plan(
+        &self,
+        name: &str,
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> Result<CachedTable> {
+        let limits = self.limits();
+        let schema = plan.schema();
+        let id = self.tables.next_id();
+        let entry;
+        let mut stages = Vec::new();
+        let placement;
+        let plan_text;
+        match self.sc.as_ref().filter(|sc| sc.is_distributed()) {
+            Some(sc) => {
+                distributed::ensure_no_driver_scan(&plan)?;
+                let staged = StageSplitter::default()
+                    .with_final_output(OutputPartitioning::Single)
+                    .split_plan(plan)?;
+                plan_text = staged.to_string();
+                let extras = JobExtras {
+                    stores: self.stores.lock().clone(),
+                    recovery: self.tables.recovery(),
+                    persist_final: true,
+                };
+                let job =
+                    distributed::build_job_with(&staged, &limits, || sc.new_shuffle_id(), &extras)?;
+                let final_stage = job
+                    .stages
+                    .iter()
+                    .find(|stage| stage.stage_id == job.final_stage)
+                    .ok_or_else(|| AtomicSqlError::Internal("job has no final stage".into()))?;
+                let (shuffle_id, partitions) = (final_stage.shuffle_id, final_stage.task_count);
+                let output = sc
+                    .run_sql_job(job.clone())
+                    .await
+                    .map_err(|e| distributed::map_compute_error(e, &limits))?;
+                stages = output.stats;
+                placement = Placement::Workers;
+                let mut producer = job;
+                producer.recovery = None;
+                entry = TableEntry {
+                    id,
+                    name: name.to_string(),
+                    schema: Arc::clone(&schema),
+                    partitions,
+                    kind: crate::stages::TableSourceKind::StageOutput { shuffle_id },
+                    data: TableData::Cached {
+                        producer: Some(producer),
+                        local: None,
+                    },
+                };
+            }
+            None => {
+                distributed::ensure_no_driver_scan(&plan)?;
+                let staged = StageSplitter::split(plan)?;
+                plan_text = staged.to_string();
+                let partitions = LocalStageRunner::new(&self.session)
+                    .run_partitions(&staged)
+                    .await
+                    .map_err(distributed::map_run_error)?;
+                placement = Placement::Driver;
+                entry = TableEntry {
+                    id,
+                    name: name.to_string(),
+                    schema: Arc::clone(&schema),
+                    partitions: partitions.len().max(1),
+                    // Not a store key: nothing outside this process reads it.
+                    kind: crate::stages::TableSourceKind::StageOutput {
+                        shuffle_id: usize::MAX - id as usize,
+                    },
+                    data: TableData::Cached {
+                        producer: None,
+                        local: Some(partitions),
+                    },
+                };
+            }
+        }
+        let partitions = entry.partitions;
+        let (entry, previous) = self.tables.insert(entry);
+        self.install_table(&entry, previous.is_some())?;
+        if let Some(previous) = previous {
+            self.tables.release(&previous).await;
+        }
+        Ok(CachedTable {
+            name: name.to_string(),
+            partitions,
+            placement,
+            stages,
+            plan: plan_text,
+        })
+    }
+
+    /// Remove the cached table `name` from the catalog and free its partitions on the workers.
+    ///
+    /// # Errors
+    ///
+    /// [`AtomicSqlError::TableNotFound`] when `name` is not a cached table of this context.
+    pub async fn drop_cached_table(&self, name: &str) -> Result<()> {
+        match self.tables.by_name(name) {
+            Some(entry) if matches!(entry.data, TableData::Cached { .. }) => {}
+            _ => return Err(AtomicSqlError::TableNotFound(name.to_string())),
+        }
+        let Some(entry) = self.tables.remove(name) else {
+            return Err(AtomicSqlError::TableNotFound(name.to_string()));
+        };
+        self.session.deregister_table(name)?;
+        self.tables.release(&entry).await;
+        Ok(())
+    }
+
+    /// The worker that holds each partition of the RDD or cached table `name`, `None` for a
+    /// partition with no live holder. Empty for a table kept in this process.
+    ///
+    /// # Errors
+    ///
+    /// [`AtomicSqlError::TableNotFound`] when `name` was not registered through this context's
+    /// [`register_rdd`](Self::register_rdd) or [`register_cached_table`](Self::register_cached_table).
+    pub fn table_locations(&self, name: &str) -> Result<Vec<Option<TableLocation>>> {
+        let entry = self
+            .tables
+            .by_name(name)
+            .ok_or_else(|| AtomicSqlError::TableNotFound(name.to_string()))?;
+        Ok(self.tables.locations(&entry))
+    }
+
+    /// Register the object store at `scheme_url` (for example `s3://bucket`) for this context
+    /// and for every worker that runs its queries.
+    ///
+    /// After this, `register_parquet("t", "s3://bucket/path/", ..)` lists and reads through the
+    /// store on the driver, and a distributed scan of `t` reads through the store on the
+    /// workers. The spec holds no credentials: the driver and each worker build the store from
+    /// their own environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, a web identity
+    /// file, an instance profile, ...), so a worker must be started with the credentials it
+    /// needs.
+    ///
+    /// # Errors
+    ///
+    /// [`AtomicSqlError::ObjectStore`] for an unknown scheme, a URL that is not `scheme://bucket`,
+    /// or a store that cannot be built.
+    pub fn register_object_store(&self, scheme_url: &str, spec: ObjectStoreSpec) -> Result<()> {
+        let store = StoreSpec::new(scheme_url, spec)?;
+        store.register(&self.session.runtime_env())?;
+        let mut stores = self.stores.lock();
+        stores.retain(|known| known.url() != store.url());
+        stores.push(store);
+        Ok(())
+    }
+
+    /// Put `entry` in the catalog, replacing the table it replaces. A name held by a table this
+    /// registry does not own stays an error, as for every other `register_*`.
+    fn install_table(&self, entry: &Arc<TableEntry>, replaces: bool) -> Result<()> {
+        if replaces {
+            self.session.deregister_table(&entry.name)?;
+        }
+        let provider = Arc::new(RegisteredTable::new(Arc::clone(entry)));
+        if let Err(error) = self.session.register_table(&entry.name, provider) {
+            self.tables.remove(&entry.name);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    fn job_extras(&self) -> JobExtras {
+        JobExtras {
+            stores: self.stores.lock().clone(),
+            recovery: self.tables.recovery(),
+            persist_final: false,
+        }
+    }
+
     /// Parse and execute a SQL query, returning a lazy [`DataFrame`].
     pub async fn sql(&self, query: &str) -> Result<DataFrame> {
         let df = self.session.sql(query).await?;
@@ -319,11 +582,16 @@ impl AtomicSqlContext {
     /// Without a distributed compute context the staged plan runs in this process
     /// (`Placement::Driver`).
     ///
+    /// Tables from [`register_rdd`](Self::register_rdd) and
+    /// [`register_cached_table`](Self::register_cached_table) are scanned on the workers that
+    /// hold their partitions. Each task of a stage may scan at most one table partition.
+    ///
     /// # Errors
     ///
-    /// [`AtomicSqlError::DriverOnly`] when the query reads an RDD-backed table (use [`sql`](Self::sql),
-    /// which runs on the driver); [`AtomicSqlError::Unsupported`] or [`AtomicSqlError::Split`] when
-    /// a plan node cannot be serialized or split; typed limit, timeout and stage errors otherwise.
+    /// [`AtomicSqlError::DriverOnly`] when the query scans an RDD through a driver-only provider
+    /// ([`register_rdd_on_driver`](Self::register_rdd_on_driver));
+    /// [`AtomicSqlError::Unsupported`] or [`AtomicSqlError::Split`] when a plan node cannot be
+    /// serialized or split; typed limit, timeout and stage errors otherwise.
     pub async fn sql_distributed(&self, query: &str) -> Result<DistributedQuery> {
         self.sql_distributed_with(query, &self.limits(), SQLOptions::new())
             .await
@@ -341,11 +609,20 @@ impl AtomicSqlContext {
         limits: &QueryLimits,
         options: SQLOptions,
     ) -> Result<DistributedQuery> {
+        let extras = self.job_extras();
         if self.limits() == *limits {
-            return distributed::run(&self.session, self.sc.as_ref(), query, limits, options).await;
+            return distributed::run(
+                &self.session,
+                self.sc.as_ref(),
+                query,
+                limits,
+                options,
+                &extras,
+            )
+            .await;
         }
-        let session = rebounded_session(&self.session, limits)?;
-        distributed::run(&session, self.sc.as_ref(), query, limits, options).await
+        let session = rebounded_session_with_stores(&self.session, limits, &extras.stores)?;
+        distributed::run(&session, self.sc.as_ref(), query, limits, options, &extras).await
     }
 
     fn limits(&self) -> QueryLimits {
@@ -465,9 +742,13 @@ impl AtomicSqlContext {
         }
     }
 
-    /// Remove a previously registered table.
+    /// Remove a previously registered table. An RDD or cached table also frees its partitions
+    /// on the workers.
     pub fn deregister_table(&self, name: &str) -> Result<()> {
         self.session.deregister_table(name)?;
+        if let Some(entry) = self.tables.remove(name) {
+            self.tables.release_blocking(&entry);
+        }
         Ok(())
     }
 
@@ -573,6 +854,31 @@ impl AtomicSqlContext {
     /// Access the inner DataFusion [`SessionContext`] for advanced use-cases.
     pub fn inner(&self) -> &SessionContext {
         &self.session
+    }
+}
+
+/// Worker storage is not tied to a job, so the context frees it when it ends. A worker that is
+/// gone has already lost its partitions, so the wait is bounded.
+impl Drop for AtomicSqlContext {
+    fn drop(&mut self) {
+        let entries: Vec<_> = self
+            .tables
+            .all()
+            .into_iter()
+            .filter(|entry| entry.on_workers())
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let tables = Arc::clone(&self.tables);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for entry in entries {
+                tables.release_blocking(&entry);
+            }
+            let _ = done.send(());
+        });
+        let _ = finished.recv_timeout(Duration::from_secs(10));
     }
 }
 

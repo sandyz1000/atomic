@@ -3,6 +3,7 @@ use std::time::Duration;
 use datafusion::error::DataFusionError;
 use thiserror::Error;
 
+use crate::object_stores::ObjectStoreError;
 use crate::stages::SplitError;
 
 #[derive(Debug, Error)]
@@ -46,6 +47,10 @@ pub enum AtomicSqlError {
     /// The query reads data that exists only in driver memory, so it cannot run on workers.
     #[error("{0}")]
     DriverOnly(String),
+
+    /// An object store spec was refused or its store could not be built.
+    #[error(transparent)]
+    ObjectStore(#[from] ObjectStoreError),
 
     /// A stage holds something a worker will not or cannot run.
     #[error("unsupported in distributed SQL: {0}")]
@@ -142,6 +147,10 @@ impl AtomicSqlError {
             Self::Timeout(_) => SqlErrorKind::Timeout,
             Self::DriverOnly(_) => SqlErrorKind::DriverOnly,
             Self::Unsupported(_) | Self::Split(_) => SqlErrorKind::Unsupported,
+            Self::ObjectStore(
+                ObjectStoreError::UnknownScheme { .. } | ObjectStoreError::LocalNotAllowed,
+            ) => SqlErrorKind::Unsupported,
+            Self::ObjectStore(_) => SqlErrorKind::Other,
             Self::NotAllowed(_) => SqlErrorKind::NotAllowed,
             Self::Cancelled(_) => SqlErrorKind::Cancelled,
             Self::Stage { .. } => SqlErrorKind::Stage,

@@ -449,6 +449,15 @@ impl Context {
         Ok(scheduler.run_sql_job(job).await?)
     }
 
+    /// The scheduler that dispatches to workers, or `None` on a local context. SQL tables use
+    /// it to store, locate and release table partitions on the workers.
+    pub fn distributed_scheduler(&self) -> Option<Arc<atomic_scheduler::DistributedScheduler>> {
+        match &self.scheduler {
+            Schedulers::Distributed(scheduler) => Some(Arc::clone(scheduler)),
+            Schedulers::Local(_) => None,
+        }
+    }
+
     /// Report the stages of every SQL job on this context to `observer`; a no-op on a local
     /// context. See [`SqlJobObserver`](atomic_scheduler::SqlJobObserver).
     pub fn set_sql_observer(&self, observer: atomic_scheduler::SqlJobObserver) {

@@ -159,6 +159,15 @@ export AWS_DEFAULT_REGION=us-east-1
 # Or use an IAM instance role — no env vars needed
 ```
 
+Credentials are read from the environment of each process that touches S3: the driver and
+every worker. A worker never receives a credential from the driver. For SQL, a plan carries
+only the endpoint, region and bucket name of a store registered with
+`AtomicSqlContext::register_object_store`; the worker builds the store with the credentials it was
+started with, which can be keys, a web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`,
+`AWS_ROLE_ARN`) or an instance or pod IAM role. Start every worker with credentials that can read
+the buckets the queries use, or the scan fails on that worker with a stage error. This
+repository has not tested web identity or instance-role credentials; the S3 client reads them.
+
 Then use `s3://` URIs in your jobs:
 
 ```python

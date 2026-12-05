@@ -131,21 +131,18 @@ async fn test_scan_groups() {
 async fn test_rdd_driver_only() {
     let sc = Context::local().expect("local context");
     let ctx = AtomicSqlContext::with_compute(Arc::clone(&sc));
-    ctx.register_rdd("events", sc.parallelize_typed(vec![batch(0)], 1))
+    ctx.register_rdd_on_driver("events", sc.parallelize_typed(vec![batch(0)], 1))
         .expect("register rdd");
 
     let error = ctx
         .sql_distributed("SELECT k, SUM(v) FROM events GROUP BY k")
         .await
-        .expect_err("RDD tables run on the driver");
+        .expect_err("a driver-only RDD table cannot run on workers");
 
     match error {
         AtomicSqlError::DriverOnly(message) => {
-            assert!(
-                message.contains("RDD-backed tables run on the driver"),
-                "{message}"
-            );
-            assert!(message.contains("distributed SQL reads files"), "{message}");
+            assert!(message.contains("driver-only table provider"), "{message}");
+            assert!(message.contains("register_rdd"), "{message}");
         }
         other => panic!("expected DriverOnly, got {other}"),
     }
@@ -158,6 +155,24 @@ async fn test_rdd_driver_only() {
         .await
         .expect("collect");
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
+}
+
+#[tokio::test]
+async fn test_rdd_staged() {
+    let sc = Context::local().expect("local context");
+    let ctx = AtomicSqlContext::with_compute(Arc::clone(&sc));
+    ctx.register_rdd("events", sc.parallelize_typed(vec![batch(0), batch(1)], 2))
+        .expect("register rdd");
+
+    let result = ctx
+        .sql_distributed("SELECT k, SUM(v) FROM events GROUP BY k")
+        .await
+        .expect("an RDD table is a staged scan");
+
+    assert_eq!(result.placement, Placement::Driver);
+    assert_eq!(result.num_rows(), 6);
+    assert!(result.plan.contains("TableScanExec"), "{}", result.plan);
+    assert!(result.plan.contains("Stage 1: tasks=2"), "{}", result.plan);
 }
 
 #[tokio::test]

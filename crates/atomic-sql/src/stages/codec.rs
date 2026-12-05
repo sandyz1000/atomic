@@ -22,6 +22,7 @@ use datafusion_proto::protobuf::{self, PhysicalPlanNode};
 use prost::Message;
 
 use super::reader::StageReaderExec;
+use super::table_scan::{KIND_TABLE_SCAN, TableScanExec};
 use super::writer::{IpcCompression, OutputPartitioning, StageWriterExec};
 use crate::udf_registry::{UdfError, lookup_scalar_udf};
 
@@ -101,6 +102,9 @@ fn internal(message: impl Into<String>) -> DataFusionError {
 
 impl PhysicalExtensionCodec for AtomicPhysicalCodec {
     fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
+        if let Some(scan) = node.downcast_ref::<TableScanExec>() {
+            return scan.encode_node(buf);
+        }
         let converter = DefaultPhysicalProtoConverter {};
         let message = if let Some(writer) = node.downcast_ref::<StageWriterExec>() {
             let (output_kind, buckets, partitioning) = match writer.output() {
@@ -159,6 +163,9 @@ impl PhysicalExtensionCodec for AtomicPhysicalCodec {
         context: &TaskContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let message = match StageNodeProto::decode(buf) {
+            Ok(m) if m.kind == KIND_TABLE_SCAN => {
+                return Ok(Arc::new(TableScanExec::decode_node(buf)?));
+            }
             Ok(m) if m.kind == KIND_WRITER || m.kind == KIND_READER => m,
             _ => return self.inner.try_decode(buf, inputs, context),
         };

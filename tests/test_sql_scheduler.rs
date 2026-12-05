@@ -8,10 +8,14 @@ use std::time::{Duration, Instant};
 
 use atomic_data::distributed::{
     FetchFailedInfo, ResultStatus, SQL_STAGE_KEY, SqlFailure, SqlFailureKind, SqlStagePayload,
-    SqlTaskLimits, TaskEnvelope, TaskResultEnvelope, TransportFrameKind, WireDecode, WireEncode,
-    WorkerCapabilities, max_frame_len, read_transport_frame, try_encode_transport_frame,
+    SqlTaskLimits, TableMiss, TableStore, TaskEnvelope, TaskResultEnvelope, TransportFrameKind,
+    WireDecode, WireEncode, WorkerCapabilities, max_frame_len, read_transport_frame,
+    try_encode_transport_frame,
 };
-use atomic_scheduler::{DistributedScheduler, SchedulerError, SqlJob, SqlJobOutput, SqlJobStage};
+use atomic_scheduler::{
+    DistributedScheduler, LibResult, SchedulerError, SqlJob, SqlJobOutput, SqlJobStage, TablePin,
+    TableRecovery,
+};
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -163,6 +167,8 @@ fn stage(id: u32, tasks: usize, inputs: &[u32]) -> SqlJobStage {
         task_count: tasks,
         plan_bytes: vec![id as u8],
         input_stage_ids: inputs.to_vec(),
+        pins: Vec::new(),
+        persist: false,
     }
 }
 
@@ -173,6 +179,8 @@ fn chain() -> SqlJob {
         final_stage: 3,
         limits: SqlTaskLimits::default(),
         timeout: None,
+        recovery: None,
+        final_tasks: None,
     }
 }
 
@@ -506,4 +514,193 @@ async fn test_invalid_job() {
     let error = run(&scheduler, job).await.expect_err("unknown input");
 
     assert!(matches!(error, SchedulerError::JobAborted(_)), "{error}");
+}
+
+/// A recovery that records what it was asked to rebuild and, as a rebuilt partition does,
+/// registers `holder` as the new holder of the RDD cache partition.
+struct Rebuilds {
+    scheduler: Arc<DistributedScheduler>,
+    holder: SocketAddrV4,
+    asked: Mutex<Vec<TablePin>>,
+}
+
+impl std::fmt::Debug for Rebuilds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rebuilds")
+    }
+}
+
+impl TableRecovery for Rebuilds {
+    fn recover<'a>(
+        &'a self,
+        miss: TablePin,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LibResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.asked.lock().push(miss);
+            self.scheduler
+                .register_cache_locs(&[(miss.id, miss.partition)], self.holder);
+            Ok(())
+        })
+    }
+}
+
+fn scan_pin(partition: usize) -> Option<TablePin> {
+    Some(TablePin {
+        store: TableStore::Cache,
+        id: 5,
+        partition,
+    })
+}
+
+/// One final stage of `tasks` scan tasks, task `t` pinned to partition `t` of cache 5.
+fn scan_job(tasks: usize) -> SqlJob {
+    let mut stage = stage(1, tasks, &[]);
+    stage.pins = (0..tasks).map(scan_pin).collect();
+    SqlJob {
+        stages: vec![stage],
+        final_stage: 1,
+        limits: SqlTaskLimits::default(),
+        timeout: None,
+        recovery: None,
+        final_tasks: None,
+    }
+}
+
+#[tokio::test]
+async fn test_pinned_scan() {
+    let (a, b) = (
+        Scripted::spawn(healthy).await,
+        Scripted::spawn(healthy).await,
+    );
+    let scheduler = scheduler(&[&a, &b]);
+    scheduler.register_cache_locs(&[(5, 0)], b.addr);
+    scheduler.register_cache_locs(&[(5, 1)], a.addr);
+    scheduler.register_cache_locs(&[(5, 2)], b.addr);
+
+    run(&scheduler, scan_job(3)).await.expect("job");
+
+    assert_eq!(*a.received.lock(), vec![(1, 1)]);
+    let mut on_b = b.received.lock().clone();
+    on_b.sort_unstable();
+    assert_eq!(on_b, vec![(1, 0), (1, 2)]);
+}
+
+#[tokio::test]
+async fn test_miss_recovers() {
+    let miss = TableMiss {
+        store: TableStore::Cache,
+        id: 5,
+        partition: 0,
+    };
+    // `a` holds partition 0 but lost it; `b` serves it once it is rebuilt there.
+    let a = Scripted::spawn(move |task, payload, seen| {
+        if seen == 0 {
+            failed(
+                task,
+                ResultStatus::FatalFailure,
+                miss.into_failure().to_line(),
+            )
+        } else {
+            healthy(task, payload, seen)
+        }
+    })
+    .await;
+    let b = Scripted::spawn(healthy).await;
+    let scheduler = scheduler(&[&a, &b]);
+    scheduler.register_cache_locs(&[(5, 0)], a.addr);
+    let recovery = Arc::new(Rebuilds {
+        scheduler: Arc::clone(&scheduler),
+        holder: b.addr,
+        asked: Mutex::new(Vec::new()),
+    });
+    let mut job = scan_job(1);
+    job.recovery = Some(recovery.clone());
+
+    let output = run(&scheduler, job).await.expect("job");
+
+    assert_eq!(*recovery.asked.lock(), vec![scan_pin(0).expect("pin")]);
+    assert_eq!(
+        output.stats[0].dispatched, 2,
+        "the scan is dispatched again"
+    );
+    assert_eq!(
+        *a.received.lock(),
+        vec![(1, 0)],
+        "the stale holder is not asked twice"
+    );
+    assert_eq!(
+        *b.received.lock(),
+        vec![(1, 0)],
+        "the retry runs on the rebuilt holder"
+    );
+}
+
+#[tokio::test]
+async fn test_miss_unrecovered() {
+    let miss = TableMiss {
+        store: TableStore::Cache,
+        id: 5,
+        partition: 0,
+    };
+    let a = Scripted::spawn(move |task, _, _| {
+        failed(
+            task,
+            ResultStatus::FatalFailure,
+            miss.into_failure().to_line(),
+        )
+    })
+    .await;
+    let scheduler = scheduler(&[&a]);
+    scheduler.register_cache_locs(&[(5, 0)], a.addr);
+
+    let error = run(&scheduler, scan_job(1)).await.expect_err("no recovery");
+
+    assert!(
+        matches!(&error, SchedulerError::TaskFailed(m) if m.contains("no recovery")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_persisted_final() {
+    let worker = Scripted::spawn(|task, payload, _| {
+        assert_eq!(
+            payload.output_shuffle_id,
+            Some(101),
+            "a persisted stage stores its output"
+        );
+        ok(task, "w", Vec::new(), Some(uri(1, task.partition_id, 0)))
+    })
+    .await;
+    let scheduler = scheduler(&[&worker]);
+    let mut job = scan_job(2);
+    job.stages[0].pins = Vec::new();
+    job.stages[0].persist = true;
+
+    let output = run(&scheduler, job).await.expect("job");
+
+    assert!(output.results.iter().all(Vec::is_empty), "no rows return");
+    let holders = scheduler.table_holders(101);
+    assert_eq!(holders.len(), 2);
+    for (task, holder) in holders.iter().enumerate() {
+        let holder = holder.as_ref().expect("holder");
+        assert_eq!(holder.endpoint, worker.addr);
+        assert_eq!(holder.server_uri, uri(1, task, 0));
+    }
+}
+
+#[tokio::test]
+async fn test_final_tasks() {
+    let worker = Scripted::spawn(healthy).await;
+    let scheduler = scheduler(&[&worker]);
+    let mut job = scan_job(4);
+    job.stages[0].pins = Vec::new();
+    job.final_tasks = Some(vec![1, 3]);
+
+    let output = run(&scheduler, job).await.expect("job");
+
+    assert_eq!(output.stats[0].dispatched, 2);
+    let mut seen = worker.received.lock().clone();
+    seen.sort_unstable();
+    assert_eq!(seen, vec![(1, 1), (1, 3)]);
 }

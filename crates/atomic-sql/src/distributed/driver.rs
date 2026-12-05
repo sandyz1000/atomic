@@ -4,21 +4,28 @@ use std::sync::Arc;
 
 use atomic_compute::context::Context;
 use atomic_compute::error::ComputeError;
+use atomic_data::distributed::TableStore;
 use atomic_data::distributed::{SqlFailureKind, SqlTaskLimits};
-use atomic_scheduler::{SchedulerError, SqlJob, SqlJobStage, SqlStageStats};
+use atomic_scheduler::{
+    SchedulerError, SqlJob, SqlJobStage, SqlStageStats, TablePin, TableRecovery,
+};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::execution::context::{SQLOptions, SessionContext};
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::union::UnionExec;
 
+use super::blob::StageBlob;
+use super::table_ops;
 use super::task::decode_result_rows;
 use crate::conf::QueryLimits;
 use crate::errors::{AtomicSqlError, Result};
+use crate::object_stores::StoreSpec;
 use crate::rdd_table::RddScanExec;
 use crate::stages::{
-    AtomicPhysicalCodec, LocalStageRunner, StageRunError, StageSplitter, StagedQuery,
-    plan_for_stages_with,
+    AtomicPhysicalCodec, LocalStageRunner, Stage, StageRunError, StageSplitter, StagedQuery,
+    TableRef, TableScanExec, TableSourceKind, plan_for_stages_with,
 };
 
 /// Where a query ran.
@@ -48,8 +55,22 @@ impl DistributedQuery {
     }
 }
 
-/// Shown when a plan reads an RDD-backed table, whose scan holds a handle to driver memory.
-const RDD_TABLE_MESSAGE: &str = "RDD-backed tables run on the driver; distributed SQL reads files";
+/// Shown when a plan holds a scan that keeps a handle to driver memory.
+const DRIVER_SCAN_MESSAGE: &str = "this plan scans an RDD through a driver-only table provider; \
+     register the RDD with register_rdd so its scan runs where the partitions are";
+
+/// What a job needs besides its stage plans.
+#[derive(Clone, Default)]
+pub struct JobExtras {
+    /// Object stores the stage plans' scans resolve through. Their specs travel in each stage's
+    /// plan blob; no credential is part of a spec.
+    pub stores: Vec<StoreSpec>,
+    /// Rebuilds a table partition a worker lost.
+    pub recovery: Option<Arc<dyn TableRecovery>>,
+    /// The final stage stores its output as a persistent table instead of returning rows. Plan
+    /// the query with [`StageSplitter::with_final_output`] set to `OutputPartitioning::Single`.
+    pub persist_final: bool,
+}
 
 pub(crate) async fn run(
     session: &SessionContext,
@@ -57,12 +78,12 @@ pub(crate) async fn run(
     query: &str,
     limits: &QueryLimits,
     options: SQLOptions,
+    extras: &JobExtras,
 ) -> Result<DistributedQuery> {
     std::hint::black_box(super::worker::registered_key());
+    std::hint::black_box(table_ops::registered_key());
     let plan = plan_for_stages_with(session, query, options).await?;
-    if reads_rdd_table(&plan)? {
-        return Err(AtomicSqlError::DriverOnly(RDD_TABLE_MESSAGE.to_string()));
-    }
+    ensure_no_driver_scan(&plan)?;
     let schema = plan.schema();
     let staged = StageSplitter::split(plan)?;
     let plan_text = staged.to_string();
@@ -79,7 +100,7 @@ pub(crate) async fn run(
         });
     };
 
-    let job = build_job(&staged, limits, || compute.new_shuffle_id())?;
+    let job = build_job_with(&staged, limits, || compute.new_shuffle_id(), extras)?;
     let output = compute
         .run_sql_job(job)
         .await
@@ -123,14 +144,21 @@ async fn run_on_driver(
         }
         None => LocalStageRunner::new(session).run(staged).await,
     };
-    outcome.map_err(|error| match error {
+    outcome.map_err(map_run_error)
+}
+
+/// The failure of an in-process staged run as the error the caller sees.
+pub(crate) fn map_run_error(error: StageRunError) -> AtomicSqlError {
+    match error {
         StageRunError::Task { source, .. } | StageRunError::Stage { source, .. } => {
             AtomicSqlError::from(source)
         }
-    })
+    }
 }
 
-fn reads_rdd_table(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
+/// Refuse a plan that holds a scan whose data lives only in driver memory. Table scans
+/// (`TableScanExec`) are not such scans: they name a table and serialize.
+pub(crate) fn ensure_no_driver_scan(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
     let mut found = false;
     plan.apply(|node| {
         if node.is::<RddScanExec>() {
@@ -139,7 +167,10 @@ fn reads_rdd_table(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
-    Ok(found)
+    if found {
+        return Err(AtomicSqlError::DriverOnly(DRIVER_SCAN_MESSAGE.to_string()));
+    }
+    Ok(())
 }
 
 /// Serialize every stage and describe the query as a scheduler job.
@@ -149,23 +180,44 @@ fn reads_rdd_table(plan: &Arc<dyn ExecutionPlan>) -> Result<bool> {
 pub fn build_job(
     staged: &StagedQuery,
     limits: &QueryLimits,
+    new_shuffle_id: impl FnMut() -> usize,
+) -> Result<SqlJob> {
+    build_job_with(staged, limits, new_shuffle_id, &JobExtras::default())
+}
+
+/// [`build_job`] with object stores, table recovery and a persisted final stage.
+///
+/// Every stage's plan bytes become a [`StageBlob`] carrying `extras.stores` and the tables the
+/// stage scans, and each task that scans a table partition is pinned to the worker holding it.
+pub fn build_job_with(
+    staged: &StagedQuery,
+    limits: &QueryLimits,
     mut new_shuffle_id: impl FnMut() -> usize,
+    extras: &JobExtras,
 ) -> Result<SqlJob> {
     let codec = AtomicPhysicalCodec::default();
     let mut stages = Vec::with_capacity(staged.stages.len());
     for stage in &staged.stages {
-        let plan_bytes = codec.encode_plan(Arc::clone(&stage.plan)).map_err(|e| {
+        let plan = codec.encode_plan(Arc::clone(&stage.plan)).map_err(|e| {
             AtomicSqlError::Unsupported(format!(
-                "stage {} cannot be sent to a worker: {e}; distributed SQL reads files",
+                "stage {} cannot be sent to a worker: {e}; distributed SQL reads files and \
+                 registered tables",
                 stage.id
             ))
         })?;
+        let blob = StageBlob {
+            stores: extras.stores.clone(),
+            tables: scanned_tables(&stage.plan)?,
+            plan,
+        };
         stages.push(SqlJobStage {
             stage_id: stage.id,
             shuffle_id: new_shuffle_id(),
             task_count: stage.task_count,
-            plan_bytes,
+            plan_bytes: blob.encode(),
             input_stage_ids: stage.input_stage_ids.clone(),
+            pins: stage_pins(stage)?,
+            persist: extras.persist_final && stage.id == staged.final_stage,
         });
     }
     Ok(SqlJob {
@@ -180,7 +232,84 @@ pub fn build_job(
             max_result_rows: limits.max_rows.map_or(0, |rows| rows as u64),
         },
         timeout: limits.timeout,
+        recovery: extras.recovery.clone(),
+        final_tasks: None,
     })
+}
+
+/// The distinct tables a stage plan scans.
+fn scanned_tables(plan: &Arc<dyn ExecutionPlan>) -> Result<Vec<TableRef>> {
+    let mut tables = Vec::new();
+    plan.apply(|node| {
+        if let Some(scan) = node.downcast_ref::<TableScanExec>()
+            && !tables.contains(&scan.table())
+        {
+            tables.push(scan.table());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(tables)
+}
+
+/// The table partition each task of `stage` scans, or an empty list when it scans none.
+///
+/// Task `t` runs output partition `t` of the stage plan. A scan under a union supplies a slice
+/// of those partitions, so the walk follows the union's child offsets. A task that would read
+/// partitions from more than one worker cannot be pinned and is refused.
+fn stage_pins(stage: &Stage) -> Result<Vec<Option<TablePin>>> {
+    let mut found_any = false;
+    let mut pins = Vec::with_capacity(stage.task_count);
+    for task in 0..stage.task_count {
+        let mut reads = Vec::new();
+        partition_reads(&stage.plan, task, &mut reads);
+        reads.dedup();
+        if reads.len() > 1 {
+            return Err(AtomicSqlError::Unsupported(format!(
+                "stage {} task {task} scans {} table partitions, which live on different \
+                 workers; scan one table per stage (for example by joining them)",
+                stage.id,
+                reads.len()
+            )));
+        }
+        found_any |= !reads.is_empty();
+        pins.push(reads.pop().map(|(table, partition)| {
+            let (store, id) = match table.kind {
+                TableSourceKind::RddCache { rdd_id } => (TableStore::Cache, rdd_id),
+                TableSourceKind::StageOutput { shuffle_id } => (TableStore::Output, shuffle_id),
+            };
+            TablePin {
+                store,
+                id,
+                partition,
+            }
+        }));
+    }
+    Ok(if found_any { pins } else { Vec::new() })
+}
+
+/// Collect the `(table, partition)` reads that executing `partition` of `node` performs.
+fn partition_reads(
+    node: &Arc<dyn ExecutionPlan>,
+    partition: usize,
+    reads: &mut Vec<(TableRef, usize)>,
+) {
+    if let Some(scan) = node.downcast_ref::<TableScanExec>() {
+        reads.push((scan.table(), partition));
+    } else if node.is::<UnionExec>() {
+        let mut offset = 0;
+        for child in node.children() {
+            let width = child.properties().output_partitioning().partition_count();
+            if partition < offset + width {
+                partition_reads(child, partition - offset, reads);
+                return;
+            }
+            offset += width;
+        }
+    } else {
+        for child in node.children() {
+            partition_reads(child, partition, reads);
+        }
+    }
 }
 
 fn check_rows(batches: &[RecordBatch], limits: &QueryLimits) -> Result<()> {
@@ -194,7 +323,7 @@ fn check_rows(batches: &[RecordBatch], limits: &QueryLimits) -> Result<()> {
     Ok(())
 }
 
-fn map_compute_error(error: ComputeError, limits: &QueryLimits) -> AtomicSqlError {
+pub(crate) fn map_compute_error(error: ComputeError, limits: &QueryLimits) -> AtomicSqlError {
     let ComputeError::SchedulerError(error) = error else {
         return AtomicSqlError::Distributed(error.to_string());
     };
@@ -213,6 +342,7 @@ fn map_compute_error(error: ComputeError, limits: &QueryLimits) -> AtomicSqlErro
             SqlFailureKind::Decode
             | SqlFailureKind::Execution
             | SqlFailureKind::Input
+            | SqlFailureKind::TableMiss
             | SqlFailureKind::Cancelled => AtomicSqlError::Stage {
                 stage_id,
                 task,
@@ -222,5 +352,70 @@ fn map_compute_error(error: ComputeError, limits: &QueryLimits) -> AtomicSqlErro
         SchedulerError::JobTimeout { timeout, .. } => AtomicSqlError::Timeout(timeout),
         SchedulerError::Cancelled(run_id) => AtomicSqlError::Cancelled(run_id),
         other => AtomicSqlError::Distributed(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::joins::CrossJoinExec;
+
+    use super::*;
+
+    fn scan(table_id: u64, rdd_id: usize, partitions: usize) -> Arc<dyn ExecutionPlan> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let table = TableRef {
+            table_id,
+            kind: TableSourceKind::RddCache { rdd_id },
+        };
+        Arc::new(TableScanExec::try_new(table, schema, partitions, None).expect("scan"))
+    }
+
+    fn job(plan: Arc<dyn ExecutionPlan>) -> Result<SqlJob> {
+        let staged = StageSplitter::split(plan).expect("split");
+        let mut next = 0;
+        build_job(&staged, &QueryLimits::default(), || {
+            next += 1;
+            next
+        })
+    }
+
+    fn pin(id: usize, partition: usize) -> Option<TablePin> {
+        Some(TablePin {
+            store: TableStore::Cache,
+            id,
+            partition,
+        })
+    }
+
+    #[test]
+    fn scan_pins_partitions() {
+        let job = job(scan(1, 70, 3)).expect("job");
+        assert_eq!(job.stages[0].pins, vec![pin(70, 0), pin(70, 1), pin(70, 2)]);
+    }
+
+    #[test]
+    fn union_pins_offsets() {
+        let union = UnionExec::try_new(vec![scan(1, 70, 2), scan(2, 71, 3)]).expect("union");
+        let job = job(union).expect("job");
+        assert_eq!(
+            job.stages[0].pins,
+            vec![pin(70, 0), pin(70, 1), pin(71, 0), pin(71, 1), pin(71, 2)]
+        );
+    }
+
+    #[test]
+    fn two_scans_refused() {
+        let cross = Arc::new(CrossJoinExec::new(scan(1, 70, 1), scan(2, 71, 2)));
+        let error = job(cross).expect_err("a task would read two workers");
+        assert!(matches!(error, AtomicSqlError::Unsupported(_)), "{error}");
+    }
+
+    #[test]
+    fn blob_names_tables() {
+        let job = job(scan(4, 70, 2)).expect("job");
+        let blob = StageBlob::decode(&job.stages[0].plan_bytes).expect("blob");
+        assert_eq!(blob.tables.len(), 1);
+        assert_eq!(blob.tables[0].table_id, 4);
     }
 }

@@ -15,13 +15,14 @@
 //! - the job honours cancellation and one wall-clock deadline for all stages.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use atomic_data::distributed::{
-    FetchFailedInfo, ResultStatus, SqlFailure, SqlStageInputRef, SqlStagePayload, SqlTaskLimits,
-    TaskEnvelope,
+    FetchFailedInfo, ResultStatus, SqlFailure, SqlFailureKind, SqlStageInputRef, SqlStagePayload,
+    SqlTaskLimits, TableMiss, TaskEnvelope,
 };
 use futures::future::{BoxFuture, try_join_all};
 use parking_lot::Mutex;
@@ -30,6 +31,7 @@ use crate::base::NativeScheduler;
 use crate::error::{LibResult, SchedulerError};
 
 use super::DistributedScheduler;
+use super::table_pin::{TableHolder, TablePin, TableRecovery};
 
 /// Extra time a task's result may take beyond the task's own limit.
 const TIMEOUT_GRACE: Duration = Duration::from_secs(10);
@@ -45,6 +47,13 @@ pub struct SqlJobStage {
     pub plan_bytes: Vec<u8>,
     /// Stages this stage reads.
     pub input_stage_ids: Vec<u32>,
+    /// The table partition each task scans, by task; empty when the stage scans no table. A
+    /// pinned task runs on the worker that holds its partition.
+    pub pins: Vec<Option<TablePin>>,
+    /// The stage's output outlives the job: its tasks store partition `t` under
+    /// `(shuffle_id, t, 0)` and the scheduler records each holder as table `shuffle_id`'s
+    /// partition `t`. A persisted final stage returns no rows.
+    pub persist: bool,
 }
 
 /// A whole query, split into stages. Stage ids must be unique and every input id must name a
@@ -57,6 +66,11 @@ pub struct SqlJob {
     pub limits: SqlTaskLimits,
     /// Wall-clock budget of the whole job; the scheduler's `job_timeout` applies when unset.
     pub timeout: Option<Duration>,
+    /// Rebuilds a table partition a worker lost; without it a lost partition fails the job.
+    pub recovery: Option<Arc<dyn TableRecovery>>,
+    /// Run only these tasks of the final stage. Rebuilding lost partitions of a persisted
+    /// table reruns just their producing tasks.
+    pub final_tasks: Option<Vec<usize>>,
 }
 
 /// What ran for one stage.
@@ -212,6 +226,8 @@ struct SqlJobRun {
     scheduler: DistributedScheduler,
     run_id: usize,
     limits: SqlTaskLimits,
+    recovery: Option<Arc<dyn TableRecovery>>,
+    final_tasks: Option<Vec<usize>>,
     /// How long the driver waits for one task's result.
     task_timeout: Option<Duration>,
     stages: Vec<StageRun>,
@@ -239,7 +255,7 @@ impl SqlJobRun {
             if by_stage_id.insert(stage.stage_id, index).is_some() {
                 return Err(invalid(format!("duplicate stage {}", stage.stage_id)));
             }
-            if stage.stage_id != job.final_stage
+            if (stage.stage_id != job.final_stage || stage.persist)
                 && by_shuffle_id.insert(stage.shuffle_id, index).is_some()
             {
                 return Err(invalid(format!("duplicate shuffle {}", stage.shuffle_id)));
@@ -261,6 +277,24 @@ impl SqlJobRun {
             }
         }
         let final_stage = job.final_stage;
+        let final_task_count = job.stages[final_index].task_count;
+        if let Some(tasks) = &job.final_tasks
+            && let Some(bad) = tasks.iter().find(|&&task| task >= final_task_count)
+        {
+            return Err(invalid(format!(
+                "final stage has {final_task_count} tasks, asked to run task {bad}"
+            )));
+        }
+        for stage in &job.stages {
+            if !stage.pins.is_empty() && stage.pins.len() != stage.task_count {
+                return Err(invalid(format!(
+                    "stage {} has {} tasks but {} pins",
+                    stage.stage_id,
+                    stage.task_count,
+                    stage.pins.len()
+                )));
+            }
+        }
         let stages = job
             .stages
             .into_iter()
@@ -273,6 +307,8 @@ impl SqlJobRun {
             scheduler,
             run_id,
             limits: job.limits,
+            recovery: job.recovery,
+            final_tasks: job.final_tasks,
             task_timeout,
             stages,
             by_stage_id,
@@ -324,8 +360,16 @@ impl SqlJobRun {
             run_id: self.run_id,
             stage_id: stage.spec.stage_id,
         });
-        let tasks = stage.spec.task_count;
-        try_join_all((0..tasks).map(|task| self.run_task(index, task, false))).await?;
+        let tasks: Vec<usize> = match (&self.final_tasks, stage.is_final) {
+            (Some(only), true) => only.clone(),
+            _ => (0..stage.spec.task_count).collect(),
+        };
+        try_join_all(
+            tasks
+                .into_iter()
+                .map(|task| self.run_task(index, task, false)),
+        )
+        .await?;
         self.notify(SqlStageEvent::Finished {
             run_id: self.run_id,
             stats: stage.stats(),
@@ -358,14 +402,23 @@ impl SqlJobRun {
                 self.recover_unbound_inputs(index).await?;
                 let envelope = self.envelope(index, task)?;
                 stage.dispatched.fetch_add(1, Ordering::SeqCst);
-                let (result, _worker) = self
+                let pin = stage.spec.pins.get(task).copied().flatten();
+                let preferred = pin.and_then(|pin| self.scheduler.pinned_endpoint(&pin));
+                let (result, worker) = self
                     .scheduler
-                    .submit_native_task_timed(&envelope, None, self.task_timeout)
+                    .submit_native_task_timed(&envelope, preferred, self.task_timeout)
                     .await?;
+                // The task ran elsewhere than where its partition was registered: that holder
+                // is unreachable, so its entry is stale.
+                if let (Some(pin), Some(holder)) = (pin, preferred)
+                    && holder != worker
+                {
+                    self.scheduler.forget_holder(&pin, holder);
+                }
                 match result.status {
                     ResultStatus::Success => {
                         self.scheduler.merge_accumulator(&result.accumulator_deltas);
-                        self.record_success(index, task, result)?;
+                        self.record_success(index, task, result, worker)?;
                         return Ok(());
                     }
                     ResultStatus::FetchFailed => {
@@ -397,11 +450,18 @@ impl SqlJobRun {
                         crate::dispatch_rt::sleep(delay).await;
                     }
                     ResultStatus::FatalFailure | ResultStatus::CacheMiss => {
-                        return Err(task_failure(
-                            stage.spec.stage_id,
-                            task,
-                            result.error.unwrap_or_default(),
-                        ));
+                        let reason = result.error.unwrap_or_default();
+                        let Some(miss) = table_miss(&reason) else {
+                            return Err(task_failure(stage.spec.stage_id, task, reason));
+                        };
+                        failures += 1;
+                        if failures >= max_failures {
+                            return Err(SchedulerError::MaxTaskFailures(format!(
+                                "stage {} task {task}: {reason}",
+                                stage.spec.stage_id
+                            )));
+                        }
+                        self.recover_table(miss, worker).await?;
                     }
                 }
             }
@@ -413,6 +473,7 @@ impl SqlJobRun {
         index: usize,
         task: usize,
         result: atomic_data::distributed::TaskResultEnvelope,
+        worker: SocketAddrV4,
     ) -> LibResult<()> {
         let stage = &self.stages[index];
         *stage
@@ -420,7 +481,7 @@ impl SqlJobRun {
             .lock()
             .entry(result.worker_id.clone())
             .or_default() += 1;
-        if stage.is_final {
+        if stage.is_final && !stage.spec.persist {
             stage
                 .bytes_to_driver
                 .fetch_add(result.data.len(), Ordering::SeqCst);
@@ -432,9 +493,44 @@ impl SqlJobRun {
                     stage.spec.stage_id
                 ))
             })?;
+            if stage.spec.persist {
+                self.scheduler.register_table_output(
+                    stage.spec.shuffle_id,
+                    task,
+                    TableHolder {
+                        endpoint: worker,
+                        server_uri: uri.clone(),
+                    },
+                );
+            }
             stage.locations.lock()[task] = Some(uri);
         }
         Ok(())
+    }
+
+    /// A scan found its table partition missing on `worker`: forget that holder, have the
+    /// job's recovery rebuild the partition, and let the caller retry the task.
+    async fn recover_table(&self, miss: TableMiss, worker: SocketAddrV4) -> LibResult<()> {
+        let pin = TablePin {
+            store: miss.store,
+            id: miss.id,
+            partition: miss.partition,
+        };
+        self.scheduler.forget_holder(&pin, worker);
+        let recovery = self.recovery.as_ref().ok_or_else(|| {
+            SchedulerError::TaskFailed(format!(
+                "table partition {} of {:?} {} is missing on {worker} and the job has no recovery",
+                miss.partition, miss.store, miss.id
+            ))
+        })?;
+        log::warn!(
+            "sql job {}: table {:?} {} partition {} missing on {worker}; rebuilding it",
+            self.run_id,
+            miss.store,
+            miss.id,
+            miss.partition
+        );
+        recovery.recover(pin).await
     }
 
     /// Build the envelope for `(index, task)` with the input locations known right now.
@@ -456,7 +552,8 @@ impl SqlJobRun {
         let payload = SqlStagePayload {
             stage_id: stage.spec.stage_id,
             plan_bytes: stage.spec.plan_bytes.clone(),
-            output_shuffle_id: (!stage.is_final).then_some(stage.spec.shuffle_id),
+            output_shuffle_id: (!stage.is_final || stage.spec.persist)
+                .then_some(stage.spec.shuffle_id),
             inputs,
             limits: self.limits,
         };
@@ -550,6 +647,14 @@ impl SqlJobRun {
         }
         self.run_task(upstream, task, true).await
     }
+}
+
+/// The table partition a failed result reports missing, if that is why it failed.
+fn table_miss(message: &str) -> Option<TableMiss> {
+    let failure = SqlFailure::find_in(message)?;
+    (failure.kind == SqlFailureKind::TableMiss)
+        .then(|| TableMiss::find_in(&failure.message))
+        .flatten()
 }
 
 /// Map a failed result's text to the typed error: a stage task reports typed failures as one

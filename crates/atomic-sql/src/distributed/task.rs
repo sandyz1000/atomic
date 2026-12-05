@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atomic_data::distributed::{
-    FetchFailedInfo, SqlFailure, SqlFailureKind, SqlStagePayload, SqlTaskLimits,
+    FetchFailedInfo, SqlFailure, SqlFailureKind, SqlStagePayload, SqlTaskLimits, TableMiss,
 };
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
@@ -25,11 +25,12 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
 use futures::TryStreamExt;
 
+use super::blob::{BlobError, StageBlob};
 use super::frames::pack_frames;
 use super::shuffle_input::{BucketSource, ShuffleStageInput};
 use crate::stages::{
-    AtomicPhysicalCodec, OutputPartitioning, StageWriterExec, blob_rows, configure_session,
-    decode_ipc_blob, install_stage_input,
+    AtomicPhysicalCodec, OutputPartitioning, StageWriterExec, TableRef, TableScanExec, TableSource,
+    blob_rows, configure_session, decode_ipc_blob, install_stage_input, install_table_source,
 };
 
 /// Where a stage task stores the buckets it writes.
@@ -80,6 +81,8 @@ pub struct StageRuntime {
     /// Directory for spill files; the OS temp directory when `None`.
     pub spill_dir: Option<PathBuf>,
     pub runtime_hook: Option<RuntimeHook>,
+    /// Where table scans read their partitions. A stage that scans a table fails without it.
+    pub tables: Option<Arc<dyn TableSource>>,
 }
 
 /// What a finished task hands back.
@@ -134,20 +137,38 @@ async fn execute(
         runtime.runtime_hook.as_ref(),
     )
     .map_err(|e| classify(&e, payload, task_index))?;
+    let blob = StageBlob::decode(&payload.plan_bytes).map_err(|e| {
+        // A store this worker refuses is a policy answer, not a corrupt plan.
+        let kind = match e {
+            BlobError::Store(_) => SqlFailureKind::Unsupported,
+            BlobError::Corrupt(_) => SqlFailureKind::Decode,
+        };
+        StageTaskError::new(kind, e.to_string())
+    })?;
+    for store in &blob.stores {
+        store
+            .register(&session.runtime_env())
+            .map_err(|e| StageTaskError::new(SqlFailureKind::Unsupported, e.to_string()))?;
+    }
     let mut state = session.state();
-    *state.config_mut() = install_stage_input(
+    let mut config = install_stage_input(
         state.config().clone(),
         Arc::new(ShuffleStageInput::new(
             Arc::clone(&runtime.source),
             &payload.inputs,
         )),
     );
+    if let Some(tables) = &runtime.tables {
+        config = install_table_source(config, Arc::clone(tables));
+    }
+    *state.config_mut() = config;
     let context = state.task_ctx();
 
     let plan = AtomicPhysicalCodec::default()
-        .decode_plan(&payload.plan_bytes, &context)
+        .decode_plan(&blob.plan, &context)
         .map_err(|e| StageTaskError::new(SqlFailureKind::Decode, format!("stage plan: {e}")))?;
     check_runnable(&plan, task_index)?;
+    check_tables(&plan, &blob.tables)?;
     let writer = plan.downcast_ref::<StageWriterExec>().ok_or_else(|| {
         StageTaskError::new(SqlFailureKind::Decode, "stage plan has no writer root")
     })?;
@@ -338,6 +359,31 @@ fn check_runnable(plan: &Arc<dyn ExecutionPlan>, task_index: usize) -> Result<()
     Ok(())
 }
 
+/// Refuse a plan that scans a table its blob does not declare.
+fn check_tables(
+    plan: &Arc<dyn ExecutionPlan>,
+    declared: &[TableRef],
+) -> Result<(), StageTaskError> {
+    let mut undeclared = None;
+    plan.apply(|node| {
+        if let Some(scan) = node.downcast_ref::<TableScanExec>()
+            && !declared.contains(&scan.table())
+        {
+            undeclared = Some(scan.table().table_id);
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .map_err(|e| StageTaskError::new(SqlFailureKind::Decode, e.to_string()))?;
+    match undeclared {
+        Some(id) => Err(StageTaskError::new(
+            SqlFailureKind::Decode,
+            format!("stage plan scans table {id}, which its blob does not declare"),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Map a DataFusion error to the typed failure the driver reads.
 fn classify(
     error: &DataFusionError,
@@ -347,6 +393,9 @@ fn classify(
     let text = error.to_string();
     if let Some(info) = FetchFailedInfo::find_in(&text) {
         return StageTaskError::FetchFailed(info);
+    }
+    if let Some(miss) = TableMiss::find_in(&text) {
+        return StageTaskError::Failure(miss.into_failure());
     }
     let kind = match error.find_root() {
         DataFusionError::ResourcesExhausted(_) => SqlFailureKind::MemoryExceeded,

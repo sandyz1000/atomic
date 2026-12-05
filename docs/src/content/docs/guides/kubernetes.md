@@ -81,6 +81,19 @@ other workers, and open connections only to other workers for shuffle. Set
 admit a Prometheus, and `networkPolicy.extraEgress` for additional egress rules. Disable
 the policy on clusters whose CNI does not enforce `NetworkPolicy`.
 
+### Object-store credentials
+
+Workers that read `s3://` data (for example distributed SQL over a store registered with
+`register_object_store`) get their credentials from their own pod environment, never from the
+plan the driver sends. On EKS, annotate the worker `ServiceAccount` with an IAM role (IRSA); the
+pod then carries `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, which the S3 client reads. For
+keys, put them in a Secret and inject them into the worker pods with `secretKeyRef` as
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Grant each worker role read access to the
+buckets, and add egress to the store with `networkPolicy.extraEgress`, because the default policy
+lets workers open connections only to other workers. The credential sources are the S3 client's
+own (`object_store`'s `AmazonS3Builder::from_env()`); this repository has not tested IRSA or
+instance roles.
+
 ### TLS
 
 `tls.enabled=true` with `tls.secretName=<secret>` mounts a Secret that holds `ca.crt`,

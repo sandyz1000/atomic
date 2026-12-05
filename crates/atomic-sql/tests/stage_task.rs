@@ -85,6 +85,7 @@ fn runtime(shuffle: &Arc<FakeShuffle>) -> StageRuntime {
         source: Arc::clone(shuffle) as Arc<dyn BucketSource>,
         spill_dir: None,
         runtime_hook: None,
+        tables: None,
     }
 }
 

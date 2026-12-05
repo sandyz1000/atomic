@@ -25,6 +25,10 @@ atomic-data = { workspace = true }
 atomic-scheduler = { workspace = true }
 inventory = { workspace = true }
 parking_lot = { workspace = true }
+# The AWS builder reads credentials from each process's own environment. No credential is part
+# of a plan or a store spec.
+object_store = { version = "0.13.2", features = ["aws"] }
+url = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

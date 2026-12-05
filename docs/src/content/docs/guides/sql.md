@@ -53,13 +53,13 @@ for stage in &result.stages {     // tasks, reruns, which workers ran them
 
 Requirements and limits:
 
-- Every worker must open the same paths or URLs. A shared filesystem path works; object
-  stores need a worker binary that registers them (`atomic_sql::distributed::set_runtime_hook`),
-  with credentials from the worker's environment. No object store beyond the local
-  filesystem is tested.
-- Tables registered from RDDs run on the driver: `sql_distributed` returns
-  `AtomicSqlError::DriverOnly` ("RDD-backed tables run on the driver; distributed SQL reads
-  files"). Use `sql()` for them.
+- Every worker must open the same paths or URLs. A shared filesystem path works. For object
+  stores, register the store with `register_object_store` (see
+  [Object stores](#object-stores)); credentials come from each worker's environment.
+- Tables registered with `register_rdd` and `register_cached_table` are scanned on the workers
+  that hold their partitions (see [RDD tables and cached tables](#rdd-tables-and-cached-tables)).
+  A table registered with `register_rdd_on_driver` holds the RDD in driver memory, and
+  `sql_distributed` returns `AtomicSqlError::DriverOnly` for a query that scans it.
 - A table registered from in-memory batches is embedded in every stage plan that reads it;
   keep it small.
 - Scalar UDFs registered with `register_scalar_udf!` in the driver and worker binary can be
@@ -119,7 +119,8 @@ with a `kind` attribute in Python. `explainStages(sql)` / `explain_stages(sql)` 
 plan without running it. The row cap fails the query; it never truncates.
 
 Tables registered from an RDD in these bindings are copied into driver memory as batches and
-embedded in the plan of every stage that reads them, so keep them small. The binding tests run
+embedded in the plan of every stage that reads them, so keep them small. The bindings do not
+expose `register_cached_table` or `register_object_store` yet. The binding tests run
 without workers; the worker path is tested through the Rust cluster tests, because workers must
 be built from the same binary as the addon.
 
@@ -128,34 +129,109 @@ memory pool (operators spill to disk under it), `timeout` stops tasks and the jo
 `max_rows` fails a result that is too large. Each failure is a typed `AtomicSqlError`, and
 the workers keep running. See the [Execution Matrix](/architecture/execution-matrix/).
 
-## RDD-backed tables
+## RDD tables and cached tables
 
-Register a `TypedRdd<RecordBatch>` as a table with `with_compute`. When a query runs,
-`RddScanExec` reads one RDD partition per DataFusion partition by calling
-`Context::run_job_with_partitions` on the driver scheduler. DataFusion then applies
-filter, projection, aggregation, and join to the returned batches. The table provider
-reads whole partitions: it does not push filters or limits into the RDD.
+### RDD tables
+
+`register_rdd` makes a `TypedRdd<RecordBatch>` a table. With a distributed `Context` it stores
+every partition in a worker's partition cache, using the engine's own `Cache` step, and the
+scheduler remembers which worker holds which partition. In `sql_distributed` the table scan is
+a `TableScanExec` leaf that names the table, never its bytes; the stage has one task per
+partition, and task `i` is pinned to the worker that holds partition `i`.
 
 ```rust
-let sc = Context::local()?;
+let sc = Context::new_with_config(Config::distributed_driver(local_ip, workers))?;
 let rdd = sc.parallelize_typed(batches, num_partitions);
 
 let ctx = AtomicSqlContext::with_compute(Arc::clone(&sc));
-ctx.register_rdd("events", rdd)?;          // schema inferred from the first batch
-let df = ctx.sql("SELECT user_id, COUNT(*) FROM events GROUP BY 1").await?;
-df.show().await?;
+ctx.register_rdd("events", rdd)?;          // partitions are now stored on the workers
+let result = ctx.sql_distributed("SELECT user_id, COUNT(*) FROM events GROUP BY 1").await?;
+println!("{:?}", ctx.table_locations("events")?);   // the worker of each partition
 ```
 
-The data flows from the RDD through a table provider into the DataFusion physical
-plan, where each partition is a scan leaf:
+- The RDD is computed on the driver, one partition at a time, to be stored. It must compute
+  without a shuffle stage (a `TypedRdd<RecordBatch>` from `parallelize_typed` or closure
+  transforms does).
+- A worker that lost a partition (restart, cache eviction) answers the scan with a typed
+  miss. The scheduler recomputes that partition from the RDD lineage on the driver, stores it
+  on a worker, and retries the scan task.
+- RDD partitions share the worker's partition cache, an LRU of 1024 partitions. A partition it
+  evicts is recomputed on the next scan.
+- Without workers the same plan runs in the driver process and reads the RDD through its
+  lineage.
+- `sql()` still scans an RDD table on the driver, through `RddScanExec`, as before. It does
+  not use the stored partitions.
+- A query stage may scan at most one table partition per task. A `UNION ALL` of two tables
+  is fine, because each task reads one side; a plan whose single task would read partitions
+  from two tables is refused with `AtomicSqlError::Unsupported`.
+- The table is freed on the workers by `deregister_table`, by replacing it with another
+  table of the same name, and when the `AtomicSqlContext` is dropped.
 
-```text
-TypedRdd<RecordBatch>  ──register_rdd()──►  table provider
-DataFusion physical plan (leaf = RddScanExec)
-  ├─ execute(partition = 0) ── driver scheduler ──► RDD compute in the driver process
-  └─ execute(partition = 1) ── driver scheduler ──► RDD compute in the driver process
-DataFusion: Filter / Project / Aggregate / Join  →  DataFrame.collect()
+### Cached tables
+
+`register_cached_table(name, sql)` runs a query as stages and keeps its result as a table. The
+final stage stores each task's output on the worker that ran it, in the worker's shuffle store
+under `(table_id, task, 0)`, and returns nothing to the driver. A later query scans the table
+with one task per stored partition, pinned to its holder.
+
+```rust
+let cached = ctx
+    .register_cached_table(
+        "revenue",
+        "SELECT l_orderkey, SUM(l_extendedprice) AS revenue FROM lineitem GROUP BY l_orderkey",
+    )
+    .await?;
+println!("{} partitions, {:?}", cached.partitions, cached.placement);
+
+let result = ctx
+    .sql_distributed("SELECT o_orderpriority, SUM(revenue) FROM revenue JOIN orders ON l_orderkey = o_orderkey GROUP BY 1")
+    .await?;
+ctx.drop_cached_table("revenue").await?;     // frees the workers' storage
 ```
+
+`register_cached_dataframe(name, df)` does the same for a `DataFrame`.
+
+Lifetime. A cached table is not tied to a query or a job. It lives until `drop_cached_table`,
+`deregister_table`, a replacement under the same name, or the end of the `AtomicSqlContext`
+(whose `Drop` asks every holder to release it, waiting at most ten seconds). Worker storage is
+process memory: a worker that restarts has lost its partitions. A lost partition is rebuilt
+by rerunning its producing task from the plan the table keeps; the stages that feed it rerun
+too. There is no time-based cleanup of table storage and no per-job cleanup of shuffle data
+in this release, so tables of a context that died without dropping them stay on the workers
+until they restart.
+
+Limits: the driver-side `sql()` path cannot read a cached table that lives on workers (it
+fails with a message naming `sql_distributed`); `register_cached_table` accepts queries only.
+
+## Object stores
+
+`register_object_store("s3://bucket", ObjectStoreSpec::s3()...)` makes `s3://bucket/...` URLs
+resolve through an S3-compatible store, on the driver and on every worker that runs the query:
+
+```rust
+ctx.register_object_store(
+    "s3://warehouse",
+    ObjectStoreSpec::s3().region("us-east-1").endpoint("http://minio:9000").allow_http(true).into(),
+)?;
+ctx.register_parquet("events", "s3://warehouse/events/", Default::default()).await?;
+let result = ctx.sql_distributed("SELECT COUNT(*) FROM events").await?;
+```
+
+The spec holds the region, an optional endpoint, `allow_http` and `virtual_hosted_style`. It
+never holds credentials. The spec travels to the workers inside each stage's plan bytes, and
+the driver and every worker build the store from their own environment with
+`AmazonS3Builder::from_env()`: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a web identity
+token file, or an instance profile. Start each worker with the credentials it needs. Plans, specs
+and error messages carry no credential. An unknown scheme (`gs://`) or a URL with a path fails
+with a typed `AtomicSqlError::ObjectStore`.
+
+`ObjectStoreSpec::Local { root }` maps `local://name` to a directory. A process accepts it only
+with `ATOMIC_ALLOW_LOCAL_STORE_SPEC=1` (tests and development); a worker without the variable
+refuses a plan that carries one, with an `unsupported` error.
+
+Tested: the `Local` kind through real worker processes, the S3 store build and registration
+offline, and the plan path. The S3 path against a live endpoint has a test that runs when
+`ATOMIC_TEST_S3_*` is set (see the crate README); it has not been run against AWS.
 
 ## Python
 

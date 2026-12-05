@@ -75,6 +75,7 @@ impl DistributedScheduler {
                 locs.retain(|a| *a != endpoint);
             }
         }
+        self.invalidate_worker_tables(endpoint);
     }
 
     /// Forget all cache locations for `rdd_id` (used by `unpersist`); the next job

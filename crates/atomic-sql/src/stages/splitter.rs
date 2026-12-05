@@ -62,6 +62,7 @@ const PARTITION_LOCAL_NODES: &[&str] = &[
     "RddScanExec",
     "SortExec",
     "SortMergeJoinExec",
+    "TableScanExec",
     "UnionExec",
     "UnnestExec",
     "WindowAggExec",
@@ -147,6 +148,7 @@ impl fmt::Display for StagedQuery {
 #[derive(Debug, Default)]
 pub struct StageSplitter {
     compression: IpcCompression,
+    final_output: Option<OutputPartitioning>,
     next_id: u32,
     stages: Vec<Stage>,
 }
@@ -163,9 +165,22 @@ impl StageSplitter {
         self
     }
 
+    /// End the query in a stage that stores its output buckets instead of returning rows.
+    ///
+    /// `OutputPartitioning::Single` makes task `t` store its whole output as bucket 0 of map
+    /// output `t`, which is how a persisted table keeps one partition per task.
+    pub fn with_final_output(mut self, output: OutputPartitioning) -> Self {
+        self.final_output = Some(output);
+        self
+    }
+
     pub fn split_plan(mut self, plan: Arc<dyn ExecutionPlan>) -> Result<StagedQuery, SplitError> {
         let root = self.walk(plan)?;
-        let final_stage = self.push_stage(root, OutputPartitioning::Result)?;
+        let output = self
+            .final_output
+            .take()
+            .unwrap_or(OutputPartitioning::Result);
+        let final_stage = self.push_stage(root, output)?;
         Ok(StagedQuery {
             stages: self.stages,
             final_stage,
