@@ -11,7 +11,7 @@ use atomic_data::error::DataError;
 use atomic_data::partial::{ApproximateEvaluator, result::PartialResult};
 use atomic_data::rdd::{Rdd, RddBase};
 use atomic_data::task_context::PartitionTask;
-use atomic_scheduler::Schedulers;
+use atomic_scheduler::{Schedulers, SqlJob, SqlJobOutput};
 
 use crate::env;
 use crate::error::{ComputeError, ComputeResult};
@@ -428,6 +428,33 @@ impl Context {
         ids.iter()
             .filter(|&&id| self.cancel_job(id).is_ok())
             .count()
+    }
+
+    /// Run a SQL query that was split into stages and serialized, on the workers of this
+    /// context, and return the final stage's result bytes.
+    ///
+    /// The job is an ordinary job of this context: it appears in
+    /// [`active_jobs`](Self::active_jobs) and [`cancel_job`](Self::cancel_job) stops it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `UnsupportedOperation` on a local context, and with the scheduler's typed
+    /// error when a stage fails, the job times out or is cancelled, or no worker can run it.
+    pub async fn run_sql_job(&self, job: SqlJob) -> ComputeResult<SqlJobOutput> {
+        let Schedulers::Distributed(scheduler) = &self.scheduler else {
+            return Err(ComputeError::UnsupportedOperation(
+                "distributed SQL needs a distributed context",
+            ));
+        };
+        Ok(scheduler.run_sql_job(job).await?)
+    }
+
+    /// Report the stages of every SQL job on this context to `observer`; a no-op on a local
+    /// context. See [`SqlJobObserver`](atomic_scheduler::SqlJobObserver).
+    pub fn set_sql_observer(&self, observer: atomic_scheduler::SqlJobObserver) {
+        if let Schedulers::Distributed(scheduler) = &self.scheduler {
+            scheduler.set_sql_observer(observer);
+        }
     }
 
     /// Collect all elements of an RDD into a `Vec`, distribution-aware.

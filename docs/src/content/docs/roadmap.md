@@ -27,8 +27,10 @@ closing it would conflict with the rule against serializing closures for distrib
 
 Capabilities that may be built. None is committed.
 
-- **Distributed SQL execution.** SQL runs on the driver today; staging plan fragments on
-  workers is a candidate.
+- **More of distributed SQL.** File-backed queries run as stages on workers through
+  `sql_distributed`. Candidates: RDD-backed and cached tables on workers, user-defined
+  functions by name, broadcast join promotion, per-job shuffle cleanup, and object-store
+  registration on workers.
 - **Worker-side shuffle reduce.** The reduce side of a shuffle runs on the driver today.
 - **Broadcast join, sort-merge join, skew handling** for very large shuffles.
 - **Distributed graph state.** Graph algorithms keep the vertex set on the driver between

@@ -39,6 +39,7 @@ pub(crate) mod locality;
 mod register_server;
 pub(crate) mod retry;
 mod shuffle_stage;
+mod sql_job;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -50,6 +51,9 @@ pub use allocator::{
 pub use cache_dispatch::CacheDispatch;
 pub use register_server::{RegisterRequest, start_register_server};
 pub use shuffle_stage::ActiveShuffleStage;
+pub use sql_job::{
+    SqlJob, SqlJobObserver, SqlJobOutput, SqlJobStage, SqlStageEvent, SqlStageStats,
+};
 pub use worker_pool::InflightGuard;
 
 /// Consecutive TCP-level failure count per worker before removal.
@@ -124,6 +128,8 @@ pub struct DistributedScheduler {
     /// `None` falls back to the process-wide identity (`atomic_data::env::get_tls`); with
     /// neither, the scheduler speaks plaintext.
     pub(crate) tls: Option<Arc<TlsContext>>,
+    /// Progress observer for SQL jobs, see [`SqlJobObserver`].
+    pub(crate) sql_observer: Arc<std::sync::OnceLock<SqlJobObserver>>,
 }
 
 impl DistributedScheduler {
@@ -150,6 +156,7 @@ impl DistributedScheduler {
             driver_fingerprint: 0,
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
             tls: None,
+            sql_observer: Arc::new(std::sync::OnceLock::new()),
         }
     }
 

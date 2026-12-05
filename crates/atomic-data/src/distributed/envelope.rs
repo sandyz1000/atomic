@@ -181,6 +181,16 @@ pub enum EngineAction {
         /// `TASK_REGISTRY` key of the registered reduce handler.
         reduce_key: String,
     },
+    /// One task of a distributed SQL stage, run on a worker. The step's `payload` is a
+    /// [`SqlStagePayload`](super::SqlStagePayload) (a serialized DataFusion plan fragment, the
+    /// shuffle locations of its inputs, and the task limits); the task's `data` is the stage
+    /// task index as eight little-endian bytes. A non-final stage stores its output buckets
+    /// in the worker's shuffle store and answers with the shuffle-server URI, like
+    /// `ShuffleMap`; the final stage answers with Arrow IPC frames of its rows.
+    ///
+    /// The handler is a registered task under [`SQL_STAGE_KEY`](super::SQL_STAGE_KEY)
+    /// (registered by `atomic-sql`), so the registry fingerprint covers it.
+    SqlStage,
     /// Kafka Direct source op (requires `kafka` feature). The worker `assign`+`seek`s to
     /// the given offset range and polls until `end_offset`, returning the messages as
     /// `rkyv`-encoded `Vec<String>`. `data` in the TaskEnvelope is ignored; all config

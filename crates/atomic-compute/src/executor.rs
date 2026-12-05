@@ -245,8 +245,21 @@ impl Executor {
         }
 
         let exec_clone = Arc::clone(&self);
-        let outcome =
-            spawn_blocking(move || exec_clone.handle_transport_frame(frame_kind, payload)).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let mut work = spawn_blocking(move || {
+            let _scope = crate::task_cancel::Scope::enter(task_cancel);
+            exec_clone.handle_transport_frame(frame_kind, payload)
+        });
+        // The driver sends one request per connection and then only waits, so any read that
+        // completes means the driver closed it. Tell the task, which may stop early; the
+        // result is written to a closed socket and dropped either way.
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut work => break outcome,
+                () = peer_closed(&mut stream), if !cancel.is_cancelled() => cancel.cancel(),
+            }
+        };
         match outcome {
             Ok(Ok((result_kind, result_payload))) => {
                 self.write_transport_frame(&mut stream, result_kind, &result_payload)
@@ -522,6 +535,17 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|s| (*s).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "non-string panic payload".to_string())
+}
+
+/// Resolves when the peer closes its end of `stream` or the stream fails.
+async fn peer_closed<S: AsyncRead + Unpin>(stream: &mut S) {
+    let mut buf = [0_u8; 64];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 /// Inspect one completed `JoinSet` result.

@@ -32,6 +32,7 @@
 pub mod conf;
 pub mod context;
 pub mod dataframe;
+pub mod distributed;
 pub mod errors;
 pub mod rdd_table;
 pub mod schema;

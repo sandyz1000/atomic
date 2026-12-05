@@ -22,7 +22,11 @@ serde_json = { workspace = true }
 futures = { workspace = true }
 atomic-compute = { workspace = true }
 atomic-data = { workspace = true }
+atomic-scheduler = { workspace = true }
+inventory = { workspace = true }
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+atomic-simtest = { workspace = true }
 proptest = "1.12"

@@ -157,6 +157,11 @@ impl LocalCluster {
         (0..self.workers.len()).map(|i| self.endpoint(i)).collect()
     }
 
+    /// Process id of worker `index`, or `None` when it is not running.
+    pub fn pid(&self, index: usize) -> Option<u32> {
+        self.workers.get(index)?.child.as_ref().map(Child::id)
+    }
+
     /// Whether the process for worker `index` is alive (a frozen worker still counts).
     pub fn is_running(&mut self, index: usize) -> ClusterResult<bool> {
         let worker = self.worker_mut(index)?;

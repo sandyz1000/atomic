@@ -56,3 +56,10 @@ path = "fuzz_targets/shuffle_reduce_payload.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sql_stage_payload"
+path = "fuzz_targets/sql_stage_payload.rs"
+test = false
+doc = false
+bench = false

@@ -5,10 +5,17 @@ SQL query layer for the Atomic distributed compute framework.
 **DataFusion** handles SQL parsing and query optimization.  
 **atomic-compute** handles parallel data materialization across partitions.
 
-DataFusion's optimizer produces a physical plan, and every operator of that plan runs on
-the driver. The leaf scan of an RDD-backed table reads its partitions through
-atomic-compute's driver scheduler. Parquet, CSV and JSON files are read by DataFusion on
-the driver. See the execution matrix in the documentation for what runs where.
+Two execution paths exist:
+
+- `sql()` plans and runs every operator on the driver. The leaf scan of an RDD-backed table
+  reads its partitions through atomic-compute's driver scheduler, and Parquet, CSV and JSON
+  files are read by DataFusion on the driver.
+- `sql_distributed()` splits the physical plan into stages and runs them as tasks on the
+  workers of a distributed `Context`. Scans read their own files on the workers, partial
+  aggregates and joins run there, stage outputs move between workers through their shuffle
+  stores, and only the final stage's rows return to the driver. See [Distributed SQL](#distributed-sql).
+
+See the execution matrix in the documentation for what runs where.
 
 ---
 
@@ -150,10 +157,89 @@ constructors `new`, `with_config` and `with_compute` still work.
 
 ---
 
+## Distributed SQL
+
+```rust
+let sc = Context::new_with_config(Config::distributed_driver(local_ip, workers))?;
+let ctx = AtomicSqlContext::builder()
+    .compute(sc)
+    .limits(QueryLimits::default().with_max_rows(100_000).with_timeout(Duration::from_secs(60)))
+    .build()?;
+ctx.register_parquet("lineitem", "/shared/tpch/lineitem", Default::default()).await?;
+let result = ctx.sql_distributed("SELECT l_returnflag, SUM(l_quantity) FROM lineitem GROUP BY 1").await?;
+// result.batches, result.stages (per-stage tasks, reruns, workers), result.plan
+```
+
+What runs where:
+
+| Step | Where |
+| --- | --- |
+| SQL parsing, optimization, physical planning, stage splitting, plan serialization | Driver |
+| File scans (one task per DataFusion file group), filters, projections, partial aggregates, hash joins, per-partition sorts and windows | Workers |
+| Stage output | Arrow IPC buckets in the producing worker's shuffle store, served by its `ShuffleManager` over HTTP |
+| Reading a stage's input | The consuming worker, through its `ShuffleFetcher`, from every upstream task |
+| Final stage | A worker; its rows return to the driver in the task result |
+| `sql()`, RDD-backed tables, `register_batches` tables read through `sql()` | Driver |
+
+How a stage task runs. The driver encodes each stage plan with `AtomicPhysicalCodec`
+(`datafusion-proto` bytes, opaque to the transport) and the scheduler sends one `SqlStage`
+task per output partition. The worker decodes the plan, builds a session with
+`configure_session` and a `ShuffleStageInput`, executes partition `task_index`, and stores each
+bucket of the stage writer under `(shuffle_id, task, bucket)` in the consolidated layout of the
+shuffle cache. Every task stores every bucket, an empty bucket as a zero-length value, so a
+missing key means a lost output, never an empty bucket. A reader that cannot fetch a bucket
+fails with `FetchFailed` naming the upstream task. The scheduler then reruns every task of that
+stage whose output was on the same server, and retries the reader. Only the lost tasks rerun.
+
+Limits, enforced per task on the worker and for the whole job on the driver:
+
+| `QueryLimits` | Effect in distributed mode |
+| --- | --- |
+| `memory_bytes` | Memory pool of each task (not of the query). Operators spill to `ATOMIC_SQL_SPILL_DIR` (default `<tmp>/atomic-sql-spill`); a task that cannot make progress fails with `MemoryLimitExceeded`. The worker keeps running. |
+| `max_rows` | A result task over the cap fails with `RowLimitExceeded`; the driver also checks the total. |
+| `timeout` | Budget of every task and of the whole job; the job fails with `Timeout`. |
+
+Cancelling the job (`Context::cancel_job`) or losing the driver closes the connection to each
+worker, and the worker stops the running stage task.
+
+Limits and gaps:
+
+- RDD-backed tables run on the driver. `sql_distributed` returns `AtomicSqlError::DriverOnly`
+  ("RDD-backed tables run on the driver; distributed SQL reads files") for a plan that contains
+  `RddScanExec`; use `sql()`.
+- Workers must open the same paths or object-store URLs the driver registered. Local and shared
+  filesystem paths are tested. Object stores other than the local one need a worker binary that
+  registers them with `set_runtime_hook`; credentials come from the worker's environment and
+  never from the plan. No S3 registration ships in this crate, and none is tested.
+- A table registered from in-memory batches is embedded in the serialized plan of every stage
+  that reads it. Keep such tables small; a plan larger than the frame cap
+  (`ATOMIC_MAX_FRAME_LEN`) fails with a typed error.
+- User-defined functions are not shipped. A plan that names one fails to decode on the worker
+  with a typed error.
+- Plan nodes outside the splitter's list are refused with `SplitError::Unsupported`. Workers
+  also refuse write nodes (`DataSinkExec`).
+- Driver and workers must be the same build and architecture: hash join and aggregate buckets
+  use DataFusion's hash function, which is build-specific. The registry fingerprint and the wire
+  version check refuse a different build at registration.
+- A final-stage task returns its rows in one transport frame, capped by `ATOMIC_MAX_FRAME_LEN`
+  (64 MiB by default). Set `max_rows` so a large result fails with a typed error instead.
+- Without `QueryLimits::timeout`, the driver waits for each task at most the scheduler's task
+  timeout (300 s by default). With `timeout` set, each task waits for that limit plus 10 s instead,
+  so set it for queries that legitimately run longer.
+- Shuffle output of a finished query stays in the workers' shuffle caches until the worker
+  restarts. There is no per-job cleanup yet.
+- Each reader fetches all upstream buckets before decoding; fetched bytes are not charged to
+  the task's memory pool. There is no in-flight cap on fetches.
+- A sorted `DataSourceExec` loses `sort_order_for_reorder` and `reverse_row_groups` across
+  `datafusion-proto` 54.1. The differential corpus passes; the semantic effect is not otherwise
+  verified.
+
 ## Distributed stages
 
 The `stages` module cuts a DataFusion physical plan into stages that run as independent tasks.
-It covers plan machinery only. Scheduling and the shuffle store live elsewhere.
+It owns the plan machinery: splitting, the exchange nodes, the codec and an in-process runner.
+Scheduling lives in `atomic-scheduler` (`DistributedScheduler::run_sql_job`) and the worker
+handler in `distributed/`.
 
 | Item | Role |
 | --- | --- |

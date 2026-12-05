@@ -342,6 +342,68 @@ impl ShuffleFetcher {
             .flatten())
     }
 
+    /// Fetch bucket `reduce_id` of every map output in `slots` as raw bytes, indexed by map id.
+    ///
+    /// Unlike the typed fetches this does not decode: the SQL stage reader stores Arrow IPC
+    /// frames in the shuffle store and decodes them itself. A `None` slot, an unreachable
+    /// server and a server that no longer holds the bucket all fail with `FetchFailed` naming
+    /// the map output, so a restarted worker with an empty cache is never read as live.
+    pub async fn fetch_buckets_at(
+        shuffle_id: usize,
+        reduce_id: usize,
+        slots: Vec<Option<String>>,
+    ) -> LibResult<Vec<Vec<u8>>> {
+        let num_maps = slots.len();
+        let server_queue = Self::group_by_server(shuffle_id, slots)?;
+        let mut tasks = Vec::with_capacity(server_queue.len());
+        for (base_server_uri, map_ids) in server_queue {
+            tasks.push(tokio::spawn(async move {
+                let server_uri = format!("{}/shuffle/{}", base_server_uri, shuffle_id);
+                let mut chunk_uri_str = server_uri.clone();
+                let mut conn = None;
+                let mut buckets = Vec::with_capacity(map_ids.len());
+                for map_id in map_ids {
+                    let chunk_uri =
+                        Self::make_chunk_uri(&server_uri, &mut chunk_uri_str, map_id, reduce_id)?;
+                    let bytes = Self::fetch_chunk_with_retry(&mut conn, chunk_uri)
+                        .await
+                        .map_err(|e| {
+                            log::error!("failed to fetch bucket: {e:?}");
+                            ShuffleError::FetchFailed {
+                                shuffle_id,
+                                map_id,
+                                server_uri: base_server_uri.clone(),
+                            }
+                        })?;
+                    buckets.push((map_id, bytes));
+                }
+                Ok::<_, ShuffleError>(buckets)
+            }));
+        }
+        let mut by_map: Vec<Vec<u8>> = vec![Vec::new(); num_maps];
+        let mut failure = None;
+        for joined in future::join_all(tasks).await {
+            match joined {
+                Ok(Ok(buckets)) => {
+                    for (map_id, bytes) in buckets {
+                        by_map[map_id] = bytes;
+                    }
+                }
+                Ok(Err(e)) => failure = Some(Self::prefer_fetch_failed(failure, e)),
+                Err(_) => {
+                    failure = Some(Self::prefer_fetch_failed(
+                        failure,
+                        ShuffleError::FailedFetchOp,
+                    ))
+                }
+            }
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(by_map),
+        }
+    }
+
     fn make_chunk_uri(
         base: &str,
         chunk: &mut String,
@@ -735,6 +797,41 @@ mod tests {
         assert_eq!(pairs, vec![(0, 1), (1, 2), (2, 1)]);
         assert_eq!(a.requested_maps(), vec![0, 2]);
         assert_eq!(b.requested_maps(), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn test_bucket_order() {
+        let a = StubShuffleServer::spawn(1).await;
+        let b = StubShuffleServer::spawn(2).await;
+        let slots = vec![
+            Some(a.uri.clone()),
+            Some(b.uri.clone()),
+            Some(a.uri.clone()),
+        ];
+        let buckets = ShuffleFetcher::fetch_buckets_at(6, 0, slots)
+            .await
+            .expect("all slots live");
+        let decoded: Vec<Vec<(i32, i32)>> = buckets
+            .iter()
+            .map(|bytes| Vec::<(i32, i32)>::decode_wire(bytes).unwrap())
+            .collect();
+        assert_eq!(decoded, vec![vec![(0, 1)], vec![(1, 2)], vec![(2, 1)]]);
+    }
+
+    #[tokio::test]
+    async fn test_bucket_lost() {
+        let a = StubShuffleServer::spawn(1).await;
+        let error = ShuffleFetcher::fetch_buckets_at(6, 0, vec![Some(a.uri.clone()), None])
+            .await
+            .expect_err("slot 1 is lost");
+        assert!(matches!(
+            error,
+            ShuffleError::FetchFailed {
+                shuffle_id: 6,
+                map_id: 1,
+                ..
+            }
+        ));
     }
 
     #[test]

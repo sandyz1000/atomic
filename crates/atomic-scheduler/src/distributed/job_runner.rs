@@ -82,18 +82,18 @@ impl DistributedScheduler {
         self.task_timeout
     }
 
-    /// Send `task` to `target` exactly once, honouring [`Self::effective_timeout`].
+    /// Send `task` to `target` exactly once, waiting at most `timeout` for the result.
     async fn send_task_once(
         &self,
         task: &TaskEnvelope,
         target: SocketAddrV4,
+        timeout: Option<Duration>,
     ) -> LibResult<TaskResultEnvelope> {
         // The round trip runs on the dispatch runtime, not the caller's: a driver that
         // blocks a current-thread runtime on this future would otherwise starve the
         // socket I/O it is waiting for. Dropping this future aborts the round trip.
         let scheduler = self.clone();
         let task = task.clone();
-        let timeout = self.effective_timeout(&task);
         let round_trip = crate::dispatch_rt::spawn_scoped(async move {
             match timeout {
                 Some(timeout) => {
@@ -165,6 +165,17 @@ impl DistributedScheduler {
         task: &TaskEnvelope,
         preferred: Option<SocketAddrV4>,
     ) -> LibResult<(TaskResultEnvelope, SocketAddrV4)> {
+        self.submit_native_task_timed(task, preferred, self.effective_timeout(task))
+            .await
+    }
+
+    /// [`submit_native_task`](Self::submit_native_task) waiting at most `timeout` per attempt.
+    pub(crate) async fn submit_native_task_timed(
+        &self,
+        task: &TaskEnvelope,
+        preferred: Option<SocketAddrV4>,
+        timeout: Option<Duration>,
+    ) -> LibResult<(TaskResultEnvelope, SocketAddrV4)> {
         let mut last_err = None;
         'retry: for attempt in 0..=self.max_failures {
             // First attempt honours the locality hint; retries use capacity round-robin.
@@ -189,7 +200,7 @@ impl DistributedScheduler {
                 None => (task, &[]),
             };
 
-            match self.send_task_once(dispatch_task, target).await {
+            match self.send_task_once(dispatch_task, target, timeout).await {
                 Ok(result) => {
                     if is_broadcast_cache_miss(&result) {
                         self.broadcast_sent.remove(&target);

@@ -13,6 +13,7 @@ use datafusion::prelude::{CsvReadOptions, JsonReadOptions, ParquetReadOptions, S
 
 use crate::conf::{AtomicSqlConfig, QueryLimits};
 use crate::dataframe::DataFrame;
+use crate::distributed::{self, DistributedQuery};
 use crate::errors::{AtomicSqlError, Result};
 use crate::rdd_table::RddTableProvider;
 use crate::stages::{StageSplitter, plan_for_stages};
@@ -265,6 +266,33 @@ impl AtomicSqlContext {
     pub async fn sql(&self, query: &str) -> Result<DataFrame> {
         let df = self.session.sql(query).await?;
         Ok(DataFrame::new(df))
+    }
+
+    /// Run `query` as stages of tasks on the workers of the compute context.
+    ///
+    /// Each stage is serialized and sent to workers; scans read their own files there (the same
+    /// paths or object-store URLs must be reachable from every worker), partial aggregates run
+    /// there, and stage outputs move between workers through their shuffle stores. Only the
+    /// final stage's rows return to the driver. The context's [`QueryLimits`] apply per task and
+    /// to the whole job.
+    ///
+    /// Without a distributed compute context the staged plan runs in this process
+    /// (`Placement::Driver`).
+    ///
+    /// # Errors
+    ///
+    /// [`AtomicSqlError::DriverOnly`] when the query reads an RDD-backed table (use [`sql`](Self::sql),
+    /// which runs on the driver); [`AtomicSqlError::Unsupported`] or [`AtomicSqlError::Split`] when
+    /// a plan node cannot be serialized or split; typed limit, timeout and stage errors otherwise.
+    pub async fn sql_distributed(&self, query: &str) -> Result<DistributedQuery> {
+        let limits = self
+            .session
+            .state()
+            .config()
+            .get_extension::<QueryLimits>()
+            .map(|limits| (*limits).clone())
+            .unwrap_or_default();
+        distributed::run(&self.session, self.sc.as_ref(), query, &limits).await
     }
 
     /// Describe how `query` would split into distributed stages: each stage's id, task count,

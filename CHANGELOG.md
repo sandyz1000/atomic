@@ -117,6 +117,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `FileStreamSource`.
 - `StreamingContext` checkpoints record batch timing only; the type documentation says so.
 
+### Distributed SQL
+
+- `AtomicSqlContext::sql_distributed` runs a query as stages of tasks on the workers of a
+  distributed `Context`. The driver splits the physical plan with `StageSplitter` and
+  serializes each stage with `AtomicPhysicalCodec` (`datafusion-proto` bytes, the one non-rkyv
+  payload, carried inside the rkyv envelope). `EngineAction::SqlStage` and `SqlStagePayload` are
+  new; wire schema 4. Scans read their own files on the workers, one task per file group;
+  partial aggregates, joins, sorts and windows run there; only the final stage's rows return to
+  the driver. A context without workers runs the staged plan on the driver.
+- Stage output is stored in the producing worker's shuffle cache under `(shuffle id, task,
+  bucket)` as Arrow IPC frames and served by the existing `ShuffleManager`. The new
+  `ShuffleFetcher::fetch_buckets_at` reads raw buckets with late-bound locations. Every task
+  stores every bucket, so a missing key is a lost output, never an empty bucket.
+- `DistributedScheduler::run_sql_job` schedules the stage graph through the existing dispatch
+  path: capacity, transport retries, capability checks, `job_timeout`, `cancel_job`. A task that
+  cannot read an upstream output fails with `FetchFailed`; the scheduler reruns only the lost
+  upstream tasks (every output of that stage on the dead server, once) and then the reader.
+  `SqlStageStats` reports tasks, dispatches, reruns, workers and bytes returned to the driver
+  per stage; `set_sql_observer` reports stage start and finish.
+- Per-task limits from `QueryLimits`: memory pool with spill, wall-clock timeout, result row
+  cap. Failures are typed (`SqlFailure`, `SchedulerError::SqlTask`, `AtomicSqlError`) and never
+  take a worker down. A worker stops a running stage task when the driver closes its
+  connection (job cancelled, timed out or driver died).
+- A query over an RDD-backed table fails `sql_distributed` with `AtomicSqlError::DriverOnly`;
+  `sql()` still runs it on the driver. Workers refuse write nodes.
+- `atomic-sql` registers the `SqlStage` handler as a task, so a binary without `atomic-sql` has
+  a different registry fingerprint and receives no SQL stage.
+- Tests: scheduler tests over scripted workers, worker-handler tests over an in-memory store,
+  and real-process cluster tests that run the 62-query TPC-H-shaped corpus over Parquet files
+  with 1, 2 and 3 workers and compare every result with plain DataFusion, plus fault tests
+  (worker killed after the map stage, mid-reduce and during a fetch; all workers killed; worker
+  restarted empty; memory bomb; row cap; cancellation; timeout; driver killed).
+
 ### Deploy
 
 - `deploy/Dockerfile` builds with Rust 1.90 and runs as a non-root user; the new

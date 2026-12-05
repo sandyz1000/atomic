@@ -27,10 +27,13 @@ path = "integration/main.rs"
 [dependencies]
 atomic-compute = { workspace = true }
 atomic-data = { workspace = true }
+atomic-scheduler = { workspace = true }
 atomic-simtest = { workspace = true }
+atomic-sql = { workspace = true }
 atomic-streaming = { workspace = true }
 atomic-structured = { workspace = true }
 datafusion = { workspace = true }
+tokio = { workspace = true }
 serde_json = { workspace = true }
 env_logger = { workspace = true }
 clap = { workspace = true }

@@ -42,6 +42,30 @@ pub enum AtomicSqlError {
 
     #[error("plan cannot run in stages: {0}")]
     Split(#[from] SplitError),
+
+    /// The query reads data that exists only in driver memory, so it cannot run on workers.
+    #[error("{0}")]
+    DriverOnly(String),
+
+    /// A stage holds something a worker will not or cannot run.
+    #[error("unsupported in distributed SQL: {0}")]
+    Unsupported(String),
+
+    /// A stage task failed on a worker.
+    #[error("stage {stage_id} task {task} failed: {message}")]
+    Stage {
+        stage_id: u32,
+        task: usize,
+        message: String,
+    },
+
+    #[error("query job {0} was cancelled")]
+    Cancelled(usize),
+
+    /// The cluster could not run the job: no worker could take a task, retries ran out, or a
+    /// lost shuffle output could not be recovered.
+    #[error("distributed execution failed: {0}")]
+    Distributed(String),
 }
 
 impl From<DataFusionError> for AtomicSqlError {

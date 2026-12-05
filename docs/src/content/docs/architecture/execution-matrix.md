@@ -19,7 +19,8 @@ started with `--worker` (or the `atomic-worker` binary) that receive `TaskEnvelo
 | Shuffle ops (`reduce_by_key`, `group_by_key`, `aggregate_by_key_task`, `join`, `cogroup`, `sort_by_key`) | Map side: the preceding steps, then partitioning and writing buckets to the worker's shuffle cache | Reduce side: fetching buckets over HTTP and merging them with the aggregator |
 | Actions with a task (`reduce_task`, `fold_task`, `for_each_task`, builtin `max`/`min`) | The per-partition reduction | Combining per-partition results |
 | Actions without a task (`collect`, `count`, `take`, `first`, `top`, closure `reduce`, `for_each`) | The preceding `_task` steps | Receiving every partition's bytes; counting, taking and closure bodies |
-| SQL (`atomic-sql`) | Nothing | Planning, every DataFusion operator, file reads, `RddScanExec` |
+| SQL, `sql_distributed` (`atomic-sql`) | Stage tasks: file scans, filters, partial aggregates, joins, sorts, windows; the final stage | Parsing, planning, stage splitting and plan serialization; receiving the final rows |
+| SQL, `sql()` and RDD-backed tables | Nothing | Planning, every DataFusion operator, file reads, `RddScanExec` |
 | DStream (`atomic-streaming`) | `DistributedSource` reads (file splits, Kafka offsets); `map_with_state` shard merges | The batch loop, closure transforms, windows, `update_state_by_key`, output operations |
 | Structured streaming (`atomic-structured`) | State merges when `.distributed(n)` is set; `KafkaDirectSource` reads when given a distributed context | Source reads, per-batch SQL, window and join engines (without `.distributed`), sinks, checkpoints |
 | Graph (`atomic-graph`) | Per-edge `send` tasks and vertex programs | Message collection each superstep, reduce side of the message shuffle, triangle count and component bookkeeping |
@@ -76,14 +77,39 @@ each partition after the merge. See [Shuffle](/architecture/shuffle/).
 
 ## SQL
 
-`AtomicSqlContext` wraps a DataFusion `SessionContext`. DataFusion plans the query and
-runs every operator (scan, filter, aggregate, join, sort) on the driver. An RDD-backed
-table is read one partition at a time by `RddScanExec`, which calls
-`Context::run_job_with_partitions` on the driver scheduler. `RddTableProvider::scan`
-ignores filters and limits. Parquet, CSV and JSON files are read by DataFusion's file
-sources on the driver. Python SQL UDFs are driver-local.
+`AtomicSqlContext` wraps a DataFusion `SessionContext` and has two execution paths.
 
-SQL speed and size are bounded by one machine regardless of worker count.
+**`sql()` runs on the driver.** DataFusion plans the query and runs every operator (scan,
+filter, aggregate, join, sort) in the driver process. An RDD-backed table is read one
+partition at a time by `RddScanExec`, which calls `Context::run_job_with_partitions` on the
+driver scheduler. `RddTableProvider::scan` ignores filters and limits. Parquet, CSV and JSON
+files are read by DataFusion's file sources on the driver. Python SQL UDFs are driver-local.
+SQL speed and size on this path are bounded by one machine regardless of worker count.
+
+**`sql_distributed()` runs stages on workers.** The driver plans the query, splits the
+physical plan into stages at the nodes that move rows between partitions (hash
+repartition, coalesce, sort-preserving merge, broadcast join build sides), and serializes
+each stage with `datafusion-proto`. The scheduler sends one `SqlStage` task per output
+partition of a stage, through the same dispatch path as every other task:
+
+- A scan stage opens its own files on the worker, one task per DataFusion file group. The
+  driver never reads a scan partition. Paths and object-store URLs must resolve on every
+  worker; credentials come from the worker's environment.
+- A task stores its output as Arrow IPC buckets in the worker's shuffle cache, keyed
+  `(shuffle id, task, bucket)`, and the worker's `ShuffleManager` serves them over HTTP.
+- A downstream task fetches its bucket from every upstream task through its own
+  `ShuffleFetcher`. The locations are bound when the task is dispatched. A lost upstream
+  output fails the reader with `FetchFailed`; the scheduler reruns only the lost upstream
+  tasks and then the reader.
+- The final stage runs on a worker and returns its rows to the driver.
+- `QueryLimits` apply per task (memory pool with spill, timeout, row cap) and to the whole
+  job (timeout, row count). Cancelling the job stops the tasks on the workers.
+
+Stays on the driver in distributed SQL: parsing, optimization, stage splitting, plan
+serialization, the stage scheduler and collection of the final rows. RDD-backed tables are
+refused by `sql_distributed` with `AtomicSqlError::DriverOnly`; they run through `sql()`.
+User-defined functions are not shipped to workers. Driver and workers must be the same
+build, because join and aggregate bucketing uses a build-specific hash.
 
 ## DStream
 

@@ -23,6 +23,7 @@ mod pipeline_diff;
 pub mod reduce_stage;
 mod shuffle_wordcount;
 mod sort_by_task;
+mod sql_cluster;
 mod staged_compose;
 mod staged_shuffle_terminal_action;
 mod unstaged_shuffle;
@@ -47,6 +48,7 @@ pub enum Scenario {
     WideChain,
     SlowReduce,
     PanicTask,
+    SqlCluster,
 }
 
 pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
@@ -68,5 +70,6 @@ pub fn run(scenario: Scenario, ctx: &Arc<Context>) -> Result<(), Box<dyn Error>>
         Scenario::WideChain => reduce_stage::run_wide_chain(ctx),
         Scenario::SlowReduce => reduce_stage::run_slow_reduce(ctx),
         Scenario::PanicTask => reduce_stage::run_panic_task(ctx),
+        Scenario::SqlCluster => sql_cluster::run_driver(ctx),
     }
 }

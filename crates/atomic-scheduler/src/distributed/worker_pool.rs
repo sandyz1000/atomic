@@ -8,7 +8,8 @@ use std::{
 };
 
 use atomic_data::distributed::{
-    EngineAction, ShuffleMapPayload, Step, StepKind, WorkerCapabilities, decode_payload,
+    EngineAction, SQL_STAGE_KEY, ShuffleMapPayload, Step, StepKind, WorkerCapabilities,
+    decode_payload,
 };
 use atomic_data::tls::TlsContext;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -421,6 +422,8 @@ impl DistributedScheduler {
             }
             // The reduce handler is a registered task; the step's own name is only a label.
             StepKind::Engine(EngineAction::ShuffleReduce { reduce_key, .. }) => reduce_key.clone(),
+            // The SQL stage handler is a registered task under a fixed key.
+            StepKind::Engine(EngineAction::SqlStage) => SQL_STAGE_KEY.to_string(),
             _ => op.task_name.clone(),
         }
     }

@@ -57,6 +57,7 @@ pub mod rdd;
 pub mod registry;
 pub mod runtimes;
 pub mod sandbox;
+pub mod task_cancel;
 pub mod task_traits;
 pub use atomic_data::tls;
 

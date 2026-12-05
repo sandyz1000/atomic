@@ -25,6 +25,15 @@ pub enum SchedulerError {
     #[error("task failed: {0}")]
     TaskFailed(String),
 
+    /// A SQL stage task failed in a way the driver can tell apart (memory, timeout, row cap,
+    /// plan decode).
+    #[error("sql stage {stage_id} task {task} failed: {}", failure.message)]
+    SqlTask {
+        stage_id: u32,
+        task: usize,
+        failure: atomic_data::distributed::SqlFailure,
+    },
+
     /// A task (or stage) exceeded the per-task failure limit.
     #[error("max task failures reached: {0}")]
     MaxTaskFailures(String),

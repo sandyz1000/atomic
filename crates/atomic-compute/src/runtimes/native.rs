@@ -4,9 +4,9 @@ use atomic_data::accumulator;
 use atomic_data::broadcast;
 use atomic_data::cache::worker_partition_cache;
 use atomic_data::distributed::{
-    EngineAction, FetchFailedInfo, FileSplitPayload, ResultStatus, ShuffleMapPayload,
-    ShuffleReducePayload, StateMergePayload, Step, StepKind, TaskAction, TaskEnvelope,
-    TaskResultEnvelope, TaskRuntime, WireEncode, decode_payload,
+    EngineAction, FetchFailedInfo, FileSplitPayload, ResultStatus, SQL_STAGE_KEY,
+    ShuffleMapPayload, ShuffleReducePayload, StateMergePayload, Step, StepKind, TaskAction,
+    TaskEnvelope, TaskResultEnvelope, TaskRuntime, WireEncode, decode_payload,
 };
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -114,6 +114,22 @@ impl Dispatcher for NativeDispatcher {
                     ComputeError::InvalidPayload(format!("shuffle reduce ctx encode: {e}"))
                 })?;
                 Ok(entry.call(&TaskAction::Map, &ctx_bytes, data)?)
+            }
+            StepKind::Engine(EngineAction::SqlStage) => {
+                // The handler lives in atomic-sql (this crate cannot depend on it) and
+                // registers itself as a task, so a binary without it has a different
+                // fingerprint and is refused before it receives a plan. Reaching this error
+                // means the registry check was bypassed.
+                let entry = TASK_REGISTRY.get(SQL_STAGE_KEY).ok_or_else(|| {
+                    ComputeError::UnknownOperation(format!(
+                        "no SQL stage handler registered ('{SQL_STAGE_KEY}'); \
+                         link atomic-sql into this binary"
+                    ))
+                })?;
+                // The task index travels as the handler's `data`, because the handler ABI
+                // has no partition argument.
+                let task_index = (partition_id as u64).to_le_bytes();
+                Ok(entry.call(&TaskAction::Map, &op.payload, &task_index)?)
             }
             StepKind::Engine(EngineAction::Cache { rdd_id }) => {
                 // Terminal identity op: store this partition's bytes for later reuse.
@@ -368,7 +384,12 @@ fn build_result_envelope(
     let shuffle_server_uri = task
         .steps
         .iter()
-        .any(|op| matches!(op.kind, StepKind::Engine(EngineAction::ShuffleMap { .. })))
+        .any(|op| {
+            matches!(
+                op.kind,
+                StepKind::Engine(EngineAction::ShuffleMap { .. } | EngineAction::SqlStage)
+            )
+        })
         .then(atomic_data::env::get_shuffle_server_uri)
         .flatten();
 
@@ -675,6 +696,20 @@ mod tests {
         let result = backend.execute("test-worker", &task).unwrap();
         assert_eq!(result.status, ResultStatus::FatalFailure);
         assert!(result.error.unwrap().contains("no.such.op"));
+    }
+
+    #[test]
+    fn sql_stage_unlinked_fatal() {
+        // This crate's own tests link no SQL handler: the step fails typed, no panic.
+        let task = make_task(
+            "sql-stage-1",
+            StepKind::Engine(EngineAction::SqlStage),
+            TaskRuntime::Native,
+            vec![],
+        );
+        let result = ComputeEngine::default().execute("w", &task).unwrap();
+        assert_eq!(result.status, ResultStatus::FatalFailure);
+        assert!(result.error.unwrap().contains("link atomic-sql"));
     }
 
     #[test]

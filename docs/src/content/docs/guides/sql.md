@@ -26,11 +26,54 @@ Parquet, CSV, and JSON readers are built in. Avro needs the `avro` cargo feature
 
 ## Where SQL runs
 
-DataFusion plans the query and runs every operator on the driver: scan, filter,
-projection, aggregation, join and sort. Worker count does not change SQL speed or the
-size of data a query can handle; both are bounded by the driver machine. Parquet, CSV
-and JSON files are read by DataFusion's file sources on the driver, and Python SQL
-UDFs run on the driver. See the [Execution Matrix](/architecture/execution-matrix/).
+`ctx.sql(..)` plans the query and runs every operator on the driver: scan, filter,
+projection, aggregation, join and sort. Worker count does not change its speed or the size
+of data it can handle. Parquet, CSV and JSON files are read by DataFusion's file sources on
+the driver, and Python SQL UDFs run on the driver.
+
+`ctx.sql_distributed(..)` runs the query as stages on the workers of a distributed
+`Context`. Scans read their own files on the workers (one task per file group), partial
+aggregates and joins run there, stage outputs move between workers through their shuffle
+stores, and only the final stage's rows return to the driver:
+
+```rust
+let sc = Context::new_with_config(Config::distributed_driver(local_ip, workers))?;
+let ctx = AtomicSqlContext::builder()
+    .compute(sc)
+    .limits(QueryLimits::default().with_max_rows(100_000).with_timeout(Duration::from_secs(60)))
+    .build()?;
+ctx.register_parquet("events", "/shared/events", Default::default()).await?;
+
+let result = ctx.sql_distributed("SELECT user_id, COUNT(*) FROM events GROUP BY 1").await?;
+println!("{}", result.plan);      // the stages
+for stage in &result.stages {     // tasks, reruns, which workers ran them
+    println!("{stage:?}");
+}
+```
+
+Requirements and limits:
+
+- Every worker must open the same paths or URLs. A shared filesystem path works; object
+  stores need a worker binary that registers them (`atomic_sql::distributed::set_runtime_hook`),
+  with credentials from the worker's environment. No object store beyond the local
+  filesystem is tested.
+- Tables registered from RDDs run on the driver: `sql_distributed` returns
+  `AtomicSqlError::DriverOnly` ("RDD-backed tables run on the driver; distributed SQL reads
+  files"). Use `sql()` for them.
+- A table registered from in-memory batches is embedded in every stage plan that reads it;
+  keep it small.
+- UDFs are not shipped; a plan that names one fails on the worker with a typed error.
+- Driver and workers must be the same build and architecture.
+- Without workers (a local `Context` or none), `sql_distributed` runs the staged plan in
+  the driver process.
+- A worker lost mid-query costs only the tasks it held: the scheduler reruns them and
+  retries the readers. Shuffle output of a finished query stays in the workers' shuffle
+  caches until the worker restarts.
+
+Limits from `QueryLimits` apply per task on the workers: `memory_bytes` is each task's
+memory pool (operators spill to disk under it), `timeout` stops tasks and the job, and
+`max_rows` fails a result that is too large. Each failure is a typed `AtomicSqlError`, and
+the workers keep running. See the [Execution Matrix](/architecture/execution-matrix/).
 
 ## RDD-backed tables
 

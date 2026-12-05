@@ -87,8 +87,9 @@ one registry entry.
   the same binary with `--worker --port N`.
 
 Distributed mode does not move every step to workers. Source data, the reduce side
-of shuffles, closure transforms, SQL, and parts of streaming and graph jobs run on the
-driver. The [Execution Matrix](/architecture/execution-matrix/) lists them per API.
+of shuffles, closure transforms, `sql()` and RDD-backed SQL tables, and parts of streaming
+and graph jobs run on the driver. `sql_distributed` runs file-backed SQL as stages on workers.
+The [Execution Matrix](/architecture/execution-matrix/) lists them per API.
 
 ## Related pages
 

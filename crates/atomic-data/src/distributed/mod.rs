@@ -2,12 +2,14 @@ use rkyv::{de::pooling::Pool, rancor::Error, ser::allocator::ArenaHandle, util::
 
 mod capabilities;
 mod envelope;
+mod sql_stage;
 mod transport;
 mod wire;
 pub mod wire_arrow;
 
 pub use capabilities::*;
 pub use envelope::*;
+pub use sql_stage::*;
 pub use transport::*;
 pub use wire::*;
 
@@ -24,8 +26,11 @@ pub const WIRE_SCHEMA_V2: u16 = 2;
 /// `ResultStatus::FetchFailed`.
 pub const WIRE_SCHEMA_V3: u16 = 3;
 
+/// Wire schema 4: adds `EngineAction::SqlStage` and its payload types.
+pub const WIRE_SCHEMA_V4: u16 = 4;
+
 /// The schema version this build writes and the only one it accepts on decode.
-pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V3;
+pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V4;
 
 /// Decode an rkyv-encoded value from a byte slice.
 pub fn decode_payload<T: WireDecode>(bytes: &[u8]) -> crate::error::DataResult<T> {
@@ -185,6 +190,7 @@ mod tests {
             | EngineAction::ReadFileSplit
             | EngineAction::MergeState { .. }
             | EngineAction::ShuffleReduce { .. }
+            | EngineAction::SqlStage
             | EngineAction::CombineByKey { .. } => true,
             #[cfg(feature = "kafka")]
             EngineAction::KafkaConsume => true,

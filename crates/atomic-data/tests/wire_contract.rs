@@ -4,8 +4,9 @@
 use atomic_data::accumulator::{Accumulator, drain_deltas};
 use atomic_data::broadcast::{BROADCAST_CACHE_MISS, BroadcastVar};
 use atomic_data::distributed::{
-    EngineAction, FetchFailedInfo, ReduceKind, ResultStatus, ShuffleReducePayload, StepKind,
-    TaskEnvelope, TaskResultEnvelope, TaskRuntime, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3,
+    EngineAction, FetchFailedInfo, ReduceKind, ResultStatus, ShuffleReducePayload, SqlFailure,
+    SqlFailureKind, SqlStageInputRef, SqlStagePayload, SqlTaskLimits, StepKind, TaskEnvelope,
+    TaskResultEnvelope, TaskRuntime, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3, WIRE_SCHEMA_V4,
     WIRE_SCHEMA_VERSION, WireDecode, WireEncode, WorkerCapabilities,
 };
 use atomic_data::error::DataError;
@@ -50,7 +51,7 @@ fn test_caps_version_checked() {
 
 #[test]
 fn test_old_schema_rejected() {
-    for old in [1, WIRE_SCHEMA_V2] {
+    for old in [1, WIRE_SCHEMA_V2, WIRE_SCHEMA_V3] {
         let mut task = envelope();
         task.version = old;
         let bytes = task.encode_wire().expect("encode");
@@ -65,9 +66,9 @@ fn test_old_schema_rejected() {
 }
 
 #[test]
-fn test_current_schema_v3() {
-    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V3);
-    assert_eq!(envelope().version, 3);
+fn test_current_schema_v4() {
+    assert_eq!(WIRE_SCHEMA_VERSION, WIRE_SCHEMA_V4);
+    assert_eq!(envelope().version, 4);
 }
 
 #[test]
@@ -98,6 +99,65 @@ fn test_reduce_step_roundtrip() {
     assert_eq!(
         ShuffleReducePayload::decode_wire(&decoded.steps[0].payload).unwrap(),
         payload
+    );
+}
+
+#[test]
+fn test_sql_step_roundtrip() {
+    let payload = SqlStagePayload {
+        stage_id: 2,
+        plan_bytes: vec![9; 64],
+        output_shuffle_id: Some(11),
+        inputs: vec![SqlStageInputRef {
+            stage_id: 1,
+            shuffle_id: 10,
+            locations: vec![Some("http://10.0.0.1:9000".into()), None],
+        }],
+        limits: SqlTaskLimits {
+            memory_bytes: 1 << 20,
+            spill_bytes: 0,
+            timeout_ms: 5_000,
+            max_result_rows: 50,
+        },
+    };
+    let step = payload.clone().into_step().unwrap();
+    let task = TaskEnvelope::new(
+        1,
+        2,
+        3,
+        0,
+        4,
+        "t".into(),
+        vec![step],
+        7_u64.to_le_bytes().to_vec(),
+    );
+    let decoded = TaskEnvelope::decode_wire(&task.encode_wire().unwrap()).unwrap();
+    assert_eq!(
+        decoded.steps[0].kind,
+        StepKind::Engine(EngineAction::SqlStage)
+    );
+    assert_eq!(
+        SqlStagePayload::decode_wire(&decoded.steps[0].payload).unwrap(),
+        payload
+    );
+}
+
+#[test]
+fn test_sql_failure_typed() {
+    let failure = SqlFailure::new(SqlFailureKind::Timeout, "stage 3 task 1 exceeded 5s");
+    let result = TaskResultEnvelope::fatal_failure(
+        1,
+        2,
+        3,
+        0,
+        4,
+        "w".into(),
+        format!("pipeline: {}", failure.to_line()),
+    );
+    let decoded = TaskResultEnvelope::decode_wire(&result.encode_wire().unwrap()).unwrap();
+    assert_eq!(
+        SqlFailure::find_in(&decoded.error.expect("error")),
+        Some(failure)
     );
 }
 
