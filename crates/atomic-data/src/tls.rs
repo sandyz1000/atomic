@@ -31,6 +31,15 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, Stream
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+/// The crypto provider every Atomic TLS configuration names.
+///
+/// A configuration built with `ClientConfig::builder()` picks the provider from rustls's
+/// crate features and panics when two are enabled. Another dependency in the build, such as an
+/// HTTP client for object stores, may enable the second one, so Atomic names its own.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// How long a TLS handshake may take before the connection is dropped.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -146,14 +155,21 @@ impl TlsContext {
         let key = load_key(&files.key)?;
         let roots = load_roots(&files.ca_cert)?;
 
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots.clone()))
-            .build()
-            .map_err(|e| TlsError::Invalid(e.to_string()))?;
-        let server = ServerConfig::builder()
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots.clone()),
+            crypto_provider(),
+        )
+        .build()
+        .map_err(|e| TlsError::Invalid(e.to_string()))?;
+        let server = ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TlsError::Invalid(e.to_string()))?
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain.clone(), key.clone_key())
             .map_err(|e| TlsError::Invalid(e.to_string()))?;
-        let client = ClientConfig::builder()
+        let client = ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| TlsError::Invalid(e.to_string()))?
             .with_root_certificates(roots)
             .with_client_auth_cert(chain, key)
             .map_err(|e| TlsError::Invalid(e.to_string()))?;
