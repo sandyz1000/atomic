@@ -5,12 +5,16 @@
 //!
 //! - `ATOMIC_SQL_DATA`: directory of Parquet tables, one sub-directory per table (required);
 //! - `ATOMIC_SQL_QUERIES`: comma-separated corpus query names (default: all of them);
-//! - `ATOMIC_SQL_SQL`: one literal query to run instead of the corpus, with no oracle;
+//! - `ATOMIC_SQL_SQL`: one literal query to run instead of the corpus; with `ATOMIC_SQL_ORACLE=1`
+//!   its rows are compared with plain DataFusion as an unordered multiset;
 //! - `ATOMIC_SQL_PARALLELISM`: target partitions of the plan (default 4);
 //! - `ATOMIC_SQL_MEMORY_BYTES`, `ATOMIC_SQL_MAX_ROWS`, `ATOMIC_SQL_TIMEOUT_MS`: query limits;
 //! - `ATOMIC_SQL_PAUSE_STAGE`, `ATOMIC_SQL_PAUSE_MS`: after that stage finishes, wait, so a
 //!   test can act between stages;
 //! - `ATOMIC_SQL_CANCEL_MS`: cancel every job of the context after that long.
+//!
+//! The binary registers the scalar UDF `double_it(BIGINT) -> BIGINT` with `register_scalar_udf!`,
+//! so a query can name it on every worker.
 //!
 //! Output, one line each on stdout: `EVENT started <stage>` and `EVENT finished <stage>
 //! <json stats>` as stages progress, then `RESULT <json>` per query.
@@ -25,7 +29,13 @@ use atomic_scheduler::{SqlJobObserver, SqlStageEvent, SqlStageStats};
 use atomic_sql::conf::{AtomicSqlConfig, QueryLimits};
 use atomic_sql::context::AtomicSqlContext;
 use atomic_sql::errors::AtomicSqlError;
+use atomic_sql::register_scalar_udf;
+use atomic_sql::udf_registry::register_scalar_udfs;
+use datafusion::arrow::array::Int64Array;
+use datafusion::arrow::datatypes::DataType;
+use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig};
 use serde_json::{Value, json};
 
@@ -39,6 +49,26 @@ mod corpus;
 
 use compare::{Order, compare};
 use corpus::TPCH;
+
+fn double_it() -> ScalarUDF {
+    create_udf(
+        "double_it",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Immutable,
+        Arc::new(|args: &[ColumnarValue]| {
+            let array = args[0].clone().into_array(1)?;
+            let values = array
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or_else(|| DataFusionError::Internal("double_it takes BIGINT".into()))?;
+            let doubled: Int64Array = values.iter().map(|v| v.map(|v| v * 2)).collect();
+            Ok(ColumnarValue::Array(Arc::new(doubled)))
+        }),
+    )
+}
+
+register_scalar_udf!("double_it", || double_it());
 
 fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
@@ -77,6 +107,17 @@ pub fn run_driver(ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
         let oracle = SessionContext::new_with_config(
             SessionConfig::new().with_target_partitions(parallelism),
         );
+        register_scalar_udfs(&oracle)?;
+        if env_var("ATOMIC_SQL_GHOST").is_some() {
+            // Known to the driver's session only: no worker has it in its registry.
+            sql.inner().register_udf(create_udf(
+                "ghost",
+                vec![DataType::Int64],
+                DataType::Int64,
+                Volatility::Immutable,
+                Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+            ));
+        }
         for table in tables(&data)? {
             let path = data.join(&table);
             let path = path.to_string_lossy();
@@ -88,7 +129,12 @@ pub fn run_driver(ctx: &Arc<Context>) -> Result<(), Box<dyn Error>> {
         }
 
         if let Some(query) = env_var("ATOMIC_SQL_SQL") {
-            report("literal", run_literal(&sql, &query).await);
+            let outcome = if env_var("ATOMIC_SQL_ORACLE").is_some() {
+                run_checked(&sql, &oracle, &query, Order::Unordered).await
+            } else {
+                run_literal(&sql, &query).await
+            };
+            report("literal", outcome);
             return Ok(());
         }
         let wanted: Option<Vec<String>> = env_var("ATOMIC_SQL_QUERIES")

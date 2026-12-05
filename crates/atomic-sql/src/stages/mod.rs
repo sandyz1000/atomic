@@ -26,7 +26,7 @@ mod writer;
 use std::sync::Arc;
 
 use datafusion::error::DataFusionError;
-use datafusion::execution::context::SessionContext;
+use datafusion::execution::context::{SQLOptions, SessionContext};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
 
@@ -62,7 +62,16 @@ pub async fn plan_for_stages(
     session: &SessionContext,
     sql: &str,
 ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
-    let (mut state, plan) = session.sql(sql).await?.into_parts();
+    plan_for_stages_with(session, sql, SQLOptions::new()).await
+}
+
+/// [`plan_for_stages`] accepting only the statements `options` allows.
+pub async fn plan_for_stages_with(
+    session: &SessionContext,
+    sql: &str,
+    options: SQLOptions,
+) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+    let (mut state, plan) = session.sql_with_options(sql, options).await?.into_parts();
     *state.config_mut() = configure_session(state.config().clone());
     state.create_physical_plan(&plan).await
 }

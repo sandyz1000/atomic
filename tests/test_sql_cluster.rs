@@ -612,3 +612,64 @@ fn test_row_cap() {
     );
     assert_cluster_serves(&cluster);
 }
+
+/// A scalar UDF registered with `register_scalar_udf!` in the shared binary runs on both
+/// workers: the plan names it, each worker builds it from its own registry, and the rows match
+/// plain DataFusion running the same function.
+#[test]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
+fn test_udf_workers() {
+    let cluster = LocalCluster::start(&integration_bin(), 2).expect("cluster");
+    let run = run(
+        &cluster,
+        &[
+            (
+                "ATOMIC_SQL_SQL",
+                "SELECT l_returnflag, SUM(double_it(l_orderkey)) AS s, COUNT(*) AS n \
+                 FROM lineitem GROUP BY l_returnflag"
+                    .to_string(),
+            ),
+            ("ATOMIC_SQL_ORACLE", "1".to_string()),
+        ],
+        WITHIN,
+    );
+    assert!(run.success, "driver failed: {}", run.stderr);
+    let result = run.result("literal");
+    assert_eq!(result["ok"], true, "{}: {}", result["diff"], run.stderr);
+    assert_eq!(result["placement"], "Workers");
+    assert!(
+        result["rows"].as_u64().expect("rows") >= 2,
+        "no grouped rows came back: {result}"
+    );
+    let first = &result["stages"].as_array().expect("stages")[0];
+    assert_eq!(
+        first["workers"].as_object().expect("workers").len(),
+        2,
+        "the scan did not use both workers"
+    );
+}
+
+/// A plan that names a UDF the workers do not know fails with a typed stage error instead of
+/// running something else. The driver registers `ghost` in its own session only.
+#[test]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
+fn test_udf_unknown() {
+    let cluster = LocalCluster::start(&integration_bin(), 2).expect("cluster");
+    let run = run(
+        &cluster,
+        &[
+            (
+                "ATOMIC_SQL_SQL",
+                "SELECT ghost(l_orderkey) FROM lineitem".to_string(),
+            ),
+            ("ATOMIC_SQL_GHOST", "1".to_string()),
+        ],
+        WITHIN,
+    );
+    let result = run.result("literal");
+    assert_eq!(result["error_kind"], "stage", "{result} {}", run.stderr);
+    assert!(
+        result["error"].as_str().expect("error").contains("ghost"),
+        "{result}"
+    );
+}

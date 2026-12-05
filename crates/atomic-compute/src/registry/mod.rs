@@ -161,10 +161,19 @@ pub static TASK_REGISTRY: Lazy<HashMap<&'static str, &'static TaskEntry>> = Lazy
 /// The driver checks this against each worker's advertised fingerprint during
 /// registration. A mismatch means the binaries diverged — redeploy workers.
 pub static REGISTRY_FINGERPRINT: Lazy<u64> = Lazy::new(|| {
-    let mut entries: Vec<(&str, u64)> = inventory::iter::<TaskEntry>
-        .into_iter()
-        .map(|e| (e.task_name, effective_body_hash(e)))
-        .collect();
+    fingerprint_of(
+        inventory::iter::<TaskEntry>
+            .into_iter()
+            .map(|e| (e.task_name, effective_body_hash(e))),
+    )
+});
+
+/// Fold `(task_name, hash)` pairs into a registry fingerprint, whatever order they arrive in.
+///
+/// [`REGISTRY_FINGERPRINT`] is this over every compiled-in entry. It is public so a test can
+/// state what a binary without some entries would advertise.
+pub fn fingerprint_of<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) -> u64 {
+    let mut entries: Vec<(&str, u64)> = entries.into_iter().collect();
     // Sort for determinism — inventory iteration order is not guaranteed. Equal names sort
     // by hash so identical `task_fn!` duplicates do not depend on link order either.
     entries.sort_unstable();
@@ -173,7 +182,7 @@ pub static REGISTRY_FINGERPRINT: Lazy<u64> = Lazy::new(|| {
         let h = fnv1a_update(h, id.as_bytes());
         fnv1a_update(h, &hash.to_le_bytes())
     })
-});
+}
 
 /// Failure modes of [`invoke_str_task`], one variant per step of the dispatch.
 ///

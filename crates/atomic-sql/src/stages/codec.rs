@@ -1,7 +1,8 @@
 //! Wire encoding of stage plans.
 //!
 //! Plans travel as `datafusion-proto` protobuf. [`AtomicPhysicalCodec`] adds the two Atomic nodes
-//! and delegates everything else to an inner codec, so user codecs for custom UDFs compose.
+//! and resolves registered scalar UDFs by name. Everything else goes to an inner codec, so user
+//! codecs compose.
 //! The bytes are opaque to the transport: callers carry them as `Vec<u8>`.
 
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use prost::Message;
 
 use super::reader::StageReaderExec;
 use super::writer::{IpcCompression, OutputPartitioning, StageWriterExec};
+use crate::udf_registry::{UdfError, lookup_scalar_udf};
 
 const KIND_WRITER: u32 = 1;
 const KIND_READER: u32 = 2;
@@ -216,11 +218,26 @@ impl PhysicalExtensionCodec for AtomicPhysicalCodec {
         }
     }
 
+    /// A registered UDF travels as its name alone: the buffer stays empty, and decoding builds
+    /// the function from this binary's registry. Names the registry does not know go to the
+    /// inner codec, which may know them; if it does not either, the error is
+    /// [`UdfError::Unknown`], wrapped as `DataFusionError::External`.
     fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
-        self.inner.try_decode_udf(name, buf)
+        match lookup_scalar_udf(name) {
+            Ok(udf) => Ok(udf),
+            Err(UdfError::Unknown { .. }) => self.inner.try_decode_udf(name, buf).map_err(|_| {
+                DataFusionError::External(Box::new(UdfError::Unknown {
+                    name: name.to_string(),
+                }))
+            }),
+            Err(other) => Err(DataFusionError::External(Box::new(other))),
+        }
     }
 
     fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        if lookup_scalar_udf(node.name()).is_ok() {
+            return Ok(());
+        }
         self.inner.try_encode_udf(node, buf)
     }
 
