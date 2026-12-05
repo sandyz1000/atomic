@@ -22,7 +22,7 @@ export default defineConfig({
       plugins: [
         starlightTypeDoc({
           entryPoints: ['../crates/atomic-js/index.d.ts'],
-          tsconfig: '../crates/atomic-js/tsconfig.json',
+          tsconfig: './tsconfig.typedoc.json',
           // Output lands in src/content/docs/reference/js/
           output: 'reference/js',
           typeDoc: {
@@ -42,6 +42,7 @@ export default defineConfig({
       sidebar: [
         { label: 'Introduction', link: '/' },
         { label: 'About', link: '/about/' },
+        { label: 'Release Notes', link: '/release-notes/' },
         {
           label: 'Guides',
           items: [
@@ -80,7 +81,7 @@ export default defineConfig({
             },
             {
               label: 'JS API Reference',
-              autogenerate: { directory: 'reference/js' },
+              items: [{ autogenerate: { directory: 'reference/js' } }],
             },
           ],
         },
