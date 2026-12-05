@@ -248,7 +248,7 @@ impl Context {
         };
 
         let dispatched = env::Env::run_in_async_rt(|| {
-            futures::executor::block_on(sched.run_pending_shuffle_stages(rdd, preceding_steps))
+            atomic_scheduler::block_on_job(sched.run_pending_shuffle_stages(rdd, preceding_steps))
         })?;
 
         for stage in dispatched {

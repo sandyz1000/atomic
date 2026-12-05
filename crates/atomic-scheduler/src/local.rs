@@ -136,7 +136,7 @@ impl LocalScheduler {
         let _lock = sched.scheduler_lock.lock();
 
         // Run async code directly - tokio runtime should already be available
-        futures::executor::block_on(async move {
+        crate::dispatch_rt::block_on_job(async move {
             let partitions: Vec<_> = (0..final_rdd.number_of_splits()).collect();
             let listener = ApproxListener::new(evaluator, timeout, partitions.len());
             let jt =
@@ -172,7 +172,7 @@ impl LocalScheduler {
         let _lock = sched.scheduler_lock.lock();
 
         // Run async code directly - tokio runtime should already be available
-        futures::executor::block_on(async move {
+        crate::dispatch_rt::block_on_job(async move {
             let jt = JobTracker::from_scheduler(
                 &*self,
                 func,
@@ -200,7 +200,7 @@ impl LocalScheduler {
         let sched = self.clone();
         let _lock = sched.scheduler_lock.lock();
 
-        futures::executor::block_on(async move {
+        crate::dispatch_rt::block_on_job(async move {
             // Never invoked — `JobTracker::pipeline` being `Some` routes final-stage task
             // construction to `PipelineTask`, not this closure. Exists only so pipeline jobs
             // can reuse `JobTracker`'s single generic shape instead of a second one.

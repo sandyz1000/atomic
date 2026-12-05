@@ -24,6 +24,19 @@ static DISPATCH_RT: LazyLock<Runtime> = LazyLock::new(|| {
         .expect("failed to build the scheduler dispatch runtime")
 });
 
+/// Drive a job's event loop to completion on the calling thread.
+///
+/// The loop is polled by `futures::executor::block_on`, usually from inside a Tokio
+/// runtime's own `block_on` (a `#[tokio::test]`, a driver's `main`). Tokio gives each poll of
+/// that outer future a fixed budget of operations and refreshes it only when the poll
+/// returns; the nested executor never returns until the job is done, so once a long-lived
+/// caller has spent the budget every Tokio resource inside the loop answers `Pending` and
+/// wakes itself at once. The job then spins at full speed without progress. Running the
+/// loop `unconstrained` takes it out of that accounting.
+pub fn block_on_job<F: Future>(fut: F) -> F::Output {
+    futures::executor::block_on(tokio::task::unconstrained(fut))
+}
+
 /// Spawn `fut` on the dispatch runtime. The task keeps running if the handle is dropped.
 pub(crate) fn spawn<F>(fut: F) -> JoinHandle<F::Output>
 where
