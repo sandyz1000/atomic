@@ -10,8 +10,8 @@ backend Atomic integrates with; it just orchestrates the pods.
 
 - `Dockerfile` — multi-stage build of the single binary (override `--build-arg BIN=<pkg>`).
   Runs as a non-root user on a distroless base.
-- `Dockerfile.worker` — the generic `atomic-worker` image with embedded Python (cloudpickle)
-  and V8, for workers that run dynamically shipped Python/JavaScript tasks. Point the chart at
+- `Dockerfile.worker` — the generic `atomic-worker` image with the Python (cloudpickle)
+  and V8 runtimes, for workers that run dynamically shipped Python/JavaScript tasks. Point the chart at
   it with `--set worker.image.repository=myrepo/atomic-worker`.
 - `helm/atomic/` — Helm chart: worker `StatefulSet` + headless `Service`, driver
   `Job`/`Deployment`, `ConfigMap`, auth-token `Secret`, `PodDisruptionBudget`,
@@ -43,7 +43,7 @@ job's task placement to exactly those pods, and deletes them when the job finish
 # The default image build already enables the `k8s` feature (adds kube-rs); a build with
 # `--build-arg FEATURES=` leaves it out.
 helm install demo deploy/helm/atomic \
-  --set image.repository=myrepo/atomic --set image.tag=0.1.0 \
+  --set image.repository=myrepo/atomic --set image.tag=0.1.0-beta.1 \
   --set allocator=kube --set worker.enabled=false
 ```
 
@@ -76,14 +76,14 @@ published once by the project (never built per job, never built per user):
 
 ```bash
 # --image: same as the Build & deploy flow below, wrapped in a one-off Job.
-atomic submit-k8s --image myrepo/atomic:0.1.0 --namespace demo \
-  --dynamic-workers --worker-image myrepo/atomic:0.1.0 -- --my-job-flag foo
+atomic submit-k8s --image myrepo/atomic:0.1.0-beta.1 --namespace demo \
+  --dynamic-workers --worker-image myrepo/atomic:0.1.0-beta.1 -- --my-job-flag foo
 
 # --binary: no image build at all.
 atomic build --target x86_64-unknown-linux-musl
 atomic submit-k8s --binary target/x86_64-unknown-linux-musl/release/my_app \
   --namespace demo --s3-bucket my-staging-bucket \
-  --dynamic-workers --worker-image myrepo/atomic:0.1.0 -- --my-job-flag foo
+  --dynamic-workers --worker-image myrepo/atomic:0.1.0-beta.1 -- --my-job-flag foo
 ```
 
 `--dynamic-workers` makes the Kube allocator available to the submitted driver — the
@@ -96,12 +96,12 @@ point at an existing worker StatefulSet. `kubectl logs -f job/<name> -n <namespa
 
 ```bash
 # 1. Build the image for your app (a workspace package that calls AtomicApp::build()).
-docker build -f deploy/Dockerfile --build-arg BIN=joins -t myrepo/atomic:0.1.0 .
-docker push myrepo/atomic:0.1.0
+docker build -f deploy/Dockerfile --build-arg BIN=joins -t myrepo/atomic:0.1.0-beta.1 .
+docker push myrepo/atomic:0.1.0-beta.1
 
 # 2. Install the chart.
 helm install demo deploy/helm/atomic \
-  --set image.repository=myrepo/atomic --set image.tag=0.1.0 \
+  --set image.repository=myrepo/atomic --set image.tag=0.1.0-beta.1 \
   --set worker.replicas=3
 
 # 3. (optional) enable worker autoscaling.

@@ -6,8 +6,9 @@
 //! controls exactly which offsets each batch reads.
 //!
 //! Advantages over the receiver model:
-//! - Replayable: offsets are checkpointed; on restart or worker loss the same range
-//!   is re-consumed (at-least-once delivery).
+//! - Replayable: the driver tracks the committed offsets; after a worker loss the same range
+//!   is re-consumed (at-least-once delivery). A DStream checkpoint holds timing only, so the
+//!   offsets are not restored after a driver restart.
 //! - Consistent hashing pins each Kafka partition to a preferred worker so the
 //!   rdkafka metadata cache stays warm across batches.
 //! - No block manager — consume is an ordinary `TaskEnvelope` pipeline.

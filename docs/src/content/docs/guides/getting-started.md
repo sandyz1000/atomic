@@ -3,15 +3,33 @@ title: Getting Started
 description: Install Atomic and run your first distributed job in Rust, Python, or TypeScript.
 ---
 
-Atomic is a distributed compute engine built in Rust. It provides a partition-based RDD API with three first-class entry points: Rust (native), Python (`atomic-compute` on PyPI), and TypeScript/JavaScript (`@atomic-compute/js` on npm).
+Atomic is a distributed compute engine built in Rust. It provides a partition-based RDD API with three entry points: Rust (native), Python (the `atomic-compute` package), and TypeScript/JavaScript (`@atomic-compute/js`).
+
+## Install
+
+The `0.1.0-beta.1` release is installed from a checkout of the repository. It is not published
+to crates.io, PyPI or npm.
+
+```bash
+git clone https://github.com/sandyz1000/atomic.git
+cd atomic
+git checkout v0.1.0-beta.1
+```
+
+- **Rust.** Add the crates as git dependencies, for example
+  `atomic-compute = { git = "https://github.com/sandyz1000/atomic", tag = "v0.1.0-beta.1" }`,
+  or as path dependencies on the checkout. The toolchain is stable Rust 1.94.1 or newer.
+- **Python.** Build the wheel with `maturin` (Python 3.11 or newer) and install it:
+  `cd crates/atomic-py && maturin build --release && pip install ../../target/wheels/atomic_compute-*.whl`.
+- **TypeScript / JavaScript.** Build the native addon: `cd crates/atomic-js && npm ci && npm run build`.
+  A project then depends on it with `"@atomic-compute/js": "file:<path-to-checkout>/crates/atomic-js"`.
+- **CLI.** `cargo install --path crates/atomic-cli` installs the `atomic` command.
+
+The platforms are 64-bit little-endian `aarch64` and `x86_64` on Linux and macOS.
 
 ---
 
 ## 1. Local mode — Rust
-
-```bash
-cargo add atomic-compute
-```
 
 ```rust
 use atomic_compute::context::Context;
@@ -45,10 +63,6 @@ let result = rdd.map_task(Square).collect()?;
 
 ## 2. Local mode — Python
 
-```bash
-pip install atomic-compute
-```
-
 ```python
 import atomic_compute
 
@@ -65,10 +79,6 @@ print(result)  # [4, 16, 36, 64]
 ---
 
 ## 3. Local mode — TypeScript / JavaScript
-
-```bash
-npm install @atomic-compute/js
-```
 
 ```typescript
 import { Context } from "@atomic-compute/js";
@@ -286,5 +296,5 @@ print(acc.value())  # 15
 - [Configuration Reference](/guides/configuration/) — all `ATOMIC_*` env vars and `Config` fields
 - [Deployment Guide](/guides/deployment/) — building, shipping binaries, mTLS, S3
 - [Architecture Overview](/architecture/overview/) — how the engine is built
-- [JS API Reference](/reference/js/) — generated TypeScript/JavaScript API docs
+- [JS API Reference](/reference/js/readme/) — generated TypeScript/JavaScript API docs
 - [Rust API (docs.rs)](https://docs.rs/atomic-compute) — full Rust API reference

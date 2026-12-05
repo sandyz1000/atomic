@@ -20,8 +20,10 @@ Atomic combines three ideas:
 1. **Two ways to run your code — chosen per language.**
    - **Python and TypeScript: dynamic closure shipping.** Functions travel with
      the job — Python via `cloudpickle`, JavaScript as captured source — and run
-     on the worker's embedded PyO3 / V8 runtime. Change a function, re-run. No
-     rebuild, no redeploy.
+     on the worker in a sandbox (a hardened Python subprocess, or a fresh V8
+     isolate). A worker accepts these steps only when code shipping is enabled
+     and an auth token is set. Change a function, re-run. No rebuild, no
+     redeploy.
    - **Rust: compiled task dispatch.** `#[task]` functions are registered at
      compile time and dispatched by string ID. The worker runs the same binary
      as the driver, so the function is already there — you ship the binary, not
@@ -46,6 +48,19 @@ Atomic combines three ideas:
    the whole registry folds into one `REGISTRY_FINGERPRINT`. Workers advertise
    their fingerprint at handshake; the driver rejects a mismatch before
    dispatching anything.
+
+## Install
+
+The current release is `0.1.0-beta.1`. It is installed from a checkout of this repository;
+it is not published to crates.io, PyPI or npm. See
+[Getting Started](docs/src/content/docs/guides/getting-started.md) for the Rust, Python and
+Node.js steps, and the [release notes](docs/src/content/docs/release-notes.md) for what the
+beta contains and its known limits.
+
+```bash
+git clone https://github.com/sandyz1000/atomic.git && cd atomic
+cargo install --path crates/atomic-cli     # the `atomic` command
+```
 
 ## Quick start
 
@@ -132,17 +147,27 @@ rewritten as a Rust `#[task]` later without changing the program's shape.
   `group_by_key`, joins, `cogroup`, distributed `sort_by_key`, custom
   partitioners, `cache` / `persist` / `checkpoint`.
 - **SQL** — `atomic-sql` on Apache DataFusion: SQL parser, optimizer, Arrow
-  columnar execution, Parquet/CSV/JSON, RDD-backed table providers. DataFusion plans
-  and runs every operator on the driver.
+  columnar execution, Parquet/CSV/JSON. `sql_distributed` plans on the driver and runs
+  each stage of the physical plan as tasks on workers, with shuffle between stages. It
+  covers file scans, RDD tables (`register_rdd`), cached tables, S3-compatible object
+  stores, and UDFs: scalar, aggregate and window UDFs by name, and Python or JavaScript
+  scalar UDFs shipped as source and run in the sandbox. `sql()` runs every operator on the
+  driver.
 - **Streaming** — micro-batch `StreamingContext`, and `atomic-structured` for
   continuous SQL with tumbling/sliding/session windows, stream-stream joins,
-  watermarks, and exactly-once Kafka.
+  watermarks, checkpointed recovery, and exactly-once Kafka output through a
+  transactional sink.
 - **Graph** — `Graph<VD,ED>` with a Pregel engine: PageRank, shortest path,
   strongly connected components (Tarjan), label propagation, triangle count,
   connected components.
+- **Agent access** — `packages/pi-atomic` is an MCP server that exposes SQL, file
+  registration and registered tasks as tools. With agent code enabled, an agent
+  also writes JavaScript or Python functions (`atomic_transform`,
+  `atomic_define_udf`) that run in the sandbox. SQL is read-only and file access
+  is confined to data roots by default.
 - **Deployment** — static musl binary, SSH/SFTP distribution, Kubernetes Helm
-  chart with per-job worker allocation, TLS for the shuffle service, a shared
-  auth token, Prometheus metrics.
+  chart with per-job worker allocation, mutual TLS on every connection between
+  Atomic processes, a shared auth token, a code-shipping gate, Prometheus metrics.
 
 See the [documentation](docs/src/content/docs/) for full guides, and the
 [execution matrix](docs/src/content/docs/architecture/execution-matrix.md) for
@@ -185,11 +210,12 @@ See [docs/.../architecture/](docs/src/content/docs/architecture/) for detail.
 | `atomic-structured` | Continuous SQL queries — windows, joins, watermark, state store |
 | `atomic-graph` | Graph processing — `Graph<VD,ED>`, Pregel, algorithms |
 | `atomic-py` / `atomic-js` | Python and Node.js bindings |
-| `atomic-worker` | Worker binary with embedded PyO3 + V8 |
+| `atomic-worker` | Worker binary with the Python (subprocess) and JavaScript (V8) runtimes |
 | `atomic-cli` | Cross-compilation + SSH/SFTP binary distribution |
 | `atomic-k8s` | Kubernetes per-job worker allocation and driver `Job` spec |
 | `atomic-bootstrap` | Fetch-and-exec init container for `atomic submit-k8s --binary` |
-| `atomic-runtime-macros` | `#[task]` and `task_fn!` proc-macros |
+| `atomic-runtime-macros` | `#[task]`, `task_fn!` and the `register_*!` macros |
+| `atomic-utils` | Sampling and random-number helpers |
 | `atomic-simtest` | Dev-only simulation harness: fake workers, fault-injecting proxy, differential tests |
 
 ## Deployment
@@ -259,8 +285,8 @@ Two ways to get the driver binary into the pod:
 
 ```bash
 # Already have an image (built via deploy/Dockerfile, pushed to a registry):
-atomic submit-k8s --image myregistry/my-app:0.1 \
-  --dynamic-workers --worker-image myregistry/my-app:0.1 \
+atomic submit-k8s --image myregistry/my-app:0.1.0-beta.1 \
+  --dynamic-workers --worker-image myregistry/my-app:0.1.0-beta.1 \
   -- --my-job-flag foo
 
 # No image at all — stage the binary to S3, run it through the project's generic
@@ -268,7 +294,7 @@ atomic submit-k8s --image myregistry/my-app:0.1 \
 atomic build --target x86_64-unknown-linux-musl
 atomic submit-k8s --binary target/x86_64-unknown-linux-musl/release/my_app \
   --s3-bucket my-staging-bucket \
-  --dynamic-workers --worker-image myregistry/my-app:0.1 \
+  --dynamic-workers --worker-image myregistry/my-app:0.1.0-beta.1 \
   -- --my-job-flag foo
 ```
 
@@ -278,7 +304,7 @@ size). Without it, point the driver at an existing worker StatefulSet instead by
 passing `--workers dns:<svc>:<port>` as one of the trailing job args:
 
 ```bash
-atomic submit-k8s --image myregistry/my-app:0.1 \
+atomic submit-k8s --image myregistry/my-app:0.1.0-beta.1 \
   -- --workers dns:my-atomic-worker:10001 --my-job-flag foo
 ```
 
@@ -309,7 +335,7 @@ the [deployment guide](docs/src/content/docs/guides/deployment.md), and
 
 ## Documentation
 
-The documentation site is built with Astro Starlight from `docs/`:
+The documentation site is built with Astro Starlight from `docs/` (Node.js 22.23.4 or newer):
 
 ```bash
 cd docs && npm install && npm run dev
@@ -321,23 +347,28 @@ cd docs && npm install && npm run dev
 - [Configuration](docs/src/content/docs/guides/configuration.md)
 - [Execution matrix](docs/src/content/docs/architecture/execution-matrix.md)
 - [Troubleshooting](docs/src/content/docs/guides/troubleshooting.md)
+- [Release notes](docs/src/content/docs/release-notes.md)
 - [Roadmap](docs/src/content/docs/roadmap.md)
 
 ## Status
 
-Beta. Core features are implemented and tested: local execution, distributed TCP
-dispatch, shuffle, streaming, structured streaming, graph, and SQL.
+Beta (`0.1.0-beta.1`). Core features are implemented and tested: local execution,
+distributed TCP dispatch, shuffle, streaming, structured streaming, graph, and SQL.
+The [release notes](docs/src/content/docs/release-notes.md) list the known limits.
+Report issues at <https://github.com/sandyz1000/atomic/issues>.
 
 - **Ready** — local-mode jobs, SQL analytics, graph algorithms, Python/JS
   prototyping, static binary and Kubernetes deployment.
 - **Early adopter** — distributed mode on real workloads. The core is solid
-  (shuffle joins, fault recovery, distributed cache with locality, sharded
-  structured-streaming state, transactional Kafka sink). CI runs the workspace tests,
-  the `--ignored` tests of the root package (real worker processes over TCP, fault
-  injection, differential pipeline checks), the Python and Node.js binding tests, and the
-  `pi-atomic` build. The Kafka tests (`--features kafka`, need a broker) and the Kubernetes
-  allocation test (`--features k8s`, needs a cluster) are `#[ignore]`d and CI does not
-  run them.
+  (shuffle joins and chains on workers, fault recovery, SQL stages on workers, sharded
+  structured-streaming state, transactional Kafka sink). Every push and pull request runs
+  the workspace tests, the `--ignored` tests of the root package (real worker processes over
+  TCP, fault injection), clippy, rustfmt, `cargo deny`, the MSRV build, the Python and
+  Node.js binding tests, the `pi-atomic` build, and the docs-drift, forbidden-term and
+  version checks. A nightly workflow adds the differential pipelines, fault simulation over
+  many seeds, fuzz targets, loom models, a one-hour soak and the Kafka tests (against a
+  broker); the release gate adds a six-hour soak. The Kubernetes allocation test needs a
+  cluster, so CI only compiles it. CI runs on Linux only.
 - **Not yet** — Kubernetes CRD operator, Delta/Iceberg table formats,
   broadcast/sort-merge join and skew handling for very large shuffles.
 

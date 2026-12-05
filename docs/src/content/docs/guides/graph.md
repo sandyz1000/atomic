@@ -138,5 +138,6 @@ print(g.shortest_path([1]))       # distances from source vertex 1
 
 The same API is available in TypeScript as `new Graph(vertices, edges)` with
 camelCase methods. Custom Pregel programs are exposed through `run_pregel`
-(Python) and `runPregelF64` (TypeScript), with `f64` messages. The bindings run the
-custom Pregel loop on the driver. A failed job raises an exception.
+(Python) and `runPregelF64` (TypeScript), with `f64` messages. The `Graph` class of both
+bindings builds its own local `Context`, so every algorithm and the custom Pregel loop run in
+the calling process and never reach workers. A failed job raises an exception.

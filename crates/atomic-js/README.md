@@ -155,7 +155,7 @@ rdd.reduceByKey((a, b) => a + b)      // RDD<readonly [string, number]>
 |--------|---------|-------------|
 | `new Context(parallelism?)` | `Context` | Create a context. `parallelism` defaults to CPU count. |
 | `.parallelize(data, partitions?)` | `RDD<T>` | Distribute a JS/TS array as an RDD |
-| `.textFile(uri)` | `RDD<string>` | Read a local file or `s3://bucket/key` (requires `s3` feature) |
+| `.textFile(uri)` | `RDD<string>` | Read a local file or `s3://bucket/key` |
 | `.range(start, end, step?, partitions?)` | `RDD<number>` | Integer range `[start, end)` |
 | `.defaultParallelism()` | `number` | Default partition count |
 
@@ -245,7 +245,7 @@ they are staged and dispatched together when an action is called.
 | `.isEmtpy()` | `boolean` | `true` if the RDD is empty |
 | `.max(comparator?)` / `.min(comparator?)` | `T` | Max/min element |
 | `.top(n, comparator?)` / `.takeOrdered(n, comparator?)` | `T[]` | Top/bottom n |
-| `.saveAsTextFile(uri)` | `void` | Write elements to a local file or `s3://bucket/prefix/part-0` (requires `s3` feature) |
+| `.saveAsTextFile(uri)` | `void` | Write elements to a local file or `s3://bucket/prefix/part-0` |
 
 ### `RDD<T>` — Properties
 

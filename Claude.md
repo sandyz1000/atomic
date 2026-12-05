@@ -19,8 +19,8 @@ on structure, naming, and readability.
 - For serialization on Rust-native paths, use **rkyv** before considering alternatives.
 - `atomic-py` is a `cdylib` — build with `maturin`, never `cargo build` alone. `cargo test`
   for it also requires `maturin develop`.
-- `atomic-worker` must be **excluded** from `cargo test --workspace` — it enables PyO3's
-  `auto-initialize`, which breaks the link step in non-Python test binaries.
+- `atomic-worker` is **excluded** from `cargo test --workspace` and `cargo clippy --workspace`
+  runs. Its tests run with `cargo test -p atomic-worker` on their own.
 - Do not reference Spark, PySpark, or GraphX in code comments, docstrings, or docs. Atomic is
   its own project; it took inspiration, it does not reimplement them.
 
@@ -28,6 +28,8 @@ on structure, naming, and readability.
 
 ```bash
 # Build. mTLS and S3 are always compiled in; there are no `tls` or `s3` features.
+# The release version lives in `[workspace.package]`; `scripts/check_versions.sh` checks that every
+# manifest, package, chart and doc agrees with it.
 # Optional features: `kafka` (atomic-streaming, atomic-structured, atomic-compute), `k8s`
 # (atomic-compute, atomic-cli), `avro` (atomic-sql, atomic-py, atomic-js), and
 # `python`/`js`/`embedded-runtime` (atomic-compute; atomic-worker enables both).
@@ -67,6 +69,8 @@ cargo test --workspace --exclude atomic-py --exclude atomic-worker -- --test-thr
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude atomic-py --exclude atomic-worker --all-targets -- -D warnings
 scripts/check_no_forbidden_terms.sh
+scripts/check_docs_drift.sh
+scripts/check_versions.sh
 ```
 
 ## Project Goal
@@ -89,7 +93,7 @@ ID instead of shipping serialized closures. Distributed wire payloads use rkyv.
   watermarks, mergeable-aggregate state store, sinks. Built on `atomic-sql`.
 - `atomic-graph`: graph processing — `Graph<VD,ED>`, Pregel engine, built-in algorithms.
 - `atomic-py` / `atomic-js`: Python (PyO3/maturin) and Node.js (NAPI) bindings; mirror `TypedRdd`.
-- `atomic-worker`: standalone worker binary with embedded PyO3 + V8.
+- `atomic-worker`: standalone worker binary with the Python (subprocess) and JavaScript (V8) runtimes.
 - `atomic-cli`: cross-compilation, secure binary distribution to workers, and ad-hoc
   Kubernetes job submission (`atomic submit-k8s`); the latter behind the `k8s` feature.
 - `atomic-k8s`: Kubernetes per-job worker allocator (`KubeWorkerAllocator`) and the
@@ -210,11 +214,11 @@ op_id, so a stale worker fails loudly at dispatch instead of running old code.
   `run_job_with_context` (backed by `atomic-scheduler::LocalScheduler`, which is what
   `Context::driver_scheduler` always is, even in distributed mode) accept a bare Rust closure
   instead of a `#[task]`/`task_fn!`-wrapped value. The typed RDD actions (`collect`, `count`,
-  `take`, `reduce`, `max`/`min`, `top`, `for_each`, `_task` actions) no longer use it: they
+  `take`, `reduce`, `max`/`min`, `top`, `for_each`, `_task` actions) do not use it: they
   go through `Context::dispatch_pipeline`, and a closure passed to `reduce` or `for_each` runs
-  on the driver over partitions fetched from the workers. `atomic-sql` (`RddScanExec`,
-  `register_rdd`) and `atomic-streaming` (`update_state_by_key`, windowed and Kafka DStreams)
-  still call `run_job*` on the driver scheduler. It works only because `LocalScheduler` never
+  on the driver over partitions fetched from the workers. `atomic-sql` (`RddScanExec` for `sql()`
+  and driver-only RDD tables) and `atomic-streaming` (`update_state_by_key`, windowed and Kafka
+  DStreams) call `run_job*` on the driver scheduler. It works only because `LocalScheduler` never
   ships the closure off the driver process (`supports_closure_tasks() == true` for
   `LocalScheduler`; `DistributedScheduler`'s is `false` and refuses this path). Do not add new
   call sites through this path; wrap new driver-facing ops in `#[task]`/`task_fn!` even when
@@ -228,8 +232,9 @@ Both are production paths, neither is second-class:
   string ID. Native speed plus the compile-time registry/fingerprint guarantee. Changing a Rust
   task requires `cargo build` + `atomic ship`.
 - **Dynamic closure shipping (Python / JS).** The function travels with the job — Python via
-  `cloudpickle`, JS via captured source — and runs on the worker's embedded PyO3 / V8 runtime. No
-  rebuild, no redeploy.
+  `cloudpickle`, JS via captured source — and runs on the worker in a sandbox: a hardened Python
+  subprocess or a fresh V8 isolate, under time, memory and output limits. A worker accepts these
+  steps only with `ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token. No rebuild, no redeploy.
 
 All three languages share one job API, so a job can be prototyped dynamically and have a hot path
 rewritten as a Rust `#[task]` without changing the driver script.
@@ -237,7 +242,8 @@ rewritten as a Rust `#[task]` without changing the driver script.
 ## Where to Find More
 
 - **Architecture** — `docs/src/content/docs/architecture/` (overview, execution model, execution
-  matrix, shuffle).
+  matrix, shuffle) and `docs/src/content/docs/release-notes.md` (what the release contains and
+  its known limits).
 - **Per-feature guides** — `docs/src/content/docs/guides/` (SQL, streaming, structured streaming,
   graph, configuration, deployment, Kubernetes, `pi-atomic`, troubleshooting) and
   `concepts/rdd-api.md`.
@@ -247,8 +253,10 @@ rewritten as a Rust `#[task]` without changing the driver script.
   `RecordBatch` is the row format. No custom optimizer rules are added; distributed execution adds
   only the two exchange nodes `StageWriterExec` and `StageReaderExec`. `sql_distributed` runs a
   query as stages on workers: scans and partial aggregates read files on the workers, and only
-  the final stage's rows return to the driver. RDD-backed tables and `sql()` run on the driver.
+  the final stage's rows return to the driver. `register_rdd` and cached tables are scanned on
+  the workers that hold their partitions. `sql()` and `register_rdd_on_driver` tables run on the
+  driver.
 - **Graph** — built-in algorithms: PageRank, ShortestPath (Pregel), StronglyConnectedComponent
   (color propagation), LabelPropagation, TriangleCount, ConnectedComponent.
-- **Docs site** — `cd docs && npm install && npm run dev`. JS API reference is generated by
+- **Docs site** — `cd docs && npm install && npm run dev` (Node.js 22.23.4 or newer). JS API reference is generated by
   TypeDoc from `crates/atomic-js/index.d.ts`.

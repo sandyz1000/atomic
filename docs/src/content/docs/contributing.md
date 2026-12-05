@@ -10,7 +10,8 @@ This page is the single source for contributor guidance. The repository's
 
 - **Rust** (stable, 1.94+) via [rustup](https://rustup.rs/)
 - **Python 3.11+** and [maturin](https://maturin.rs/) for `atomic-py`
-- **Node.js 18+** and the [napi-rs CLI](https://napi.rs/) for `atomic-js`
+- **Node.js 18+** and the [napi-rs CLI](https://napi.rs/) for `atomic-js`; Node.js 22.23.4 or
+  newer for the documentation site
 
 ## Build
 
@@ -104,7 +105,17 @@ that they compile.
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude atomic-py --exclude atomic-worker --all-targets -- -D warnings
 scripts/check_no_forbidden_terms.sh
+scripts/check_docs_drift.sh
+scripts/check_versions.sh
 ```
+
+`scripts/check_versions.sh` fails when the version in `[workspace.package]` of `Cargo.toml`
+differs from the version in a crate, an npm package or lockfile, a Python project (PEP 440
+spelling), the Helm chart, a container tag in the docs, `SECURITY.md`, the release notes or
+`CHANGELOG.md`. Change the version in all of those together.
+
+The documentation site builds with `cd docs && npm install && npm run build` (Node.js 22.23.4
+or newer).
 
 ## Dependency audit
 
@@ -126,7 +137,7 @@ crates/
   atomic-graph/           Graph, Pregel, built-in algorithms
   atomic-py/              Python bindings (PyO3/maturin)
   atomic-js/              Node.js bindings (napi-rs)
-  atomic-worker/          standalone worker binary with embedded Python and V8
+  atomic-worker/          standalone worker binary with the Python and JavaScript runtimes
   atomic-cli/             cross-compilation, binary distribution, submit-k8s
   atomic-k8s/             Kubernetes worker allocator and driver Job spec
   atomic-bootstrap/       fetch-and-exec init container for submit-k8s --binary

@@ -444,7 +444,7 @@ Both settings are required, and the server refuses to start with the first and n
 It is off by default while it is in beta, for three reasons. Workers must run the same build as
 the server's addon, which a stock install does not guarantee. A result over
 `ATOMIC_MCP_SQL_MAX_ROWS` fails with an error that says to aggregate or add a `LIMIT`, instead
-of being truncated as on the default path. And a worker failure now surfaces as a query error.
+of being truncated as on the default path. And a worker failure surfaces as a query error.
 `EXPLAIN`, `DESCRIBE` and `SHOW` always run on the server.
 
 The result says which path ran. A distributed result adds
@@ -455,8 +455,10 @@ output=...` header of each stage; `stages` has `tasks`, `dispatched`, `reruns`, 
 
 Every other safeguard applies to this path too: the statement check and the engine's read-only
 options, the row cap, the timeout, source registration confined to the data roots, and the
-handle budget. The tables are files, and every worker must be able to open the same paths. The
-npm addon registers no scalar UDFs for workers, so queries use built-in functions.
+handle budget. The tables are files, and every worker must be able to open the same paths.
+Functions defined with `atomic_define_udf` travel in the plan as source and run in the workers'
+sandbox; that needs code shipping and an auth token on every worker, or the query fails with
+`code_shipping_disabled`. The npm addon registers no compiled UDFs for workers.
 `test/native.test.ts` runs this path against the real addon without workers (`placement:
 driver`); a live cluster needs workers built from the addon's binary and is not covered here.
 

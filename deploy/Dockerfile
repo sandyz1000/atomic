@@ -8,7 +8,7 @@
 # invariant a Kubernetes rolling update of an immutable image gives you.
 #
 # Build your own app by overriding BIN:
-#   docker build -f deploy/Dockerfile --build-arg BIN=my_app -t myrepo/atomic:0.1 .
+#   docker build -f deploy/Dockerfile --build-arg BIN=my_app -t myrepo/atomic:0.1.0-beta.1 .
 # BIN must be a workspace package with a [[bin]] of the same name that calls
 # `AtomicApp::build()` (all the examples do). Defaults to the `joins` example so
 # the image is runnable out of the box.

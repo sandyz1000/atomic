@@ -165,13 +165,16 @@ at startup, instead of dispatching the wrong code.
 ## Cross-language tasks
 
 Python and JavaScript tasks travel with the job and need no recompilation. They are
-arbitrary code execution on the worker by design; see
+code execution on the worker by design; see
 [`SECURITY.md`](https://github.com/sandyz1000/atomic/blob/main/SECURITY.md):
 
-- Python functions are serialized with `cloudpickle` and run on the worker's
-  embedded PyO3 runtime.
-- JavaScript functions are captured as source text and evaluated by the
-  embedded V8 runtime.
+- Python functions are serialized with `cloudpickle` and run in a hardened Python
+  subprocess on the worker, one per step.
+- JavaScript functions are captured as source text and evaluated in a fresh V8
+  isolate on the worker.
+
+A worker runs either kind only when code shipping is enabled on it and an auth token is set
+(`ATOMIC_ALLOW_CODE_SHIPPING=1`); the sandbox limits the time, memory and output of each step.
 
 Both follow the same per-op dispatch path as native Rust tasks. Use a Rust
 `#[task]` when you want native speed and the compile-time dispatch guarantee;

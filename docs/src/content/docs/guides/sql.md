@@ -66,7 +66,9 @@ Requirements and limits:
   `register_aggregate_udf!` and `register_window_udf!` in the driver and worker binary can be
   used by name, and Python and JavaScript scalar functions travel as source (see below). Any
   other UDF is not shipped; a plan that names one fails on the worker with a typed error.
-- Driver and workers must be the same build and architecture.
+- Driver and workers must run the same `atomic` build with the same DataFusion and Arrow
+  versions. They may differ in CPU architecture and operating system; see
+  [Mixed architectures](/guides/deployment/#mixed-architectures).
 - Without workers (a local `Context` or none), `sql_distributed` runs the staged plan in
   the driver process.
 - A worker lost mid-query costs only the tasks it held: the scheduler reruns them and
@@ -243,7 +245,7 @@ plan without running it. The row cap fails the query; it never truncates.
 
 Tables registered from an RDD in these bindings are copied into driver memory as batches and
 embedded in the plan of every stage that reads them, so keep them small. The bindings do not
-expose `register_cached_table` or `register_object_store` yet. The binding tests run
+expose `register_cached_table` or `register_object_store`. The binding tests run
 without workers; the worker path is tested through the Rust cluster tests, because workers must
 be built from the same binary as the addon.
 
@@ -319,8 +321,8 @@ Lifetime. A cached table is not tied to a query or a job. It lives until `drop_c
 (whose `Drop` asks every holder to release it, waiting at most ten seconds). Worker storage is
 process memory: a worker that restarts has lost its partitions. A lost partition is rebuilt
 by rerunning its producing task from the plan the table keeps; the stages that feed it rerun
-too. There is no time-based cleanup of table storage and no per-job cleanup of shuffle data
-in this release, so tables of a context that died without dropping them stay on the workers
+too. There is no time-based cleanup of table storage and no per-job cleanup of shuffle data,
+so tables of a context that died without dropping them stay on the workers
 until they restart.
 
 Limits: the driver-side `sql()` path cannot read a cached table that lives on workers (it

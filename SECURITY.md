@@ -2,13 +2,12 @@
 
 ## Supported Versions
 
-Atomic is pre-1.0. The workspace version is `0.1.0`, and the first beta is `0.1.0-beta.1`.
-Security fixes land on `main` and ship in the latest `0.1.x` release or beta; earlier
-pre-releases do not receive backports.
+Atomic is pre-1.0. The current release is `0.1.0-beta.1`. Security fixes land on `main` and
+ship in the latest `0.1.x` release or beta; earlier pre-releases do not receive backports.
 
 | Version | Supported |
 | ------- | --------- |
-| latest `0.1.x` (including `0.1.0-beta.*`) | Yes |
+| `0.1.0-beta.1` and later `0.1.x` releases | Yes |
 | anything older | No |
 
 ## Reporting a Vulnerability
@@ -67,38 +66,42 @@ setting below, so read it with the operator checklist that follows.
 - **Rust tasks** are dispatched by string ID against a registry linked into the binary. A
   worker cannot run a function it was not built with, and the registry fingerprint check
   refuses workers built from a different registry.
-- **Python and JavaScript tasks are arbitrary code execution by design.** The function
-  travels in the task envelope (Python through `cloudpickle`/`pickle`, JavaScript as source
-  text) and runs on the worker with the worker process's privileges. Only workers built with
-  the `python` or `js` runtime feature (the `atomic-worker` binary enables both) accept these
-  tasks.
-- **JavaScript** runs in a V8 isolate created by `deno_core` with default options. No Deno
-  extensions are registered, so the isolate exposes no filesystem or network operations.
-  Isolate state, including `globalThis`, persists across tasks on the same worker thread.
-- **Python** runs in the worker process's embedded interpreter. The interpreter is not
-  sandboxed, and CPython cannot be fully contained from inside the process: a Python task can
-  read the worker's files, open network connections, and read the worker's environment,
-  which holds `ATOMIC_AUTH_TOKEN` when the token is supplied that way. The `ATOMIC_*` and AWS
-  credential variables are visible to it.
+- **Python and JavaScript tasks are code execution by design.** The function travels in the
+  task envelope (Python through `cloudpickle`, JavaScript as source text). A worker runs these
+  steps only when code shipping is enabled on it (`ATOMIC_ALLOW_CODE_SHIPPING=1` or
+  `Config::allow_code_shipping`) and a non-empty auth token is set. Otherwise the step fails with
+  the typed `code_shipping_disabled` or `code_shipping_no_token` error, the worker keeps running,
+  and the driver receives a failure result. Only workers built with the `python` or `js` runtime
+  feature (the `atomic-worker` binary enables both) accept these tasks. Treat the token as a
+  credential that grants code execution on every worker with code shipping enabled.
+- **JavaScript** runs in a fresh V8 isolate per job, created by `deno_core` with no extensions:
+  no filesystem, network, environment or process access, a heap limit, and a watchdog that
+  terminates execution at the wall-clock deadline. Globals do not persist between jobs.
+- **Python** runs in a hardened subprocess per step: a cleared environment, no inherited file
+  descriptors, a scratch working directory that is deleted afterwards, resource limits, and a
+  deadline and memory check enforced by the parent. On Linux the subprocess also sets
+  `no_new_privs` and installs a seccomp filter that denies sockets, `execve`, `ptrace`,
+  cross-process memory access and `io_uring` (`ATOMIC_PYTHON_SECCOMP=off` disables it,
+  `required` fails the job when it cannot be installed). On macOS there is no network or
+  file-system deny. CPython cannot restrict a function that is already running, so the
+  containment is not a defence against a determined attacker; run workers that execute
+  untrusted Python in containers or virtual machines. The Python source allowlist (imports,
+  `eval`, `open`) gives readable errors and is not the security boundary.
+- **Limits.** Each job runs under the sandbox limits: 60 s wall clock, 256 MiB memory, 64 MiB
+  output and 64 KiB source by default, lowered or raised with `ATOMIC_CODE_TIMEOUT_SECS`,
+  `ATOMIC_CODE_HEAP_MB`, `ATOMIC_CODE_MAX_OUTPUT_MB` and `ATOMIC_CODE_MAX_SOURCE_BYTES` on the
+  worker. When `ATOMIC_AUDIT_LOG` names a file, every execution appends one line (time, language,
+  source hash, row count, duration, outcome) and never row data.
 - **SQL script UDFs** (`AtomicSqlContext::register_script_udf`, the `atomic_define_udf` MCP tool)
   are Python or JavaScript source that travels in a distributed SQL plan. They run in the same
-  sandbox and under the same limits and audit log as `atomic_transform`: a fresh V8 isolate or a
-  hardened subprocess per batch, the timeout, memory, output and source limits, and one audit
-  line per batch call without row data. A worker decodes one only when code shipping is enabled
-  on it and an auth token is set; otherwise the plan fails with the typed
-  `code_shipping_disabled` or `code_shipping_no_token` error before any row is read. The plan
-  can lower a worker's limits and never raise them. On the driver, in-process evaluation needs
-  no gate, because it runs in the sandbox with the limits and not in the driver's own
-  interpreter. The containment is what the sandbox gives: JavaScript has no file, network,
-  process or environment access; Python is limited by the import allowlist (a readable error,
-  not the boundary) and process limits, and is not contained against a determined attacker, and
-  on macOS has no network or file-system deny. A function sees only the argument values of the
-  rows in its batch. It can encode them into its output, and the output reaches the query's
-  caller; the policy does not stop that. A script UDF is not part of the registry fingerprint,
-  since it is data, not compiled code; the gate is its only check on a worker.
-- The baseline has no `ATOMIC_ALLOW_CODE_SHIPPING` switch and no sandbox module. The auth
-  token is the only gate on Python and JavaScript execution, so treat the token as a
-  credential that grants code execution on every worker.
+  sandbox and under the same gate, limits and audit log as the steps above, once per batch. A
+  worker decodes one only when code shipping is enabled on it and an auth token is set; otherwise
+  the plan fails before any row is read. The plan can lower a worker's limits and never raise
+  them. On the driver, in-process evaluation needs no gate, because it runs in the sandbox and
+  not in the driver's own interpreter. A function sees only the argument values of the rows in
+  its batch. It can encode them into its output, and the output reaches the query's caller; the
+  policy does not stop that. A script UDF is not part of the registry fingerprint, since it is
+  data, not compiled code; the gate is its only check on a worker.
 
 ### Transport
 

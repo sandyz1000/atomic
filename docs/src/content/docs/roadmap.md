@@ -27,12 +27,15 @@ closing it would conflict with the rule against serializing closures for distrib
 
 Capabilities that may be built. None is committed.
 
-- **More of distributed SQL.** File-backed queries run as stages on workers through
-  `sql_distributed`. Candidates: RDD-backed and cached tables on workers, user-defined
-  functions by name, broadcast join promotion, per-job shuffle cleanup, and object-store
-  registration on workers.
+- **More of distributed SQL.** File scans, RDD tables, cached tables, object stores and
+  UDFs run as stages on workers through `sql_distributed`. Candidates: broadcast join
+  promotion, filter and limit pushdown into table scans, several table partitions per task,
+  per-job shuffle cleanup, and `register_cached_table` and `register_object_store` in the
+  Python and JavaScript bindings.
 - **Placement of reduce tasks by input size.** The map tasks of a chained shuffle run on any
   worker, which fetches the buckets it needs from the others.
+- **Checkpointed DStream state.** A `StreamingContext` checkpoint records batch timing only;
+  `update_state_by_key` state restarts empty.
 - **Broadcast join, sort-merge join, skew handling** for very large shuffles.
 - **Distributed graph state.** Graph algorithms keep the vertex set on the driver between
   supersteps.

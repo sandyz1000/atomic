@@ -144,8 +144,8 @@ by default, and the server refuses to start with it on and no cluster:
 
 It is off by default for three reasons. Workers must run the same build as the server's
 addon, which a stock install does not guarantee. A result over `ATOMIC_MCP_SQL_MAX_ROWS` fails
-instead of being truncated, which differs from the default path. And a worker failure now
-reaches the agent as a query error. `EXPLAIN`, `DESCRIBE` and `SHOW` always run on the server.
+instead of being truncated, which differs from the default path. And a worker failure reaches
+the agent as a query error. `EXPLAIN`, `DESCRIBE` and `SHOW` always run on the server.
 
 The result of `atomic_sql` says which path ran. A distributed result adds
 `distributed: { placement, stageCount, stagePlan, stages }`: `placement` is `workers` (or
@@ -156,8 +156,10 @@ per stage. Both lists stop at 50 stages. `atomic_explain` returns the full stage
 Every other safeguard is unchanged: the statement check and the engine's read-only options,
 the row cap, the timeout, source registration only inside the data roots, and the handle
 budget. Limits of this mode: the tables are files, and every worker must be able to open the same
-paths. Scalar UDFs are available only if the driver and worker binaries register them with
-`register_scalar_udf!`, which the npm addon does not, so SQL here uses built-in functions.
+paths. Functions registered with `atomic_define_udf` travel in the plan as source and run in the
+workers' sandbox, which requires code shipping and an auth token on every worker; without them the
+query fails with `code_shipping_disabled`. Compiled UDFs registered with `register_scalar_udf!`
+exist only in binaries that register them, which the npm addon does not.
 
 ## HTTP transport
 

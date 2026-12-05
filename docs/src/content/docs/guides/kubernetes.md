@@ -18,7 +18,7 @@ The chart is in `deploy/helm/atomic`, and the Dockerfiles are in `deploy/`.
 | Dockerfile | Contents | Use |
 |---|---|---|
 | `deploy/Dockerfile` | One binary of your app, on a distroless non-root base | Driver and workers for Rust `#[task]` jobs. Choose the app with `--build-arg BIN=<package>`. |
-| `deploy/Dockerfile.worker` | The `atomic-worker` binary with embedded Python (cloudpickle) and V8, running as user 10001 | Workers for dynamically shipped Python and JavaScript tasks |
+| `deploy/Dockerfile.worker` | The `atomic-worker` binary with the Python (cloudpickle) and V8 runtimes, running as user 10001 | Workers for dynamically shipped Python and JavaScript tasks |
 
 `deploy/Dockerfile` enables the `k8s` feature of `atomic-compute` by default so the
 driver can allocate pods. Pass `--build-arg FEATURES=` for an image without it.
@@ -27,15 +27,15 @@ is linked at compile time. See [Security](https://github.com/sandyz1000/atomic/b
 for what the generic worker image allows.
 
 ```bash
-docker build -f deploy/Dockerfile --build-arg BIN=joins -t myrepo/atomic:0.1.0 .
-docker push myrepo/atomic:0.1.0
+docker build -f deploy/Dockerfile --build-arg BIN=joins -t myrepo/atomic:0.1.0-beta.1 .
+docker push myrepo/atomic:0.1.0-beta.1
 ```
 
 ## Helm chart
 
 ```bash
 helm install demo deploy/helm/atomic \
-  --set image.repository=myrepo/atomic --set image.tag=0.1.0 \
+  --set image.repository=myrepo/atomic --set image.tag=0.1.0-beta.1 \
   --set worker.replicas=3
 ```
 
@@ -144,7 +144,7 @@ Kubernetes deletes them if the driver dies.
 
 ```bash
 helm install demo deploy/helm/atomic \
-  --set image.repository=myrepo/atomic --set image.tag=0.1.0 \
+  --set image.repository=myrepo/atomic --set image.tag=0.1.0-beta.1 \
   --set allocator=kube --set worker.enabled=false
 ```
 
@@ -179,14 +179,14 @@ required.
 
 ```bash
 # --image: an image you built and pushed
-atomic submit-k8s --image myrepo/atomic:0.1.0 --namespace demo \
-  --dynamic-workers --worker-image myrepo/atomic:0.1.0 -- --my-job-flag foo
+atomic submit-k8s --image myrepo/atomic:0.1.0-beta.1 --namespace demo \
+  --dynamic-workers --worker-image myrepo/atomic:0.1.0-beta.1 -- --my-job-flag foo
 
 # --binary: stage the compiled binary to S3, no image build
 atomic build --target x86_64-unknown-linux-musl
 atomic submit-k8s --binary target/x86_64-unknown-linux-musl/release/my_app \
   --namespace demo --s3-bucket my-staging-bucket \
-  --dynamic-workers --worker-image myrepo/atomic:0.1.0 -- --my-job-flag foo
+  --dynamic-workers --worker-image myrepo/atomic:0.1.0-beta.1 -- --my-job-flag foo
 ```
 
 | Flag | Meaning |

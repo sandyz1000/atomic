@@ -49,7 +49,7 @@ result = (ctx.parallelize([1, 2, 3, 4])
 | --- | --- |
 | `Context(default_parallelism=N)` | Create a context; N defaults to CPU count |
 | `parallelize(list, num_partitions=N)` | Distribute a Python list as an RDD |
-| `text_file(uri)` | Create an RDD of lines from a local path or `s3://bucket/key` (requires `s3` feature) |
+| `text_file(uri)` | Create an RDD of lines from a local path or `s3://bucket/key` |
 | `range(start, end, step=1, num_partitions=N)` | Integer range RDD |
 | `broadcast(value)` | Broadcast a read-only value to all tasks → `BroadcastVar` |
 | `accumulator(zero)` | Create a distributed counter/accumulator → `Accumulator` |
@@ -106,7 +106,7 @@ result = (ctx.parallelize([1, 2, 3, 4])
 | `max(key=None)` / `min(key=None)` | Maximum/minimum element |
 | `top(n, key=None)` | Top `n` elements (largest first) |
 | `take_ordered(n, key=None)` | Bottom `n` elements (smallest first) |
-| `save_as_text_file(uri)` | Write each element as a line to a local file or `s3://bucket/prefix/part-0` (requires `s3` feature) |
+| `save_as_text_file(uri)` | Write each element as a line to a local file or `s3://bucket/prefix/part-0` |
 
 ---
 
@@ -284,7 +284,7 @@ ssc.run_one_batch()    # synchronous tick (for tests / single-step use)
 ## Runtime Notes
 
 - **task serialization preflight** — Every task dispatched to a worker is serialized with
-  `cloudpickle` (falling back to `pickle`) and then round-tripped through `loads` on the driver
+  `cloudpickle` (there is no fallback to `pickle`) and then round-tripped through `loads` on the driver
   before the job is sent. A function that pickles but fails to load back — typically because it
   captures an open file, a lock, or a C-extension handle — is rejected at the staging call with a
   clear error, instead of failing later with an opaque traceback on the worker. The cost is one

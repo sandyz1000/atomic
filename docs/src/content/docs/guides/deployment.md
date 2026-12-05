@@ -92,7 +92,7 @@ Workers are started by running the same binary with `--worker`:
 # Foreground worker on port 10001
 ./my_app --worker --port 10001 --local-ip 10.0.0.101
 
-# The standalone worker binary (embedded Python and V8)
+# The standalone worker binary (Python and JavaScript runtimes)
 ATOMIC_AUTH_TOKEN=... atomic-worker --port 10001 --local-ip 10.0.0.101
 ```
 

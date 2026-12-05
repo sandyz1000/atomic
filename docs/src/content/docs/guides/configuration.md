@@ -111,6 +111,25 @@ with missing data. A job ends with its results or with one of the typed errors
 
 ---
 
+## Code shipping and sandbox
+
+A worker runs Python and JavaScript steps only when code shipping is enabled and an auth token
+is set. Each step then runs in the sandbox under these limits. The limit variables are read by
+the process that runs the step: a worker, or the driver for in-process evaluation.
+
+| Env var | Config field | Default | Description |
+|---|---|---|---|
+| `ATOMIC_ALLOW_CODE_SHIPPING` | `allow_code_shipping` | `false` | `1` or `true` lets a worker run shipped Python and JavaScript steps. Without it, or without a non-empty `ATOMIC_AUTH_TOKEN`, the step fails with `code_shipping_disabled` or `code_shipping_no_token`. |
+| `ATOMIC_CODE_TIMEOUT_SECS` | none | `60` | Wall-clock limit of one job |
+| `ATOMIC_CODE_HEAP_MB` | none | `256` | V8 heap limit, or the Python subprocess's memory limit |
+| `ATOMIC_CODE_MAX_OUTPUT_MB` | none | `64` | Largest output of one job |
+| `ATOMIC_CODE_MAX_SOURCE_BYTES` | none | `65536` | Largest function source |
+| `ATOMIC_AUDIT_LOG` | none | disabled | File that receives one line per execution (time, language, source hash, row count, duration, outcome), never row data |
+| `ATOMIC_PYTHON` | none | `python3` | Interpreter that runs Python steps; it needs `cloudpickle` for shipped RDD functions |
+| `ATOMIC_PYTHON_SECCOMP` | none | on (Linux) | `off` disables the Linux seccomp filter; `required` fails the job when the filter cannot be installed |
+
+---
+
 ## Transport limits
 
 | Env var | Default | Description |

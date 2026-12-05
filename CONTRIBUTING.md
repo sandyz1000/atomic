@@ -12,6 +12,7 @@ cargo test --workspace --exclude atomic-py --exclude atomic-worker -- --test-thr
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude atomic-py --exclude atomic-worker --all-targets -- -D warnings
 scripts/check_no_forbidden_terms.sh
+scripts/check_versions.sh
 ```
 
 Architecture guidance and guardrails for contributors are in [`Claude.md`](Claude.md).

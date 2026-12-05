@@ -264,7 +264,7 @@ Limits and gaps:
   timeout (300 s by default). With `timeout` set, each task waits for that limit plus 10 s instead,
   so set it for queries that legitimately run longer.
 - Shuffle output of a finished query stays in the workers' shuffle caches until the worker
-  restarts. There is no per-job cleanup yet.
+  restarts. There is no per-job cleanup.
 - Each reader fetches all upstream buckets before decoding; fetched bytes are not charged to
   the task's memory pool. There is no in-flight cap on fetches.
 - A sorted `DataSourceExec` loses `sort_order_for_reorder` and `reverse_row_groups` across
@@ -324,7 +324,7 @@ Limits:
 - RDD partitions share the worker's partition cache, an LRU of 1024 partitions. A partition it
   evicts is recomputed on the next scan, so a table larger than the cache works but recomputes.
 - Table scans do not push filters or limits down.
-- The Python and JavaScript bindings do not expose these calls yet.
+- The Python and JavaScript bindings do not expose these calls.
 
 ### Object stores
 
