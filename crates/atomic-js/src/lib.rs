@@ -7,6 +7,7 @@ mod rdd;
 mod sandbox;
 mod sql;
 mod sql_distributed;
+mod sql_script_udf;
 mod streaming;
 mod structured;
 
@@ -18,6 +19,9 @@ pub use sandbox::{SandboxTask, sandbox_dry_run, sandbox_transform, sandbox_valid
 pub use sql::{JsDataFrame, JsSqlContext};
 pub use sql_distributed::{
     DistributedSqlTask, SqlDistributedOptions, SqlDistributedResult, SqlStageStats,
+};
+pub use sql_script_udf::{
+    DryRunScriptUdfTask, RegisterScriptUdfTask, ScriptUdfDeclaration, ScriptUdfInfo,
 };
 pub use streaming::{JsBatchQueue, JsDStream, JsStreamingContext};
 pub use structured::{

@@ -8,6 +8,7 @@ import { loadConfig, type Env, type ServerConfig } from "../../src/config";
 import { DataRoots } from "../../src/data_roots";
 import type { ServerDeps } from "../../src/deps";
 import { HandleStore } from "../../src/handles";
+import { UdfRegistry } from "../../src/udfs";
 import { startHttpServer, type RunningHttpServer } from "../../src/http";
 import { buildServer } from "../../src/app";
 import { MockCodeEngine, MockSqlEngine, WireTaskRunner } from "./mock_engine";
@@ -33,6 +34,7 @@ export function makeDeps(env: Env = {}, root: string = tempRoot()): TestDeps {
     code: new MockCodeEngine(),
     handles: new HandleStore(config.handles),
     roots: new DataRoots(config.dataRoots),
+    udfs: new UdfRegistry(config.agentCode.maxUdfs),
     root,
   };
 }

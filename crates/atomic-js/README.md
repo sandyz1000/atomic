@@ -448,12 +448,41 @@ sql.explainStages("SELECT ..."); // the stage plan, nothing executed
 
 DDL, DML, `COPY ... TO` and session statements reject (the same options as `queryReadOnly`).
 A rejection carries `error.kind` (`memory_limit`, `row_limit`, `timeout`, `driver_only`,
-`unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `sql`, `other`) and
-`error.code` (`ATOMIC_SQL_` plus the upper-cased kind). `maxRows` fails the query; it never
-truncates. Every worker must open the same paths, and workers must be built from the same
-binary as this addon, so a stock install without such workers uses the in-process fallback.
-Tables from `registerRdd` are copied into driver memory and embedded in the stage plans. The
-addon registers no UDFs for workers.
+`unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `script_udf`,
+`code_shipping_disabled`, `sql`, `other`) and `error.code` (`ATOMIC_SQL_` plus the upper-cased
+kind). `maxRows` fails the query; it never truncates. Every worker must open the same paths,
+and workers must be built from the same binary as this addon, so a stock install without such
+workers uses the in-process fallback. Tables from `registerRdd` are copied into driver memory
+and embedded in the stage plans. The addon registers no compiled UDFs for workers; script UDFs
+(below) travel in the plan instead.
+
+## SQL functions written as source
+
+`await sql.registerScriptUdf({ name, language, source, argTypes, returnType, volatility? },
+limitsJson?)` defines a scalar function in JavaScript or Python that `sql`, `queryReadOnly` and
+`sqlDistributed` can call by name. The function receives the SQL arguments positionally
+(`(a, b) => a + b`, or `lambda a, b: a + b` in Python) and runs once per Arrow batch in the
+sandbox described below, under the same limits and audit log. Types are `boolean`, `int8` to
+`int64`, `uint8` to `uint64`, `float32`, `float64`, `utf8`, `large_utf8`, `binary`,
+`large_binary` (base64 strings), `date32`, `timestamp(unit[, zone])` (ISO-8601 strings) and
+`decimal(p, s)` (decimal strings); SQL NULL is `null`. JavaScript cannot carry a 64-bit
+integer beyond 2^53 exactly, so those values fail with `scriptKind: "bad_value"`.
+`await sql.dryRunScriptUdf(declaration, rowsJson, limitsJson?)` runs a declaration on sample
+argument rows without registering it.
+
+```typescript
+await sql.registerScriptUdf({
+  name: "net_price", language: "js", source: "(price, discount) => price * (1 - discount)",
+  argTypes: ["float64", "float64"], returnType: "float64",
+});
+await sql.sqlDistributed("SELECT region, SUM(net_price(price, discount)) FROM sales GROUP BY 1");
+```
+
+A rejection carries `kind: "script_udf"`, `scriptKind` (`syntax`, `rejected`, `runtime`,
+`timeout`, `memory_limit`, `bad_value`, `unsupported_type`, `invalid_spec`, ...) and, where
+known, `line`, `column` and `rowIndex`. On a cluster a worker runs the function only when it was
+started with `ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token; otherwise the query rejects with
+`kind: "code_shipping_disabled"`. The mapping, limits and the gate are in the SQL guide.
 
 ## Sandboxed agent code
 

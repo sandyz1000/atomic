@@ -415,6 +415,37 @@ class SqlStageError(SqlError): ...  # kind == "stage"
 class SqlDistributedError(SqlError): ...  # kind == "distributed"
 
 
+class SqlScriptUdfError(SqlError):
+    """A script UDF was rejected or failed. ``kind == "script_udf"``."""
+
+    script_kind: Optional[str]
+    """The sandbox tag: ``syntax``, ``rejected``, ``source_too_large``, ``unsupported_type``,
+    ``invalid_spec``, ``unavailable``, ``runtime``, ``timeout``, ``memory_limit``,
+    ``output_too_large``, ``bad_value`` or ``bad_result``."""
+    line: Optional[int]
+    column: Optional[int]
+    row_index: Optional[int]
+    """0-based row within the batch the function was called on."""
+
+
+class SqlCodeShippingError(SqlError):
+    """A worker refused a plan with a script UDF because code shipping is not enabled on it.
+
+    ``kind == "code_shipping_disabled"``; ``script_kind`` is ``code_shipping_disabled`` or
+    ``code_shipping_no_token``."""
+
+    script_kind: Optional[str]
+
+
+class ScriptUdfSignature(TypedDict):
+    """What ``SqlContext.register_script_udf`` returns."""
+
+    name: str
+    language: str
+    arg_types: List[str]
+    return_type: str
+
+
 class SqlContext:
     """SQL execution context backed by DataFusion."""
 
@@ -443,6 +474,48 @@ class SqlContext:
 
     def explain_stages(self, query: str) -> str:
         """The stage plan of a read-only query as text. Nothing is executed."""
+        ...
+
+    def register_script_udf(
+        self,
+        name: str,
+        language: str,
+        source: str,
+        arg_types: List[str],
+        return_type: str,
+        *,
+        volatility: str = "immutable",
+        limits_json: Optional[str] = None,
+    ) -> ScriptUdfSignature:
+        """Register a scalar UDF written as Python (or JavaScript, in builds with V8) source.
+
+        The function receives the SQL arguments positionally (``lambda a, b: a + b`` or a
+        ``def fn(a, b)``) and runs once per Arrow batch in the engine's sandbox. Type names:
+        ``boolean``, ``int8``..``int64``, ``uint8``..``uint64``, ``float32``, ``float64``,
+        ``utf8``, ``large_utf8``, ``binary``/``large_binary`` (base64 strings), ``date32`` and
+        ``timestamp(us[, tz])`` (ISO-8601 strings), ``decimal(p, s)`` (decimal strings). SQL
+        ``NULL`` is ``None``. In ``sql_distributed`` a worker runs it only when
+        ``ATOMIC_ALLOW_CODE_SHIPPING=1`` and an auth token are set on it, else the query raises
+        ``SqlCodeShippingError``. ``limits_json`` is ``{"timeoutMs", "heapMb", "maxOutputBytes",
+        "maxSourceBytes"}`` (any subset) and can only lower the sandbox limits. Raises
+        ``SqlScriptUdfError``.
+        """
+        ...
+
+    def dry_run_script_udf(
+        self,
+        name: str,
+        language: str,
+        source: str,
+        arg_types: List[str],
+        return_type: str,
+        rows_json: str,
+        *,
+        volatility: str = "immutable",
+        limits_json: Optional[str] = None,
+    ) -> str:
+        """Run a declared script UDF on sample rows (a JSON array of argument arrays) and
+        return the JSON array it returned. Nothing is registered."""
         ...
     def register_csv(self, name: str, path: str) -> None: ...
     def register_parquet(self, name: str, path: str) -> None: ...

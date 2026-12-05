@@ -11,7 +11,7 @@ export const MAX_SAMPLE_ROWS = 1000;
 /** Longest engine message passed back, so an error can never become a data channel. */
 const MAX_MESSAGE_CHARS = 1000;
 
-type Stage = "validate" | "dry_run" | "run";
+export type Stage = "validate" | "dry_run" | "run" | "register";
 
 const HINTS: Record<string, string> = {
   source_too_large: `Shorten the function; the source limit is ${MAX_SOURCE_BYTES / 1024} KiB.`,
@@ -25,17 +25,23 @@ const HINTS: Record<string, string> = {
   memory_limit: "The function used too much memory; avoid building large arrays or strings per row.",
   output_too_large: "The output is too large; filter or aggregate rows instead of expanding them.",
   invalid_input: "Check language, op and the rows; rows must be JSON values.",
+  unsupported_type: "Declare only boolean, int8..int64, uint8..uint64, float32, float64, utf8, large_utf8, binary, large_binary, date32, timestamp(unit[, tz]) or decimal(p, s); nested types are not supported.",
+  invalid_spec: "The name must be lowercase letters, digits and underscores (at most 64), with 1 to 16 arguments and a non-empty source.",
+  bad_value: "A value does not fit its declared type: return exactly what return_type says (integers for int types, strings for utf8, decimal and date/time types, null for NULL), and keep 64-bit integers within 2^53 in JavaScript.",
+  bad_result: "The function must return one value per call.",
+  code_shipping_disabled: "The cluster's workers do not run shipped code; the operator must enable code shipping on them, or the function can only run where distributed SQL is off.",
+  code_shipping_no_token: "The cluster's workers need an auth token before they run shipped code.",
   unavailable: "This runtime is not available on the server; try the other language or run the server where it is installed.",
   crashed: "The sandbox process died; simplify the function and retry.",
   internal: "The sandbox failed internally; retry, and report it if it persists.",
 };
 
-function hintFor(kind: string): string {
+export function hintFor(kind: string): string {
   return HINTS[kind] ?? "See the message.";
 }
 
 /** Structured tool error: JSON the agent can read, flagged `isError`. Contains no row data. */
-function codeFailure(stage: Stage, error: CodeError): ToolResult {
+export function codeFailure(stage: Stage, error: CodeError, hints: Record<string, string> = {}): ToolResult {
   const message = error.message.length > MAX_MESSAGE_CHARS ? `${error.message.slice(0, MAX_MESSAGE_CHARS)}...` : error.message;
   return {
     content: [
@@ -49,7 +55,7 @@ function codeFailure(stage: Stage, error: CodeError): ToolResult {
             line: error.line,
             column: error.column,
             rowIndex: error.rowIndex,
-            hint: hintFor(error.kind),
+            hint: hints[error.kind] ?? hintFor(error.kind),
           },
         }),
       },

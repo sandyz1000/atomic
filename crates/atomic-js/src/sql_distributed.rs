@@ -142,6 +142,8 @@ pub struct DistributedSqlTask {
     limits: QueryLimits,
     /// Set when `compute` fails, so `reject` can type the error.
     failure: Option<SqlErrorKind>,
+    /// For a script UDF failure, its specific tag (`runtime`, `timeout`, ...).
+    script_kind: Option<String>,
 }
 
 impl Task for DistributedSqlTask {
@@ -161,6 +163,7 @@ impl Task for DistributedSqlTask {
             Ok(query) => Ok(to_result(query)),
             Err(error) => {
                 self.failure = Some(error.kind());
+                self.script_kind = error.script_kind().map(str::to_string);
                 Err(to_js_err(error))
             }
         }
@@ -182,6 +185,9 @@ impl Task for DistributedSqlTask {
             "code",
             format!("ATOMIC_SQL_{}", kind.as_str().to_ascii_uppercase()),
         )?;
+        if let Some(tag) = &self.script_kind {
+            error.set("scriptKind", tag.as_str())?;
+        }
         Err(Error::from(error.into_unknown(&env)?))
     }
 }
@@ -200,8 +206,10 @@ impl JsSqlContext {
     /// `COPY ... TO` and session statements reject with kind `not_allowed`.
     ///
     /// A rejected promise carries `kind`, one of `memory_limit`, `row_limit`, `timeout`,
-    /// `driver_only`, `unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `sql`
-    /// or `other`, and `code`, `ATOMIC_SQL_` plus the upper-cased kind.
+    /// `driver_only`, `unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`,
+    /// `script_udf`, `code_shipping_disabled`, `sql` or `other`, and `code`, `ATOMIC_SQL_` plus
+    /// the upper-cased kind. For `script_udf` the specific tag (`runtime`, `timeout`,
+    /// `bad_value`, ...) is in `scriptKind`.
     ///
     /// @param query - SQL query string.
     /// @param options - Optional limits: `memoryBytes` per task, `maxRows`, `timeoutMs`.
@@ -216,6 +224,7 @@ impl JsSqlContext {
             query,
             limits: limits_from(options)?,
             failure: None,
+            script_kind: None,
         }))
     }
 

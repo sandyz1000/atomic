@@ -329,7 +329,7 @@ describe("the agent-code switch", () => {
 
 describe("code limits configuration", () => {
   it("defaults to the engine's limits", () => {
-    expect(loadConfig({}).agentCode).toEqual({ enabled: true, timeoutSecs: undefined, heapMb: undefined, maxInlineRows: 1000 });
+    expect(loadConfig({}).agentCode).toEqual({ enabled: true, timeoutSecs: undefined, heapMb: undefined, maxInlineRows: 1000, maxUdfs: 32 });
   });
 
   it("can lower the time and memory limits", () => {

@@ -52,6 +52,8 @@ export interface AgentCodeConfig {
   heapMb?: number;
   /** Most rows a caller may pass inline instead of by handle. */
   maxInlineRows: number;
+  /** Most distinct functions `atomic_define_udf` may keep registered; redefining a name is free. */
+  maxUdfs: number;
 }
 
 /** The engine's default limits (`SandboxLimits::default`); `ATOMIC_CODE_*` can only lower what applies. */
@@ -154,6 +156,7 @@ export function loadConfig(env: Env = process.env, cwd: string = process.cwd()):
     timeoutSecs: optionalIntVar(env, "ATOMIC_MCP_CODE_TIMEOUT_SECS", 1, engineCodeCap(env, "ATOMIC_CODE_TIMEOUT_SECS", ENGINE_CODE_TIMEOUT_SECS)),
     heapMb: optionalIntVar(env, "ATOMIC_MCP_CODE_HEAP_MB", 8, engineCodeCap(env, "ATOMIC_CODE_HEAP_MB", ENGINE_CODE_HEAP_MB)),
     maxInlineRows: intVar(env, "ATOMIC_MCP_CODE_MAX_INLINE_ROWS", 1000, 1, 100_000),
+    maxUdfs: intVar(env, "ATOMIC_MCP_MAX_UDFS", 32, 1, 1000),
   };
 
   return {

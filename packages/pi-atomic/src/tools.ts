@@ -10,6 +10,20 @@ const TABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_PAGE_ROWS = 1000;
 const DEFAULT_PAGE_ROWS = 100;
 
+/**
+ * A query that calls a function from atomic_define_udf names it in the error. Say what to do
+ * about it, so the agent fixes the function instead of the SQL.
+ */
+function withUdfHint(message: string): string {
+  if (message.includes("code_shipping_")) {
+    return `${message} The workers do not run shipped code, so queries that call functions from atomic_define_udf cannot run on the cluster; the operator must enable code shipping on them.`;
+  }
+  if (message.includes("script_udf[")) {
+    return `${message} A function defined with atomic_define_udf failed on this data; the message names it and the row's index within its batch. Call atomic_define_udf again with the same name and a fixed source to replace it.`;
+  }
+  return message;
+}
+
 export function registerFixedTools(server: McpServer, deps: ServerDeps) {
   const { sql, handles, roots, config } = deps;
 
@@ -50,7 +64,7 @@ export function registerFixedTools(server: McpServer, deps: ServerDeps) {
           : "") +
         "Prefer SQL for filtering, projection, joins and aggregates; " +
         (config.agentCode.enabled
-          ? "use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name."
+          ? "use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name. Functions you define with atomic_define_udf can be called by name in the query."
           : "the handle can be passed to the tasks that take one."),
       inputSchema: {
         sql: z.string().describe("SQL query string"),
@@ -87,7 +101,7 @@ export function registerFixedTools(server: McpServer, deps: ServerDeps) {
         if (e instanceof SqlQueryError && e.kind === "row_limit") {
           return fail(`${e.message}. Distributed queries do not truncate: aggregate the data or add a LIMIT of at most ${config.sql.maxRows} rows.`);
         }
-        return fail(errorMessage(e));
+        return fail(withUdfHint(errorMessage(e)));
       }
     },
   );

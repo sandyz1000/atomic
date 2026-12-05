@@ -68,7 +68,7 @@ child process (see [Concurrency](#concurrency)).
 | HTTP bind | `127.0.0.1`. | `ATOMIC_HTTP_HOST` |
 | HTTP auth | None on loopback; a bearer token is required on any other host. | `ATOMIC_MCP_AUTH_TOKEN` |
 | Handle memory | 15 minutes idle TTL, 256 MiB budget, least recently used evicted first. | `ATOMIC_MCP_HANDLE_TTL_MS`, `ATOMIC_MCP_HANDLE_MAX_BYTES` |
-| Agent-written code | `atomic_transform` is registered for stdio and loopback HTTP, and omitted for a non-loopback HTTP bind. See [Agent-written code](#agent-written-code-beta). | `ATOMIC_MCP_AGENT_CODE` |
+| Agent-written code | `atomic_transform` and `atomic_define_udf` are registered for stdio and loopback HTTP, and omitted for a non-loopback HTTP bind. See [Agent-written code](#agent-written-code-beta). | `ATOMIC_MCP_AGENT_CODE` |
 
 SQL is checked twice. The server rejects anything that is not a single query statement,
 and the engine independently runs the statement under DataFusion's read-only options (no
@@ -280,6 +280,7 @@ handle is an ordinary tool error with no sandbox call.
 | `ATOMIC_MCP_CODE_TIMEOUT_SECS` | engine default, 60 | Wall-clock limit per job; may only be lowered |
 | `ATOMIC_MCP_CODE_HEAP_MB` | engine default, 256 | Memory limit per job; may only be lowered |
 | `ATOMIC_MCP_CODE_MAX_INLINE_ROWS` | `1000` | Most rows accepted inline instead of by handle |
+| `ATOMIC_MCP_MAX_UDFS` | `32` | Most different functions `atomic_define_udf` may keep registered |
 | `ATOMIC_AUDIT_LOG` | unset | File the engine appends one line per submission to |
 
 A value above the engine's cap (including one above a lower `ATOMIC_CODE_TIMEOUT_SECS` or
@@ -290,6 +291,57 @@ The audit log is written by the engine, not by this package. Each validate, dry-
 appends a line with the timestamp, mode, language, op, source hash, full source, input row
 count, duration and outcome. It never contains row data. Set `ATOMIC_AUDIT_LOG` to a path
 the operator can review; this package keeps no second log.
+
+## SQL functions the agent writes (beta)
+
+`atomic_define_udf` lets the agent define a scalar SQL function in JavaScript or Python and
+call it from `atomic_sql` by name, on the read-only path and on the distributed path. It is
+registered under the same switch as `atomic_transform` (`ATOMIC_MCP_AGENT_CODE`) and runs in
+the same sandbox, so everything in the previous section about untrusted code applies.
+
+```
+atomic_define_udf({
+  name: string,               // lowercase letters, digits, underscores; at most 64 characters
+  language: "js" | "python",
+  source: string,             // one function, at most 64 KiB
+  arg_types: string[],        // one SQL type per argument, 1 to 16
+  return_type: string,
+  sample_args?: unknown[][],  // optional sample calls, at most 100
+})
+```
+
+The input schema is strict. The tool validates the source in the sandbox, runs it on
+`sample_args` when given, registers it, and returns `{ registered, name, language, arg_types,
+return_type, call, dry_run?, udfs_defined, udfs_max }`. A failed step stores nothing. The
+function's parameters are the SQL arguments in order: `(price, qty) => price * qty` in
+JavaScript, `lambda price, qty: price * qty` (or a `def fn`) in Python. Types are `boolean`,
+`int8` to `int64`, `uint8` to `uint64`, `float32`, `float64`, `utf8`, `large_utf8`, `binary`,
+`large_binary`, `date32`, `timestamp(unit[, zone])` and `decimal(p, s)`. Values cross as JSON:
+numbers, strings, booleans, base64 for binary, ISO-8601 strings for dates and timestamps,
+decimal strings for decimals, `null` for SQL NULL. The return value is checked against
+`return_type` and never coerced; JavaScript cannot carry a 64-bit integer beyond 2^53 exactly,
+so those fail with a typed error. The full mapping is in the
+[SQL guide](../../docs/src/content/docs/guides/sql.md).
+
+Errors use the shape of `atomic_transform`'s, with `stage` one of `validate`, `dry_run` or
+`register`, and these additional `kind`s: `unsupported_type`, `invalid_spec`, `bad_value` (with
+the 0-based `rowIndex` of the failing sample call or batch row) and `bad_result`. A query that calls a function
+that fails reports `script_udf[<kind>]` and the function's name in the error, and the response
+tells the agent to define it again with the same name. At most `ATOMIC_MCP_MAX_UDFS` (default
+32) different functions can be defined per server; redefining a name uses no new slot.
+
+Where the function runs. `atomic_sql` on the read-only path evaluates it in the server's
+sandbox. With `ATOMIC_MCP_SQL_DISTRIBUTED=1` the plan carries the source to the cluster's
+workers, and a worker runs it only when the operator enabled code shipping on it
+(`ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token on the worker). Otherwise the query fails
+with `code_shipping_disabled` and the same query without the function still works. This
+package does not set that gate on workers.
+`ATOMIC_MCP_CODE_TIMEOUT_SECS` and `ATOMIC_MCP_CODE_HEAP_MB` lower the limits of every call a
+function makes, and the plan carries them to the workers. Every call, one per batch of rows, is
+appended to `ATOMIC_AUDIT_LOG` with the source and never any row data. `test/define_udf.test.ts`
+runs against the mock engine and `test/define_udf_native.test.ts` against the real addon,
+including functions that try `process`, `require`, `fetch`, `Deno`, `import os` and `open`; each
+fails inside the sandbox with a typed error and the server keeps serving.
 
 ## Chaining
 

@@ -9,10 +9,12 @@ import { DataRoots } from "./data_roots";
 import type { ServerDeps } from "./deps";
 import { registerTaskTools } from "./dispatch";
 import { HandleStore } from "./handles";
+import { registerDefineUdfTool } from "./define_udf";
 import { registerIntrospectTools } from "./introspect";
 import { DisabledCodeEngine, NativeCodeEngine } from "./native_code_engine";
 import { NativeSqlEngine } from "./native_engine";
 import { WorkerTaskRunner } from "./task_runner";
+import { UdfRegistry } from "./udfs";
 import { registerFixedTools } from "./tools";
 import { registerTransformTool } from "./transform";
 
@@ -22,7 +24,10 @@ export function buildServer(deps: ServerDeps): McpServer {
   registerIntrospectTools(server, deps);
   registerTaskTools(server, deps);
   // Agent-written code is a beta feature behind a switch; when off the tool does not exist.
-  if (deps.config.agentCode.enabled) registerTransformTool(server, deps);
+  if (deps.config.agentCode.enabled) {
+    registerTransformTool(server, deps);
+    registerDefineUdfTool(server, deps);
+  }
   return server;
 }
 
@@ -50,5 +55,6 @@ export function nativeDeps(config: ServerConfig): ServerDeps {
     code: config.agentCode.enabled ? new NativeCodeEngine() : new DisabledCodeEngine(),
     handles: new HandleStore(config.handles),
     roots: new DataRoots(config.dataRoots),
+    udfs: new UdfRegistry(config.agentCode.maxUdfs),
   };
 }

@@ -6,6 +6,7 @@ mod rdd;
 mod sandbox;
 mod sql;
 mod sql_distributed;
+mod sql_script_udf;
 mod streaming;
 mod structured;
 
@@ -81,6 +82,7 @@ fn atomic(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAgg>()?;
     m.add_class::<PySink>()?;
     sql_distributed::add_exceptions(m)?;
+    sql_script_udf::add_exceptions(m)?;
     m.add_function(wrap_pyfunction!(verify_picklable, m)?)?;
     m.add_function(wrap_pyfunction!(run_partition, m)?)?;
     m.add_function(wrap_pyfunction!(sandbox_transform, m)?)?;

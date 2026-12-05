@@ -29,6 +29,78 @@ exports[`tool contracts > snapshots tool names, descriptions and input schemas 1
     "name": "atomic_collect_handle",
   },
   {
+    "description": "Beta. Define a scalar SQL function by writing its body in JavaScript or Python; atomic_sql queries can then call it by name, on the read-only path and on the distributed path. The body runs in the engine's sandbox, once per batch of rows, and can use nothing but its arguments.
+Source: exactly one function, at most 64 KiB. JavaScript (recommended): a function expression whose parameters are the SQL arguments in order, such as \`(price, qty) => price * qty\` or \`function (s) { return s.trim(); }\`. No globals exist (no require, import, process, fetch, fs, timers or async). Python: a lambda such as \`lambda price, qty: price * qty\`, or source defining \`def fn(price, qty): ...\` (named fn, else the last def); imports are limited to math, json, re, datetime, statistics, collections, itertools, functools, decimal, fractions, string, operator, and eval, exec, open and __import__ are removed.
+Types: arg_types has one entry per SQL argument and return_type one entry; each is boolean, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64, utf8, large_utf8, binary, large_binary, date32, timestamp(unit) or timestamp(unit, zone) with unit s, ms, us or ns, or decimal(precision, scale). Lists, structs and maps are not supported.
+Values: integers and floats arrive as numbers, utf8 as strings, boolean as booleans, binary as base64 strings, date32 as 'YYYY-MM-DD', timestamp as ISO-8601 strings (with an offset when the type has a zone), decimal as decimal strings such as '12.30'. SQL NULL arrives as null (None in Python) and a null return is SQL NULL. The return value must be of the declared type and is never coerced: an int type needs an integer (not 2.5), utf8 a string, a timestamp an ISO-8601 string, a decimal a decimal string. JavaScript numbers hold integers exactly only up to 2^53: larger 64-bit values fail with a typed error, so use Python or a string/decimal column for them.
+Flow: the source is validated in the sandbox, optionally run on the sample_args you supply (one array of arguments per sample call, at most 100), then registered. A failed step stores nothing. Redefining a name replaces the function; at most 32 different functions can be defined.
+Limits per call: 60 s, 256 MiB memory, 64 MiB output (an operator may lower them). Functions must be pure: the same arguments give the same result.
+Success returns { registered, name, language, arg_types, return_type, call, dry_run?, udfs_defined, udfs_max }. Failure is a tool error whose text is JSON { error: { stage: "validate"|"dry_run"|"register", kind, message, line, column, rowIndex, hint } }; rowIndex is the 0-based sample call that failed, and no argument values are echoed.
+On a cluster, the distributed path ships the source to the workers, which run it only when the operator has enabled code shipping on them; otherwise atomic_sql fails with code_shipping_disabled and the same query still works without the function.
+Examples: \`(price, qty) => price * qty\` with arg_types [float64, int64], return_type float64. \`lambda s: s.strip().lower() if s is not None else None\` (python) with arg_types [utf8], return_type utf8.",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false,
+      "properties": {
+        "arg_types": {
+          "description": "One type per SQL argument, for example ['float64', 'int64']",
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string",
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array",
+        },
+        "language": {
+          "description": "js is recommended; python runs in a subprocess",
+          "enum": [
+            "js",
+            "python",
+          ],
+          "type": "string",
+        },
+        "name": {
+          "description": "SQL name of the function, as used in atomic_sql",
+          "pattern": "^[a-z_][a-z0-9_]{0,63}$",
+          "type": "string",
+        },
+        "return_type": {
+          "description": "The SQL return type, for example 'float64'",
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string",
+        },
+        "sample_args": {
+          "description": "Optional sample calls: one array of argument values per call, run before the function is registered",
+          "items": {
+            "items": {},
+            "maxItems": 16,
+            "type": "array",
+          },
+          "maxItems": 100,
+          "type": "array",
+        },
+        "source": {
+          "description": "The function's source text: one function whose parameters are the SQL arguments in order",
+          "maxLength": 65536,
+          "minLength": 1,
+          "type": "string",
+        },
+      },
+      "required": [
+        "name",
+        "language",
+        "source",
+        "arg_types",
+        "return_type",
+      ],
+      "type": "object",
+    },
+    "name": "atomic_define_udf",
+  },
+  {
     "description": "Estimate a query's result rows/bytes from the physical plan's statistics, without running it. Statistics come from source metadata: Parquet reports a row estimate, CSV/JSON report null (null means unavailable, not zero).",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -246,7 +318,7 @@ exports[`tool contracts > snapshots tool names, descriptions and input schemas 1
     "name": "atomic_register_source",
   },
   {
-    "description": "Run a read-only SQL query (SELECT, WITH, EXPLAIN) against registered tables. DDL, COPY, INSERT and SET statements are rejected. Returns a handle plus a small preview, not the full result set; the server caps the rows kept and the time spent. Prefer SQL for filtering, projection, joins and aggregates; use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name.",
+    "description": "Run a read-only SQL query (SELECT, WITH, EXPLAIN) against registered tables. DDL, COPY, INSERT and SET statements are rejected. Returns a handle plus a small preview, not the full result set; the server caps the rows kept and the time spent. Prefer SQL for filtering, projection, joins and aggregates; use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name. Functions you define with atomic_define_udf can be called by name in the query.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -441,7 +513,7 @@ exports[`tool contracts with distributed SQL on > snapshots the descriptions and
     "name": "atomic_explain",
   },
   {
-    "description": "Run a read-only SQL query (SELECT, WITH, EXPLAIN) against registered tables. DDL, COPY, INSERT and SET statements are rejected. Returns a handle plus a small preview, not the full result set; the server caps the rows kept and the time spent. SELECT and WITH queries run as stages on the cluster's workers (beta) and fail, rather than truncate, when the result exceeds the row cap, so aggregate or add LIMIT; the result says which path ran and lists the stages. EXPLAIN, DESCRIBE and SHOW run on the server. Prefer SQL for filtering, projection, joins and aggregates; use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name.",
+    "description": "Run a read-only SQL query (SELECT, WITH, EXPLAIN) against registered tables. DDL, COPY, INSERT and SET statements are rejected. Returns a handle plus a small preview, not the full result set; the server caps the rows kept and the time spent. SELECT and WITH queries run as stages on the cluster's workers (beta) and fail, rather than truncate, when the result exceeds the row cap, so aggregate or add LIMIT; the result says which path ran and lists the stages. EXPLAIN, DESCRIBE and SHOW run on the server. Prefer SQL for filtering, projection, joins and aggregates; use the handle with atomic_transform only for row logic SQL cannot express. Rows are objects keyed by column name. Functions you define with atomic_define_udf can be called by name in the query.",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {

@@ -10,6 +10,7 @@ import { DataRoots } from "../src/data_roots";
 import { HandleStore } from "../src/handles";
 import { loadConfig } from "../src/config";
 import type { ServerDeps } from "../src/deps";
+import { UdfRegistry } from "../src/udfs";
 import { WorkerTaskRunner, TaskTimeoutError } from "../src/task_runner";
 import { HOSTILE_SQL, instructionsIn, writeInjectedDataset } from "./helpers/corpus";
 import { call, connectHttp, connectInMemory, jsonOf, tempRoot, textOf } from "./helpers/harness";
@@ -48,7 +49,7 @@ beforeAll(async () => {
   engine.registerSource("orders", join(root, "orders.csv"), "csv");
   // The sandbox has its own suite (`transform_native.test.ts`); this one never calls it.
   const { DisabledCodeEngine } = await import("../src/native_code_engine");
-  deps = { config, sql: engine, tasks: runner, code: new DisabledCodeEngine(), handles: new HandleStore(config.handles), roots: new DataRoots([root]) };
+  deps = { config, sql: engine, tasks: runner, code: new DisabledCodeEngine(), handles: new HandleStore(config.handles), roots: new DataRoots([root]), udfs: new UdfRegistry(config.agentCode.maxUdfs) };
 });
 
 afterAll(async () => {

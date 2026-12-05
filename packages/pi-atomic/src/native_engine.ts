@@ -1,17 +1,43 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SqlContext } from "@atomic-compute/js";
+import { limitsJson } from "./native_code_engine";
 import {
   SqlQueryError,
   type DistributedLimits,
   type DistributedResult,
+  type CodeError,
+  type CodeLimits,
   type PlanRow,
   type QueryLimits,
   type QueryResult,
+  type ScriptUdfDeclaration,
+  type ScriptUdfSignature,
   type SourceFormat,
   type SqlEngine,
   type SqlErrorKind,
+  type UdfOutcome,
 } from "./engine";
+
+const SCRIPT_UDF_KINDS = new Set(["script_udf", "code_shipping_disabled"]);
+
+/** The engine's structured error carried by a rejected UDF call, or `undefined` for any other failure. */
+function scriptUdfError(e: unknown): CodeError | undefined {
+  const err = e as { kind?: unknown; scriptKind?: unknown; line?: unknown; column?: unknown; rowIndex?: unknown; message?: unknown };
+  if (typeof err?.kind !== "string" || !SCRIPT_UDF_KINDS.has(err.kind)) return undefined;
+  const num = (v: unknown) => (typeof v === "number" ? v : null);
+  return {
+    kind: typeof err.scriptKind === "string" ? err.scriptKind : err.kind,
+    message: typeof err.message === "string" ? err.message : String(e),
+    line: num(err.line),
+    column: num(err.column),
+    rowIndex: num(err.rowIndex),
+  };
+}
+
+function bindingDeclaration(d: ScriptUdfDeclaration) {
+  return { name: d.name, language: d.language, source: d.source, argTypes: d.argTypes, returnType: d.returnType };
+}
 
 /** The binding's `exports` map blocks the `./package.json` subpath, so walk up from the resolved entry. */
 export function engineVersion(): string {
@@ -107,5 +133,36 @@ export class NativeSqlEngine implements SqlEngine {
 
   queryColumns(sql: string): [string, string][] {
     return this.sql.sqlReadOnly(sql).dtypes().map(([column, type]) => [column ?? "", type ?? ""]);
+  }
+
+  async registerScriptUdf(declaration: ScriptUdfDeclaration, limits: CodeLimits): Promise<UdfOutcome<ScriptUdfSignature>> {
+    if (typeof this.sql.registerScriptUdf !== "function") {
+      throw new Error("The engine binding has no registerScriptUdf; rebuild @atomic-compute/js.");
+    }
+    try {
+      const info = await this.sql.registerScriptUdf(bindingDeclaration(declaration), limitsJson(limits));
+      return {
+        ok: true,
+        value: { name: info.name, language: info.language === "python" ? "python" : "js", argTypes: info.argTypes, returnType: info.returnType },
+      };
+    } catch (e) {
+      const error = scriptUdfError(e);
+      if (error === undefined) throw e;
+      return { ok: false, error };
+    }
+  }
+
+  async dryRunScriptUdf(declaration: ScriptUdfDeclaration, rows: unknown[][], limits: CodeLimits): Promise<UdfOutcome<unknown[]>> {
+    if (typeof this.sql.dryRunScriptUdf !== "function") {
+      throw new Error("The engine binding has no dryRunScriptUdf; rebuild @atomic-compute/js.");
+    }
+    try {
+      const text = await this.sql.dryRunScriptUdf(bindingDeclaration(declaration), JSON.stringify(rows), limitsJson(limits));
+      return { ok: true, value: JSON.parse(text) as unknown[] };
+    } catch (e) {
+      const error = scriptUdfError(e);
+      if (error === undefined) throw e;
+      return { ok: false, error };
+    }
   }
 }

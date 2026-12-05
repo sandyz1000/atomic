@@ -113,6 +113,28 @@ const FIXTURES: Record<string, Fixture> = {
       { language: "js", op: "map", source: "x", input: "h", extra: true },
     ],
   },
+  atomic_define_udf: {
+    input: () => ({ name: "double_it", language: "js", source: "a => a * 2", arg_types: ["int64"], return_type: "int64", sample_args: [[2], [3]] }),
+    output: z.object({
+      registered: z.literal(true),
+      name: z.string(),
+      language: z.enum(["js", "python"]),
+      arg_types: z.array(z.string()),
+      return_type: z.string(),
+      call: z.string(),
+      dry_run: z.object({ sample_calls: z.number().int(), results: z.array(z.unknown()), truncated: z.boolean() }).optional(),
+      udfs_defined: z.number().int().positive(),
+      udfs_max: z.number().int().positive(),
+    }),
+    invalid: [
+      {},
+      { name: "Bad Name", language: "js", source: "a => a", arg_types: ["int64"], return_type: "int64" },
+      { name: "f", language: "ruby", source: "a => a", arg_types: ["int64"], return_type: "int64" },
+      { name: "f", language: "js", source: "a => a", arg_types: [], return_type: "int64" },
+      { name: "f", language: "js", source: "x".repeat(70_000), arg_types: ["int64"], return_type: "int64" },
+      { name: "f", language: "js", source: "a => a", arg_types: ["int64"], return_type: "int64", extra: true },
+    ],
+  },
   atomic_reduce_by_key: {
     input: ({ handle }) => ({ rows: handle, key: "region", op: "sum", value: "amount" }),
     output: z.object({ handle: z.string(), ...preview }),

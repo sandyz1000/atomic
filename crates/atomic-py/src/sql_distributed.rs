@@ -105,6 +105,9 @@ fn to_sql_err(py: Python<'_>, error: &AtomicSqlError) -> PyErr {
         SqlErrorKind::Cancelled => SqlCancelledError::new_err(message),
         SqlErrorKind::Stage => SqlStageError::new_err(message),
         SqlErrorKind::Distributed => SqlDistributedError::new_err(message),
+        SqlErrorKind::ScriptUdf | SqlErrorKind::CodeShippingDisabled => {
+            return crate::sql_script_udf::script_err(py, error);
+        }
         SqlErrorKind::Sql | SqlErrorKind::Other => SqlError::new_err(message),
     };
     // An attribute that cannot be set must not mask the error itself.

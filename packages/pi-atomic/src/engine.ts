@@ -49,6 +49,8 @@ export type SqlErrorKind =
   | "cancelled"
   | "stage"
   | "distributed"
+  | "script_udf"
+  | "code_shipping_disabled"
   | "sql"
   | "other";
 
@@ -70,6 +72,28 @@ export interface QueryResult {
   /** The result had more than `maxRows` rows and was cut. */
   truncated: boolean;
 }
+
+/** A scalar function written as source, to be called from SQL by `name`. */
+export interface ScriptUdfDeclaration {
+  /** SQL name: lowercase letters, digits and underscores. */
+  name: string;
+  language: CodeLanguage;
+  source: string;
+  /** One type name per argument (`int64`, `float64`, `utf8`, `timestamp(us)`, `decimal(10, 2)`, ...). */
+  argTypes: string[];
+  returnType: string;
+}
+
+/** What the engine registered, with canonical type names. */
+export interface ScriptUdfSignature {
+  name: string;
+  language: CodeLanguage;
+  argTypes: string[];
+  returnType: string;
+}
+
+/** Result of a UDF call into the engine: a value, or the engine's structured error. */
+export type UdfOutcome<T> = { ok: true; value: T } | { ok: false; error: CodeError };
 
 /**
  * The SQL surface the tools need. Every statement an agent supplies goes through a
@@ -96,6 +120,17 @@ export interface SqlEngine {
   describe(table: string): unknown[];
   /** Columns a read-only statement would return, resolved without executing it. */
   queryColumns(sql: string): [string, string][];
+  /**
+   * Validate `declaration` in the sandbox and register it, so later queries on every path
+   * (read-only and distributed) can call it. Registering a name again replaces the function.
+   * `limits` can only lower the engine's sandbox limits for this function.
+   */
+  registerScriptUdf(declaration: ScriptUdfDeclaration, limits: CodeLimits): Promise<UdfOutcome<ScriptUdfSignature>>;
+  /**
+   * Run `declaration` on sample argument rows in the sandbox without registering it, and
+   * return what the function returned for each row.
+   */
+  dryRunScriptUdf(declaration: ScriptUdfDeclaration, rows: unknown[][], limits: CodeLimits): Promise<UdfOutcome<unknown[]>>;
 }
 
 /** Runs a registered task off the event loop and returns its result. */

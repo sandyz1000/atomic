@@ -2,7 +2,7 @@ import type { CodeEngine, CodeError, CodeLanguage, CodeLimits, CodeOp, CodeOutco
 
 type Binding = Pick<typeof import("@atomic-compute/js"), "sandboxTransform" | "sandboxDryRun" | "sandboxValidate">;
 
-function limitsJson(limits: CodeLimits): string | undefined {
+export function limitsJson(limits: CodeLimits): string | undefined {
   const patch: Record<string, number> = {};
   if (limits.timeoutMs !== undefined) patch.timeoutMs = limits.timeoutMs;
   if (limits.heapMb !== undefined) patch.heapMb = limits.heapMb;

@@ -11,10 +11,13 @@ import {
   PlanRow,
   QueryLimits,
   QueryResult,
+  ScriptUdfDeclaration,
+  ScriptUdfSignature,
   SourceFormat,
   SqlEngine,
   SqlErrorKind,
   TaskRunner,
+  UdfOutcome,
 } from "../../src/engine";
 import { WireContext } from "./wire_context";
 import { getRegisteredTasks } from "../../src/registry";
@@ -41,6 +44,15 @@ export class MockSqlEngine implements SqlEngine {
   rows: unknown[] = DEFAULT_ROWS;
   queryDelayMs = 0;
   failWith: string | undefined;
+  /** Functions registered through `registerScriptUdf`, by name. */
+  readonly udfs = new Map<string, ScriptUdfDeclaration>();
+  readonly dryRuns: { declaration: ScriptUdfDeclaration; rows: unknown[][]; limits: CodeLimits }[] = [];
+  /** The limits each registration was made under. */
+  readonly udfLimits = new Map<string, CodeLimits>();
+  /** What a source text computes in a dry run; nothing here evaluates the text itself. */
+  readonly udfFunctions = new Map<string, (...args: any[]) => unknown>();
+  /** Failure a source text produces, by stage. */
+  readonly udfFailures = new Map<string, { stage: "dry_run" | "register"; error: Partial<CodeError> & { kind: string; message: string } }>();
 
   version(): string {
     return "0.0.0-mock";
@@ -117,6 +129,36 @@ export class MockSqlEngine implements SqlEngine {
       ["id", "Int64"],
       ["region", "Utf8"],
     ];
+  }
+
+  private udfFailure(source: string, stage: "dry_run" | "register"): UdfOutcome<never> | undefined {
+    const planned = this.udfFailures.get(source);
+    if (planned === undefined || planned.stage !== stage) return undefined;
+    return { ok: false, error: { line: null, column: null, rowIndex: null, ...planned.error } };
+  }
+
+  async registerScriptUdf(declaration: ScriptUdfDeclaration, limits: CodeLimits): Promise<UdfOutcome<ScriptUdfSignature>> {
+    const failed = this.udfFailure(declaration.source, "register");
+    if (failed !== undefined) return failed;
+    this.udfs.set(declaration.name, declaration);
+    this.udfLimits.set(declaration.name, limits);
+    return {
+      ok: true,
+      value: {
+        name: declaration.name,
+        language: declaration.language,
+        argTypes: declaration.argTypes.map((t) => t.toLowerCase()),
+        returnType: declaration.returnType.toLowerCase(),
+      },
+    };
+  }
+
+  async dryRunScriptUdf(declaration: ScriptUdfDeclaration, rows: unknown[][], limits: CodeLimits): Promise<UdfOutcome<unknown[]>> {
+    this.dryRuns.push({ declaration, rows, limits });
+    const failed = this.udfFailure(declaration.source, "dry_run");
+    if (failed !== undefined) return failed;
+    const fn = this.udfFunctions.get(declaration.source) ?? ((...args: unknown[]) => args[0]);
+    return { ok: true, value: rows.map((args) => fn(...args)) };
   }
 }
 

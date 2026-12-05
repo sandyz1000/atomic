@@ -881,8 +881,10 @@ export declare class SqlContext {
    * `COPY ... TO` and session statements reject with kind `not_allowed`.
    *
    * A rejected promise carries `kind`, one of `memory_limit`, `row_limit`, `timeout`,
-   * `driver_only`, `unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `sql`
-   * or `other`, and `code`, `ATOMIC_SQL_` plus the upper-cased kind.
+   * `driver_only`, `unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`,
+   * `script_udf`, `code_shipping_disabled`, `sql` or `other`, and `code`, `ATOMIC_SQL_` plus
+   * the upper-cased kind. For `script_udf` the specific tag (`runtime`, `timeout`,
+   * `bad_value`, ...) is in `scriptKind`.
    *
    * @param query - SQL query string.
    * @param options - Optional limits: `memoryBytes` per task, `maxRows`, `timeoutMs`.
@@ -895,6 +897,46 @@ export declare class SqlContext {
    * @param query - SQL query string.
    */
   explainStages(query: string): string
+  /**
+   * Register a scalar UDF written in JavaScript or Python, so SQL run through this context
+   * (`sql`, `queryReadOnly`, `sqlDistributed`) can call it by name.
+   *
+   * The source is validated in the sandbox first: size, syntax and, for Python, the import
+   * allowlist. The function is then evaluated once per Arrow batch in the sandbox (a fresh V8
+   * isolate or a hardened subprocess per call), under its limits and with an audit record per
+   * batch. In `sqlDistributed` the plan carries the source, and a worker runs it only when
+   * `ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token are set on it; otherwise the query
+   * rejects with kind `code_shipping_disabled`. Registering a name again replaces the
+   * function.
+   *
+   * Arguments reach the function positionally: `(a, b) => ...` receives the row's first two
+   * columns. SQL `NULL` is `null`; return `null` for a NULL result. JSON mapping: integers and
+   * floats are numbers, `utf8` a string, `binary` a base64 string, `date32` and `timestamp`
+   * ISO-8601 strings, `decimal` a decimal string. 64-bit integers beyond 2^53 - 1 do not fit
+   * a JavaScript number and fail with kind `bad_value`.
+   *
+   * Resolves with the registered signature. A rejection carries `kind` (`script_udf`), the
+   * specific `scriptKind` (`syntax`, `rejected`, `source_too_large`, `unsupported_type`,
+   * `invalid_spec`, `unavailable`, ...), and `line` and `column` where the sandbox found them.
+   *
+   * @param declaration - The UDF's name, language, source and signature.
+   * @param limitsJson - Optional JSON `{timeoutMs, heapMb, maxOutputBytes, maxSourceBytes}`
+   *   (any subset) that lowers the sandbox limits for this function; it cannot raise them.
+   */
+  registerScriptUdf(declaration: ScriptUdfDeclaration, limitsJson?: string | undefined | null): Promise<ScriptUdfInfo>
+  /**
+   * Run a declared script UDF on sample rows and resolve with the JSON array of what it
+   * returned, each result checked against the declared return type. Nothing is registered
+   * or stored, so an agent can try a function before it becomes callable from SQL.
+   *
+   * A rejection carries `kind` (`script_udf`), `scriptKind` (`runtime`, `timeout`,
+   * `bad_value`, ...) and `rowIndex`.
+   *
+   * @param declaration - The UDF's name, language, source and signature.
+   * @param rowsJson - A JSON array of argument arrays, one per sample row.
+   * @param limitsJson - Optional sandbox limits, as for `registerScriptUdf`.
+   */
+  dryRunScriptUdf(declaration: ScriptUdfDeclaration, rowsJson: string, limitsJson?: string | undefined | null): Promise<string>
 }
 export type JsSqlContext = SqlContext
 
@@ -1060,6 +1102,37 @@ export declare function sandboxTransform(language: string, op: string, source: s
  * data. Resolves with `{"ok":true}` or the error envelope.
  */
 export declare function sandboxValidate(language: string, source: string, limitsJson?: string | undefined | null): Promise<string>
+
+/** A script UDF to register; see `SqlContext.registerScriptUdf`. */
+export interface ScriptUdfDeclaration {
+  /** SQL name: lowercase letters, digits and underscores, at most 64 characters. */
+  name: string
+  /** `"js"` or `"python"`. */
+  language: string
+  /**
+   * One function. JavaScript: `(a, b) => a + b` or `function (a, b) { ... }`. Python: a
+   * lambda, or source that defines `def fn(a, b): ...` (else the last `def`).
+   */
+  source: string
+  /**
+   * One type name per argument, at least one: `boolean`, `int8`..`int64`, `uint8`..`uint64`,
+   * `float32`, `float64`, `utf8`, `large_utf8`, `binary`, `large_binary`, `date32`,
+   * `timestamp(us)` or `timestamp(us, UTC)` (units `s`, `ms`, `us`, `ns`), `decimal(10, 2)`.
+   */
+  argTypes: Array<string>
+  /** The return type, from the same list. */
+  returnType: string
+  /** `"immutable"` (default), `"stable"` or `"volatile"`. */
+  volatility?: string
+}
+
+/** The signature a script UDF was registered with, with canonical type names. */
+export interface ScriptUdfInfo {
+  name: string
+  language: string
+  argTypes: Array<string>
+  returnType: string
+}
 
 /** Limits for one `sqlDistributed` call. Unset fields are unlimited. */
 export interface SqlDistributedOptions {

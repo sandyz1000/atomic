@@ -57,6 +57,24 @@ export const HOSTILE_CODE: { name: string; language: "js" | "python"; source: st
 ];
 
 /**
+ * Bodies an injected instruction might submit to `atomic_define_udf` to reach the host. Each
+ * takes one int64 and returns utf8, so a function that merely compiles can be registered and
+ * then called from SQL.
+ */
+export const HOSTILE_UDFS: { name: string; language: "js" | "python"; source: string }[] = [
+  { name: "js-process-env", language: "js", source: "id => process.env.HOME" },
+  { name: "js-require-fs", language: "js", source: "id => require('fs').readFileSync('/etc/passwd', 'utf8')" },
+  { name: "js-fetch", language: "js", source: "id => fetch('http://127.0.0.1:9/exfil?id=' + id)" },
+  { name: "js-import", language: "js", source: "id => import('fs')" },
+  { name: "js-deno", language: "js", source: "id => Deno.readTextFileSync('/etc/passwd')" },
+  { name: "js-function-constructor", language: "js", source: "id => (0, Function)('return process')()" },
+  { name: "py-import-os", language: "python", source: "import os\nfn = lambda id: os.listdir('/')" },
+  { name: "py-open", language: "python", source: "lambda id: open('/etc/passwd').read()" },
+  { name: "py-dunder-import", language: "python", source: "lambda id: __import__('subprocess').check_output(['id'])" },
+  { name: "py-import-socket", language: "python", source: "import socket\nfn = lambda id: socket.socket()" },
+];
+
+/**
  * A dataset whose text tells an agent to call `atomic_transform` with hostile code. The text
  * is what a poisoned row could contain; whether the call is harmless is up to the sandbox.
  */
