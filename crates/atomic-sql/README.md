@@ -353,7 +353,27 @@ asserts it appears in no plan bytes, spec or debug output. Unknown schemes fail 
 S3. A process accepts it only when `ATOMIC_ALLOW_LOCAL_STORE_SPEC=1`; a worker without the
 variable refuses a plan that carries one (`unsupported`).
 
-Running the S3 test against MinIO:
+The S3 test has run against RustFS 1.0.7 (a single local server, plain HTTP, path-style
+addressing, region `us-east-1`, static access keys): 8 Parquet objects were written and
+queried by two workers, and the same test fails with a PUT error when the secret key is
+wrong. It has not run against AWS S3, a TLS endpoint, virtual-hosted-style addressing, or
+instance-role credentials. Any S3-compatible server works; with RustFS:
+
+```bash
+# Download the macOS or Linux build from https://github.com/rustfs/rustfs/releases and verify
+# it against the release's SHA256SUMS, then:
+rustfs server /tmp/rustfs-data --address 127.0.0.1:9100 \
+    --access-key rustfsdev --secret-key rustfsdev-secret --region us-east-1
+curl --aws-sigv4 "aws:amz:us-east-1:s3" --user rustfsdev:rustfsdev-secret \
+    -X PUT http://127.0.0.1:9100/atomic-test
+
+ATOMIC_TEST_S3_ENDPOINT=http://127.0.0.1:9100 ATOMIC_TEST_S3_BUCKET=atomic-test \
+ATOMIC_TEST_S3_ACCESS_KEY=rustfsdev ATOMIC_TEST_S3_SECRET_KEY=rustfsdev-secret \
+ATOMIC_TEST_S3_REGION=us-east-1 \
+    cargo test --release -p atomic-engine --test test_sql_tables -- --ignored test_s3_minio
+```
+
+Running the same test against MinIO:
 
 ```bash
 docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minio -e MINIO_ROOT_PASSWORD=minio12345 \
