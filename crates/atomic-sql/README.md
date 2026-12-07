@@ -357,7 +357,8 @@ The S3 test has run against RustFS 1.0.7 (a single local server, plain HTTP, pat
 addressing, region `us-east-1`, static access keys): 8 Parquet objects were written and
 queried by two workers, and the same test fails with a PUT error when the secret key is
 wrong. It has not run against AWS S3, a TLS endpoint, virtual-hosted-style addressing, or
-instance-role credentials. Any S3-compatible server works; with RustFS:
+instance-role credentials. The test needs an S3-compatible server; RustFS is the one it has run
+against:
 
 ```bash
 # Download the macOS or Linux build from https://github.com/rustfs/rustfs/releases and verify
@@ -370,29 +371,14 @@ curl --aws-sigv4 "aws:amz:us-east-1:s3" --user rustfsdev:rustfsdev-secret \
 ATOMIC_TEST_S3_ENDPOINT=http://127.0.0.1:9100 ATOMIC_TEST_S3_BUCKET=atomic-test \
 ATOMIC_TEST_S3_ACCESS_KEY=rustfsdev ATOMIC_TEST_S3_SECRET_KEY=rustfsdev-secret \
 ATOMIC_TEST_S3_REGION=us-east-1 \
-    cargo test --release -p atomic-engine --test test_sql_tables -- --ignored test_s3_minio
-```
-
-Running the same test against MinIO:
-
-```bash
-docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minio -e MINIO_ROOT_PASSWORD=minio12345 \
-    minio/minio server /data
-# create the bucket once, for example with the mc client
-mc alias set local http://127.0.0.1:9000 minio minio12345 && mc mb local/atomic-test
-
-cargo build --release -p atomic-engine --bin integration
-ATOMIC_TEST_S3_ENDPOINT=http://127.0.0.1:9000 ATOMIC_TEST_S3_BUCKET=atomic-test \
-ATOMIC_TEST_S3_ACCESS_KEY=minio ATOMIC_TEST_S3_SECRET_KEY=minio12345 \
-ATOMIC_TEST_S3_REGION=us-east-1 \
-    cargo test --release -p atomic-engine --test test_sql_tables -- --ignored test_s3_minio
+    cargo test --release -p atomic-engine --test test_sql_tables -- --ignored test_s3_rustfs
 ```
 
 The test writes TPC-H-shaped Parquet files under a unique prefix of the bucket, registers them
 through `register_object_store`, and compares distributed queries with plain DataFusion. With
-the variables unset it prints what to set and passes. The S3 path has not been run against a
-live endpoint in this repository's development; the same worker code runs under the `Local`
-kind.
+the variables unset it prints what to set and passes without testing anything, so check that
+the variables are set when you rely on it. The `Local` store kind runs the same worker-side
+registration code without a server.
 
 ### Scalar UDFs by name
 

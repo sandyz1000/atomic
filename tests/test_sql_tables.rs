@@ -580,13 +580,13 @@ fn test_store_refused() {
     assert_eq!(result["error_kind"], "unsupported", "{result}");
 }
 
-/// MinIO (or any S3-compatible endpoint): `ATOMIC_TEST_S3_ENDPOINT`, `ATOMIC_TEST_S3_BUCKET`,
+/// RustFS (or any S3-compatible endpoint): `ATOMIC_TEST_S3_ENDPOINT`, `ATOMIC_TEST_S3_BUCKET`,
 /// `ATOMIC_TEST_S3_ACCESS_KEY`, `ATOMIC_TEST_S3_SECRET_KEY` and `ATOMIC_TEST_S3_REGION`. The
 /// bucket must exist. Credentials reach the driver and each worker through their own
 /// environment; the plan carries only the endpoint, region and bucket name.
 #[test]
 #[ignore = "requires pre-built integration binary, free TCP ports and an S3-compatible endpoint"]
-fn test_s3_minio() {
+fn test_s3_rustfs() {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (Some(endpoint), Some(bucket), Some(access), Some(secret), Some(region)) = (
         var("ATOMIC_TEST_S3_ENDPOINT"),
@@ -596,7 +596,7 @@ fn test_s3_minio() {
         var("ATOMIC_TEST_S3_REGION"),
     ) else {
         eprintln!(
-            "skipping test_s3_minio: set ATOMIC_TEST_S3_ENDPOINT, ATOMIC_TEST_S3_BUCKET, \
+            "skipping test_s3_rustfs: set ATOMIC_TEST_S3_ENDPOINT, ATOMIC_TEST_S3_BUCKET, \
              ATOMIC_TEST_S3_ACCESS_KEY, ATOMIC_TEST_S3_SECRET_KEY and ATOMIC_TEST_S3_REGION"
         );
         return;

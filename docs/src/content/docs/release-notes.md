@@ -96,7 +96,7 @@ has the full threat model.
 
 - The S3 object-store path ran against a local RustFS 1.0.7 server (plain HTTP, path-style
   addressing, static keys), not against AWS S3, a TLS endpoint, virtual-hosted-style
-  addressing or instance-role credentials, and not in CI. The test (`test_s3_minio`) runs only
+  addressing or instance-role credentials, and not in CI. The test (`test_s3_rustfs`) runs only
   when `ATOMIC_TEST_S3_*` is set, and no workflow sets it.
 - The Python seccomp test needs `cloudpickle` and skips without it. No CI job installs it, so the
   Linux seccomp filter is not exercised in CI.

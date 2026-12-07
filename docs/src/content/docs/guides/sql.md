@@ -336,7 +336,7 @@ resolve through an S3-compatible store, on the driver and on every worker that r
 ```rust
 ctx.register_object_store(
     "s3://warehouse",
-    ObjectStoreSpec::s3().region("us-east-1").endpoint("http://minio:9000").allow_http(true).into(),
+    ObjectStoreSpec::s3().region("us-east-1").endpoint("http://rustfs:9100").allow_http(true).into(),
 )?;
 ctx.register_parquet("events", "s3://warehouse/events/", Default::default()).await?;
 let result = ctx.sql_distributed("SELECT COUNT(*) FROM events").await?;

@@ -192,7 +192,7 @@ mod tests {
     fn s3_store() -> StoreSpec {
         let spec = ObjectStoreSpec::s3()
             .region("eu-west-1")
-            .endpoint("http://minio:9000")
+            .endpoint("http://rustfs:9100")
             .allow_http(true)
             .virtual_hosted_style(false);
         StoreSpec::new("s3://warehouse", spec.into()).expect("spec")

@@ -52,9 +52,9 @@ pub enum ObjectStoreError {
 pub struct S3Spec {
     /// The bucket's region. When unset the builder reads `AWS_REGION` from the environment.
     pub region: Option<String>,
-    /// A custom endpoint such as `http://minio:9000`. When unset the AWS endpoint is used.
+    /// A custom endpoint such as `http://rustfs:9100`. When unset the AWS endpoint is used.
     pub endpoint: Option<String>,
-    /// Allow plain HTTP endpoints. Needed for a local MinIO.
+    /// Allow plain HTTP endpoints. Needed for a local RustFS.
     pub allow_http: bool,
     /// Address the bucket as `bucket.host` instead of `host/bucket`.
     pub virtual_hosted_style: bool,
