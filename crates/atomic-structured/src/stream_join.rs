@@ -182,23 +182,23 @@ impl StreamJoinEngine {
         batches: &[RecordBatch],
         key_idx: usize,
         time_idx: usize,
-    ) -> Vec<(Vec<GroupVal>, JoinRow)> {
+    ) -> StructuredResult<Vec<(Vec<GroupVal>, JoinRow)>> {
         let mut out = Vec::new();
         for batch in batches {
             let key_arr = batch.column(key_idx);
             let time_arr = batch.column(time_idx);
             let ncols = batch.num_columns();
             for row in 0..batch.num_rows() {
-                let key = vec![read_group(key_arr.as_ref(), row)];
+                let key = vec![read_group(key_arr.as_ref(), row)?];
                 let time_ms = read_i64(time_arr.as_ref(), row).unwrap_or(0);
                 let mut cols = Vec::with_capacity(ncols);
                 for ci in 0..ncols {
-                    cols.push(read_group(batch.column(ci).as_ref(), row));
+                    cols.push(read_group(batch.column(ci).as_ref(), row)?);
                 }
                 out.push((key, JoinRow { time_ms, cols }));
             }
         }
-        out
+        Ok(out)
     }
 
     /// Build Arrow RecordBatch rows from matched (left_row, right_row) pairs.
@@ -221,7 +221,7 @@ impl StreamJoinEngine {
     /// pull both sides, advance the watermark, and extract keyed rows. The caller
     /// runs the probe against a buffer pair (local for [`StreamJoinEngine`], sharded
     /// for `DistributedJoinEngine`) via [`probe_and_buffer`].
-    pub(crate) fn compute_rows(&self, epoch: u64) -> JoinRows {
+    pub(crate) fn compute_rows(&self, epoch: u64) -> StructuredResult<JoinRows> {
         let left_batches = self.left.next_batch(epoch);
         let right_batches = self.right.next_batch(epoch);
         let wm = {
@@ -238,13 +238,14 @@ impl StreamJoinEngine {
             }
             tracker.current()
         };
-        let new_left = self.extract_rows(&left_batches, self.left_key_idx, self.left_time_idx);
-        let new_right = self.extract_rows(&right_batches, self.right_key_idx, self.right_time_idx);
-        JoinRows {
+        let new_left = self.extract_rows(&left_batches, self.left_key_idx, self.left_time_idx)?;
+        let new_right =
+            self.extract_rows(&right_batches, self.right_key_idx, self.right_time_idx)?;
+        Ok(JoinRows {
             new_left,
             new_right,
             wm,
-        }
+        })
     }
 }
 
@@ -420,13 +421,17 @@ pub(crate) fn probe_and_buffer(
 }
 
 impl BatchEngine for StreamJoinEngine {
+    fn kind(&self) -> &'static str {
+        "stream-stream join"
+    }
+
     fn post_commit(&self, epoch: u64) {
         self.left.post_batch_commit(epoch);
         self.right.post_batch_commit(epoch);
     }
 
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
-        let r = self.compute_rows(epoch);
+    fn process(&self, epoch: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
+        let r = self.compute_rows(epoch)?;
         let mut left_buf = self.left_buf.lock();
         let mut right_buf = self.right_buf.lock();
         let matched_pairs = probe_and_buffer(

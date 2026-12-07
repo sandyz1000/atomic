@@ -136,6 +136,15 @@ impl Context {
         self.distributed_driver
     }
 
+    /// The workers this driver currently dispatches to. A worker that failed repeatedly is
+    /// dropped from this list. Empty in local mode.
+    pub fn registered_workers(&self) -> Vec<SocketAddrV4> {
+        match &self.scheduler {
+            Schedulers::Distributed(sched) => sched.registered_workers(),
+            Schedulers::Local(_) => Vec::new(),
+        }
+    }
+
     /// Shut down the compute context, releasing shuffle infrastructure.
     pub fn shutdown(&self) {
         atomic_data::env::clear_shuffle_infra();
@@ -154,17 +163,13 @@ impl Context {
             }
         }
         if !self.config.workers.is_empty() {
-            Context::drop_executors(&self.config.workers);
+            let tls = match &self.scheduler {
+                Schedulers::Distributed(sched) => sched.tls_context(),
+                Schedulers::Local(_) => atomic_data::env::get_tls(),
+            };
+            Context::drop_executors(&self.config.workers, tls.as_deref());
         }
         atomic_data::env::clear_shuffle_infra();
-    }
-
-    /// Cancel a running distributed job by its `run_id`. No-op in local mode.
-    pub fn cancel_job(&self, run_id: usize) -> ComputeResult<()> {
-        match &self.scheduler {
-            Schedulers::Distributed(sched) => Ok(sched.cancel_job(run_id)?),
-            Schedulers::Local(_) => Ok(()),
-        }
     }
 
     /// Drop a distributed RDD's cache locations so the next job recomputes. No-op in local mode.

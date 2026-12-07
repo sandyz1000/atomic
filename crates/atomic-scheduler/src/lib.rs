@@ -6,7 +6,8 @@
 //!   Used when `Config::local()` is set or no workers are registered.
 //! - [`DistributedScheduler`] — dispatches [`TaskEnvelope`](atomic_data::distributed::TaskEnvelope)s
 //!   to remote worker processes over TCP. Handles stage splitting at shuffle boundaries,
-//!   speculative execution, adaptive shuffle coalescing, and heartbeat-based worker health.
+//!   capacity-bounded task queueing, retries with a per-partition failure budget, job
+//!   timeout and cancellation, fetch-failure recovery, and heartbeat-based worker health.
 //!
 //! Select via [`Schedulers`], which wraps both behind a common `run_job` interface.
 //!
@@ -16,9 +17,13 @@
 //! [`StaticAllocator`] is the default (uses a fixed worker list).
 //! The `atomic-k8s` crate provides [`KubeWorkerAllocator`](atomic_k8s::KubeWorkerAllocator)
 //! for per-job pod creation.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod base;
+mod completed_set;
 pub mod dag;
+mod dispatch_rt;
+pub use dispatch_rt::block_on_job;
 pub mod distributed;
 pub mod error;
 pub mod job;
@@ -33,11 +38,17 @@ use atomic_data::{data::Data, rdd::Rdd, task_context::PartitionTask};
 use std::sync::Arc;
 
 pub use crate::distributed::{
-    ActiveShuffleStage, AllocatorError, AllocatorResult, RegisterRequest, ResourceProfile,
-    StaticAllocator, WorkerAllocator, start_register_server,
+    ActiveShuffleStage, AllocatorError, AllocatorResult, MapStageStats, RegisterRequest,
+    ResourceProfile, SqlJob, SqlJobObserver, SqlJobOutput, SqlJobStage, SqlStageEvent,
+    SqlStageStats, StaticAllocator, TableHolder, TablePin, TableRecovery, WorkerAllocator,
+    start_register_server,
 };
 pub use crate::job::PipelineJobData;
-pub use crate::{base::NativeScheduler, error::LibResult, planner::StagePlanner};
+pub use crate::{
+    base::NativeScheduler,
+    error::{LibResult, SchedulerError},
+    planner::StagePlanner,
+};
 pub use crate::{
     distributed::DistributedScheduler,
     local::{LocalScheduler, MapOutputRecovery},
@@ -72,9 +83,12 @@ impl Schedulers {
         log::info!("starting `{}` job", op_name);
         let start = std::time::Instant::now();
         let res = match self {
-            Schedulers::Distributed(distributed) => distributed
-                .clone()
-                .run_approximate_job(func, final_rdd, evaluator, timeout),
+            Schedulers::Distributed(_) => {
+                let _ = (func, evaluator, timeout);
+                Err(SchedulerError::UnsupportedOperation(
+                    "approximate jobs need the local scheduler's polling event loop",
+                ))
+            }
             Schedulers::Local(local) => local
                 .clone()
                 .run_approximate_job(func, final_rdd, evaluator, timeout),
@@ -85,6 +99,22 @@ impl Schedulers {
             start.elapsed().as_secs()
         );
         res
+    }
+
+    /// Run ids of the jobs currently executing.
+    pub fn active_jobs(&self) -> Vec<usize> {
+        match self {
+            Schedulers::Local(local) => local.active_jobs(),
+            Schedulers::Distributed(distributed) => distributed.active_jobs(),
+        }
+    }
+
+    /// Cancel a running job: its caller returns `SchedulerError::Cancelled`.
+    pub fn cancel_job(&self, run_id: usize) -> LibResult<()> {
+        match self {
+            Schedulers::Local(local) => local.cancel_job(run_id),
+            Schedulers::Distributed(distributed) => distributed.cancel_job(run_id),
+        }
     }
 
     /// Dispatch a `Vec<Step>` pipeline job — `Context::dispatch_pipeline`'s one entry point
@@ -104,7 +134,7 @@ impl Schedulers {
                     .clone()
                     .run_pipeline_job(final_rdd, pipeline_data, partitions)
             }
-            Schedulers::Distributed(distributed) => futures::executor::block_on(
+            Schedulers::Distributed(distributed) => dispatch_rt::block_on_job(
                 distributed
                     .clone()
                     .run_pipeline_job(final_rdd, pipeline_data, partitions),

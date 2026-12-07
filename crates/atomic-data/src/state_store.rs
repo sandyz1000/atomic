@@ -11,7 +11,9 @@
 //! threads; in distributed mode each worker holds the shards routed to it.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
 
 /// Process-global per-shard serialized-state store.
 #[derive(Default)]
@@ -26,24 +28,23 @@ impl WorkerStateStore {
 
     /// Current serialized state for `state_id`, if any.
     pub fn get(&self, state_id: u64) -> Option<Vec<u8>> {
-        self.inner.lock().unwrap().get(&state_id).cloned()
+        self.inner.lock().get(&state_id).cloned()
     }
 
     /// Replace the serialized state for `state_id`.
     pub fn put(&self, state_id: u64, bytes: Vec<u8>) {
-        self.inner.lock().unwrap().insert(state_id, bytes);
+        self.inner.lock().insert(state_id, bytes);
     }
 
     /// Drop a shard's state.
     pub fn remove(&self, state_id: u64) {
-        self.inner.lock().unwrap().remove(&state_id);
+        self.inner.lock().remove(&state_id);
     }
 
     /// Snapshot every `(state_id, bytes)` pair — used to checkpoint all shards.
     pub fn snapshot(&self) -> Vec<(u64, Vec<u8>)> {
         self.inner
             .lock()
-            .unwrap()
             .iter()
             .map(|(k, v)| (*k, v.clone()))
             .collect()
@@ -51,12 +52,12 @@ impl WorkerStateStore {
 
     /// Drop every shard (used by tests and full query reset).
     pub fn clear(&self) {
-        self.inner.lock().unwrap().clear();
+        self.inner.lock().clear();
     }
 
     /// Number of resident shards (tests/metrics).
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {

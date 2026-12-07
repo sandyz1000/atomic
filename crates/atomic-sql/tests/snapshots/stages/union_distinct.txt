@@ -1,0 +1,11 @@
+Stage 1: tasks=8, inputs=[], output=hash([c_nationkey@0], 4)
+  StageWriterExec: stage=1, output=hash([c_nationkey@0], 4)
+    AggregateExec: mode=Partial, gby=[c_nationkey@0 as c_nationkey], aggr=[]
+      UnionExec
+        DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+        ProjectionExec: expr=[s_nationkey@0 as c_nationkey]
+          DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 2: tasks=4, inputs=[1], output=result
+  StageWriterExec: stage=2, output=result
+    AggregateExec: mode=FinalPartitioned, gby=[c_nationkey@0 as c_nationkey], aggr=[]
+      StageReaderExec: stage=1, partitioning=Hash([c_nationkey@0], 4)

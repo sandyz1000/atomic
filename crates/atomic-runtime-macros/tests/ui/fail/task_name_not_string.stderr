@@ -1,0 +1,5 @@
+error: the task `name` must be a string literal
+ --> tests/ui/fail/task_name_not_string.rs:3:15
+  |
+3 | #[task(name = 7)]
+  |               ^

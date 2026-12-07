@@ -19,8 +19,13 @@ moves through them.
 | `atomic-structured` | Continuous SQL/DataFrame queries with windows, joins, watermarks |
 | `atomic-graph` | Graph processing: `Graph<VD, ED>`, Pregel, built-in algorithms |
 | `atomic-py` / `atomic-js` | Python and Node.js bindings |
-| `atomic-cli` | Cross-compilation and binary distribution |
-| `atomic-k8s` | Kubernetes per-job worker allocation |
+| `atomic-worker` | Standalone worker binary with the Python and JavaScript runtimes |
+| `atomic-cli` | Cross-compilation, binary distribution, `submit-k8s` |
+| `atomic-k8s` | Kubernetes per-job worker allocation and driver `Job` spec |
+| `atomic-bootstrap` | Fetch-and-exec init container for `atomic submit-k8s --binary` |
+| `atomic-runtime-macros` | `#[task]`, `task_fn!` and the `register_*!` macros |
+| `atomic-utils` | Sampling and random-number helpers |
+| `atomic-simtest` | Dev-only simulation harness for fault and differential tests |
 
 ## Execution flow
 
@@ -68,8 +73,8 @@ dispatchers keyed by runtime:
 | Runtime | File | Responsibility |
 |---|---|---|
 | `Native` | `runtimes/native.rs` | Compile-time `TASK_REGISTRY` lookup plus shuffle-map writes |
-| `Python` | `runtimes/py.rs` | Embedded PyO3 worker pool |
-| `JavaScript` | `runtimes/js.rs` | Embedded V8 (deno_core) runtime |
+| `Python` | `runtimes/py.rs` | One hardened Python subprocess per step |
+| `JavaScript` | `runtimes/js.rs` | Embedded V8 (deno_core), a fresh isolate per job |
 
 `NativeBackend::execute` orchestrates; each runtime's dispatch logic lives in
 its own file. Adding a runtime means adding one dispatcher implementation and
@@ -79,12 +84,19 @@ one registry entry.
 
 - **Local** (`Config::local()`) — every partition runs on a thread pool in the
   current process.
-- **Distributed** (`Config::builder().workers(...)`) — partitions are dispatched
-  as `TaskEnvelope`s over TCP to remote workers. Each worker runs the same
-  binary with `--worker --port N`.
+- **Distributed** (`Config::distributed_driver(local_ip, workers)`) — partitions
+  are dispatched as `TaskEnvelope`s over TCP to remote workers. Each worker runs
+  the same binary with `--worker --port N`.
+
+Distributed mode does not move every step to workers. Source data, the reduce side of
+shuffles with a closure reducer, closure transforms, `sql()`, driver-only RDD tables, and parts of
+streaming and graph jobs run on the driver. `sql_distributed` runs file scans, RDD tables and
+cached tables as stages on workers. The [Execution Matrix](/architecture/execution-matrix/) lists
+them per API.
 
 ## Related pages
 
 - [Execution Model](/architecture/execution-model/) — tasks, staged pipelines, version safety
+- [Execution Matrix](/architecture/execution-matrix/) — what runs on workers and what runs on the driver
 - [Shuffle](/architecture/shuffle/) — how data moves between stages
 - [The RDD API](/concepts/rdd-api/) — the transformation and action surface

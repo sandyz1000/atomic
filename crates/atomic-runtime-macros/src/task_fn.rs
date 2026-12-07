@@ -1,8 +1,9 @@
 use proc_macro::TokenStream;
 use proc_macro2::Span;
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
-use syn::{ExprClosure, Ident, ReturnType, Token, Type, bracketed, parse_macro_input};
+use syn::{ExprClosure, Ident, ReturnType, Token, Type, bracketed};
 
 use crate::body_hash::body_hash_parts;
 use crate::shape::{is_bool_type, is_vec_type};
@@ -45,6 +46,51 @@ impl Parse for TaskFnInput {
     }
 }
 
+/// Reject closure shapes the generated task cannot represent, with an error on the closure
+/// instead of an inference failure inside generated code.
+fn check_closure_shape(closure: &ExprClosure) -> syn::Result<()> {
+    let mut types = Vec::new();
+    for input in &closure.inputs {
+        match input {
+            syn::Pat::Type(pat_type) => types.push(&*pat_type.ty),
+            other => {
+                return Err(syn::Error::new_spanned(
+                    other,
+                    "task_fn! closure arguments must be typed: `|x: T| -> U`",
+                ));
+            }
+        }
+    }
+    match types.as_slice() {
+        [_] => Ok(()),
+        [first, second] => {
+            let same = |a: &Type, b: &Type| quote!(#a).to_string() == quote!(#b).to_string();
+            if !same(first, second) {
+                return Err(syn::Error::new_spanned(
+                    second,
+                    "a binary task_fn! must be `|a: T, b: T|`: both arguments need the same type",
+                ));
+            }
+            match &closure.output {
+                ReturnType::Default => Ok(()),
+                ReturnType::Type(_, ret) if same(first, ret) => Ok(()),
+                other => Err(syn::Error::new_spanned(
+                    other,
+                    "a binary task_fn! returns the argument type `T`",
+                )),
+            }
+        }
+        _ if closure.inputs.is_empty() => Err(syn::Error::new_spanned(
+            closure.inputs_begin,
+            "task_fn! takes a closure with one argument (`|x: T| -> U`) or two (`|a: T, b: T|`)",
+        )),
+        _ => Err(syn::Error::new_spanned(
+            &closure.inputs,
+            "task_fn! takes a closure with one argument (`|x: T| -> U`) or two (`|a: T, b: T|`)",
+        )),
+    }
+}
+
 /// Wrap an inline non-capturing closure into a zero-sized task struct that implements
 /// `UnaryTask` or `BinaryTask`, enabling it to run on distributed workers.
 ///
@@ -79,7 +125,15 @@ impl Parse for TaskFnInput {
 /// ```
 /// Both are dispatched identically on workers.
 pub(crate) fn expand(input: TokenStream) -> TokenStream {
-    let TaskFnInput { captures, closure } = parse_macro_input!(input as TaskFnInput);
+    expand_tokens(input.into()).into()
+}
+
+/// The expansion on `proc_macro2` tokens, so unit tests can run it outside a macro call.
+pub(crate) fn expand_tokens(input: TokenStream2) -> TokenStream2 {
+    let TaskFnInput { captures, closure } = match syn::parse2::<TaskFnInput>(input) {
+        Ok(parsed) => parsed,
+        Err(err) => return err.to_compile_error(),
+    };
     let cap_names: Vec<&Ident> = captures.iter().map(|c| &c.name).collect();
     let cap_types: Vec<&Type> = captures.iter().map(|c| &c.ty).collect();
     let has_captures = !captures.is_empty();
@@ -87,13 +141,17 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
     let inputs = &closure.inputs;
     let num_inputs = inputs.len();
 
+    if let Err(err) = check_closure_shape(&closure) {
+        return err.to_compile_error();
+    }
+
     // Capture lists are only meaningful on unary (map/filter/flat_map) closures. A binary
     // (fold/reduce) op already uses `payload` for its zero value, so it cannot also carry
     // captured parameters there.
     if has_captures && num_inputs == 2 {
-        return TokenStream::from(quote! {
+        return quote! {
             compile_error!("task_fn! capture lists are only supported on unary closures")
-        });
+        };
     }
 
     // Extract (pat, ty) pairs from typed closure args.
@@ -124,6 +182,17 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
             #[allow(non_camel_case_types)]
             #[derive(Clone)]
             struct #struct_ident { #(#cap_names: #cap_types),* }
+
+            // Never called: makes a capture type that cannot cross the wire a compile error
+            // at the `task_fn!` site instead of a failure when the task is staged.
+            #[allow(dead_code)]
+            fn __atomic_capture_bounds() {
+                fn assert_wire<
+                    T: ::atomic_compute::__macro_support::WireEncode
+                        + ::atomic_compute::__macro_support::WireDecode,
+                >() {}
+                #( assert_wire::<#cap_types>(); )*
+            }
         }
     } else {
         quote! {
@@ -139,11 +208,14 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
     };
     let cap_encode_params = if has_captures {
         quote! {
-            fn encode_params(&self) -> ::std::vec::Vec<u8> {
+            fn encode_params(
+                &self,
+            ) -> ::atomic_compute::__macro_support::DataResult<::std::vec::Vec<u8>> {
+                // An empty payload would run the worker's task with garbage or missing
+                // captures, so a failed encode must stop the job here.
                 ::atomic_compute::__macro_support::WireEncode::encode_wire(
                     &( #(self.#cap_names.clone(),)* )
                 )
-                .unwrap_or_default()
             }
         }
     } else {
@@ -189,9 +261,23 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
     // same action+types share the same task_name. This is safe — their handlers are
     // functionally identical and the registry deduplicates them at startup.
 
-    // Hash only the body, not the full closure, so argument names (x vs item) and
-    // argument patterns don't affect the id — only the actual logic does.
-    let (short_hash, body_hash) = body_hash_parts(&quote! { #body }.to_string());
+    // Hash the body plus the capture, argument and return types — not the argument names
+    // (x vs item) — so the fingerprint moves when the logic or any wire type changes.
+    let signature_for_hash = {
+        let arg_types: Vec<String> = typed_args.iter().map(|(_, t)| t.to_string()).collect();
+        let ret = match &closure.output {
+            ReturnType::Type(_, ty) => quote! { #ty }.to_string(),
+            ReturnType::Default => String::new(),
+        };
+        format!(
+            "caps:{}|args:{}|ret:{}",
+            quote! { #(#cap_types),* },
+            arg_types.join(","),
+            ret
+        )
+    };
+    let (short_hash, body_hash) =
+        body_hash_parts(&format!("{}|{}", signature_for_hash, quote! { #body }));
 
     // Normalise a type token stream to a compact string: remove whitespace.
     let normalise_ty = |ts: &proc_macro2::TokenStream| -> String {
@@ -242,7 +328,7 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
         let (pat0, t) = &typed_args[0];
         let (pat1, _) = &typed_args[1];
 
-        TokenStream::from(quote! {
+        quote! {
             {
                 #[allow(non_camel_case_types)]
                 #[derive(Clone)]
@@ -279,9 +365,10 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
                             let items = ::std::vec::Vec::<#t>::decode_wire(data)
                                 .map_err(|e| e.to_string())?;
                             let mut iter = items.into_iter();
-                            let first = iter
-                                .next()
-                                .ok_or_else(|| "reduce on empty partition".to_string())?;
+                            // An empty partition has no value: empty bytes, which the driver skips.
+                            let ::std::option::Option::Some(first) = iter.next() else {
+                                return ::std::result::Result::Ok(::std::vec::Vec::new());
+                            };
                             let result = iter.fold(first, |acc, x| {
                                 __task.call(acc, x)
                             });
@@ -303,7 +390,7 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
 
                 #struct_ident
             }
-        })
+        }
     } else {
         // Unary fn(T) -> U → UnaryTask<T, U>
         // Return type must be explicitly annotated on the closure.
@@ -312,11 +399,11 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
         let ret_type: proc_macro2::TokenStream = match &closure.output {
             ReturnType::Type(_, ty) => quote! { #ty },
             ReturnType::Default => {
-                return TokenStream::from(quote! {
+                return quote! {
                     compile_error!(
                         "task_fn! unary closures require an explicit return type: `|x: T| -> U { … }`"
                     )
-                });
+                };
             }
         };
 
@@ -383,7 +470,7 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
             }
         };
 
-        TokenStream::from(quote! {
+        quote! {
             {
                 #cap_struct_decl
 
@@ -420,6 +507,6 @@ pub(crate) fn expand(input: TokenStream) -> TokenStream {
 
                 #cap_construct
             }
-        })
+        }
     }
 }

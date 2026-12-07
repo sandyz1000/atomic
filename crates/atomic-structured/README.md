@@ -1,6 +1,6 @@
 # atomic-structured
 
-Spark Structured Streaming–style continuous SQL/DataFrame queries on the micro-batch
+Continuous SQL/DataFrame queries on the micro-batch
 loop. Built on top of [`atomic-streaming`] (batch loop) and [`atomic-sql`]
 (DataFusion query engine).
 
@@ -155,8 +155,9 @@ let sink = shared(FileSink::new("/data/output/"));
 
 ## Checkpoint and recovery
 
-State is serialized with rkyv and written atomically
-(`state.bin.tmp` → `state.bin`) after each batch.
+Each batch commits one record, `commit.bin`, holding the batch id, the source offsets and the
+engine state. It is written to a temporary file, synced and renamed, so a crash leaves the
+previous record or the new one.
 
 ```rust
 let query = StreamingDataFrame::read_stream(source)
@@ -170,8 +171,8 @@ let query = StreamingDataFrame::read_stream(source)
     .start(&ssc)?;
 ```
 
-After a restart, use `StreamingQuery::restore(dir)` to reload the state store before
-calling `start`.
+On `start`, a query with a checkpoint directory loads the last record, repositions the source
+after it and resumes at the next batch id.
 
 ---
 
@@ -191,14 +192,19 @@ bounded sources and tests.
 ## Known limitations
 
 - **Driver-local sources.** The Kafka consumer thread runs in the driver process.
-  Distributed receiver placement requires distributed streaming execution (not yet
-  implemented).
-- **Tumbling windows only.** Sliding and session windows are not supported; one
-  watermark per query.
-- **At-least-once delivery.** Exactly-once requires idempotent sinks (e.g., the
-  deterministic `part-{epoch}.parquet` naming of `FileSink`) or Kafka transactions
-  (not implemented).
-- **No stream-stream joins.** Each query has one source table (`input`).
+  `KafkaDirectSource` dispatches its consume tasks to workers when given a distributed
+  `Context`.
+- **One watermark per query.** Tumbling, sliding and session windows share it.
+- **Delivery.** Each micro-batch commits in order: stage state, write the sink under the
+  batch id, then write one checkpoint holding the batch id, source offsets and state. A
+  batch with no checkpoint replays after a restart. `MemorySink` and `FileSink` replace
+  output by batch id, so they see each batch exactly once; `KafkaSink` cannot overwrite
+  and is at-least-once. Checkpoints are supported for the stateless, windowed and
+  distributed windowed paths; session, join, deduplication and map-groups queries reject
+  a checkpoint directory with `StructuredError::CheckpointUnsupported`.
+- **Output-mode state.** `Update` and `Append` drop a window once the watermark passes it.
+  `Complete` re-emits every window, so its state grows with the number of windows.
+- **Joins.** `join_stream` joins two sources on a key within a time bound; other queries read one source table (`input`).
 
 ---
 

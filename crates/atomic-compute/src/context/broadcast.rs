@@ -4,24 +4,29 @@ use atomic_data::accumulator::{Accumulator, MergeFn, make_merge_fn, next_accumul
 use atomic_data::broadcast::{BroadcastVar, next_broadcast_id};
 
 use super::Context;
+use crate::error::{ComputeError, ComputeResult};
 
 impl Context {
     /// Create a broadcast variable.
     ///
     /// The value is rkyv-encoded on the driver and embedded in every `TaskEnvelope`
-    /// dispatched to workers. Workers call `broadcast_var.value()` inside `#[task]`
+    /// dispatched to workers. Workers call `broadcast_var.try_value()` inside `#[task]`
     /// functions to read the data without re-serializing per element.
     ///
     /// In local mode the broadcast value is still loaded into the thread-local registry
     /// before each task, so the same `#[task]` code works in both modes.
-    pub fn broadcast<T>(self: &Arc<Self>, value: T) -> BroadcastVar<T>
+    ///
+    /// # Errors
+    ///
+    /// Fails if `value` cannot be encoded for the wire.
+    pub fn broadcast<T>(self: &Arc<Self>, value: T) -> ComputeResult<BroadcastVar<T>>
     where
         T: atomic_data::distributed::WireEncode + atomic_data::distributed::WireDecode,
     {
+        let bytes = value.encode_wire()?;
         let id = next_broadcast_id();
-        let bytes = value.encode_wire().expect("broadcast: encode failed");
         self.broadcast_store.insert(id, bytes);
-        BroadcastVar::new(id)
+        Ok(BroadcastVar::new(id))
     }
 
     /// Return a snapshot of all broadcast values as `(id, bytes)` pairs.
@@ -36,39 +41,40 @@ impl Context {
 
     /// Create an accumulator with an initial value and an associative merge function.
     ///
-    /// Workers call `acc.add(delta)` inside `#[task]` functions. The driver merges
+    /// Workers call `acc.try_add(delta)` inside `#[task]` functions. The driver merges
     /// per-task deltas by calling `merge(current, delta)` after every task result.
     /// Read the current driver-side value with `Context::accumulator_value(&acc)`.
-    pub fn accumulator<T, F>(self: &Arc<Self>, init: T, merge: F) -> Accumulator<T>
+    ///
+    /// # Errors
+    ///
+    /// Fails if `init` cannot be encoded for the wire.
+    pub fn accumulator<T, F>(self: &Arc<Self>, init: T, merge: F) -> ComputeResult<Accumulator<T>>
     where
         T: atomic_data::distributed::WireEncode + atomic_data::distributed::WireDecode + 'static,
         F: Fn(T, T) -> T + Send + Sync + 'static,
     {
+        let bytes = init.encode_wire()?;
         let id = next_accumulator_id();
-        let bytes = init.encode_wire().expect("accumulator: encode init failed");
         let merge_fn: Arc<MergeFn> = Arc::new(make_merge_fn::<T, F>(merge));
         self.accumulator_store.insert(id, (bytes, merge_fn));
-        Accumulator::new(id)
+        Ok(Accumulator::new(id))
     }
 
     /// Read the current driver-side value of an accumulator.
-    pub fn accumulator_value<T>(&self, acc: &Accumulator<T>) -> T
+    ///
+    /// # Errors
+    ///
+    /// [`ComputeError::UnknownAccumulator`] if the accumulator came from another `Context`, or
+    /// a wire error if the stored value does not decode as `T`.
+    pub fn accumulator_value<T>(&self, acc: &Accumulator<T>) -> ComputeResult<T>
     where
         T: atomic_data::distributed::WireDecode,
     {
-        let entry = self.accumulator_store.get(&acc.id).unwrap_or_else(|| {
-            panic!(
-                "accumulator id={} is not registered on this context; \
-                 ensure the accumulator was created from the same Context",
-                acc.id
-            )
-        });
-        T::decode_wire(&entry.value().0).unwrap_or_else(|e| {
-            panic!(
-                "accumulator id={}: failed to decode current value: {}",
-                acc.id, e
-            )
-        })
+        let entry = self
+            .accumulator_store
+            .get(&acc.id)
+            .ok_or(ComputeError::UnknownAccumulator(acc.id))?;
+        Ok(T::decode_wire(&entry.value().0)?)
     }
 
     /// Merge incoming accumulator deltas from a completed task result into driver-side values.

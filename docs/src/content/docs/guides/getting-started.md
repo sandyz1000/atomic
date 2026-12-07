@@ -3,15 +3,33 @@ title: Getting Started
 description: Install Atomic and run your first distributed job in Rust, Python, or TypeScript.
 ---
 
-Atomic is a distributed compute engine built in Rust. It provides a partition-based RDD API with three first-class entry points: Rust (native), Python (`atomic-compute` on PyPI), and TypeScript/JavaScript (`@atomic-compute/js` on npm).
+Atomic is a distributed compute engine built in Rust. It provides a partition-based RDD API with three entry points: Rust (native), Python (the `atomic-compute` package), and TypeScript/JavaScript (`@atomic-compute/js`).
+
+## Install
+
+The `0.1.0-beta.1` release is installed from a checkout of the repository. It is not published
+to crates.io, PyPI or npm.
+
+```bash
+git clone https://github.com/sandyz1000/atomic.git
+cd atomic
+git checkout v0.1.0-beta.1
+```
+
+- **Rust.** Add the crates as git dependencies, for example
+  `atomic-compute = { git = "https://github.com/sandyz1000/atomic", tag = "v0.1.0-beta.1" }`,
+  or as path dependencies on the checkout. The toolchain is stable Rust 1.94.1 or newer.
+- **Python.** Build the wheel with `maturin` (Python 3.11 or newer) and install it:
+  `cd crates/atomic-py && maturin build --release && pip install ../../target/wheels/atomic_compute-*.whl`.
+- **TypeScript / JavaScript.** Build the native addon: `cd crates/atomic-js && npm ci && npm run build`.
+  A project then depends on it with `"@atomic-compute/js": "file:<path-to-checkout>/crates/atomic-js"`.
+- **CLI.** `cargo install --path crates/atomic-cli` installs the `atomic` command.
+
+The platforms are 64-bit little-endian `aarch64` and `x86_64` on Linux and macOS.
 
 ---
 
 ## 1. Local mode — Rust
-
-```bash
-cargo add atomic-compute
-```
 
 ```rust
 use atomic_compute::context::Context;
@@ -45,10 +63,6 @@ let result = rdd.map_task(Square).collect()?;
 
 ## 2. Local mode — Python
 
-```bash
-pip install atomic-compute
-```
-
 ```python
 import atomic_compute
 
@@ -65,10 +79,6 @@ print(result)  # [4, 16, 36, 64]
 ---
 
 ## 3. Local mode — TypeScript / JavaScript
-
-```bash
-npm install @atomic-compute/js
-```
 
 ```typescript
 import { Context } from "@atomic-compute/js";
@@ -142,7 +152,9 @@ Configure the driver to connect to workers:
 import os
 os.environ["ATOMIC_DEPLOYMENT_MODE"] = "distributed"
 os.environ["ATOMIC_LOCAL_IP"] = "10.0.0.100"  # driver's IP
-os.environ["ATOMIC_WORKERS"] = "10.0.0.101:10001,10.0.0.102:10001"
+# Workers are read from ~/hosts.conf:
+#   master = "10.0.0.100:10000"
+#   slaves = ["atomic@10.0.0.101:10001", "atomic@10.0.0.102:10001"]
 
 import atomic_compute
 ctx = atomic_compute.Context()
@@ -154,13 +166,13 @@ Or in Rust:
 use std::net::{Ipv4Addr, SocketAddrV4};
 use atomic_compute::env::Config;
 
-let config = Config::builder()
-    .local_ip("10.0.0.100".parse()?)
-    .workers(vec![
+let config = Config::distributed_driver(
+    "10.0.0.100".parse()?,
+    vec![
         "10.0.0.101:10001".parse()?,
         "10.0.0.102:10001".parse()?,
-    ])
-    .build();
+    ],
+);
 let ctx = Context::new_with_config(config)?;
 ```
 
@@ -203,10 +215,10 @@ result = g.run_pregel(
 
 ## 8. S3 I/O
 
-Text file RDDs support `s3://` URIs when the crate is built with the `s3` feature.
+Text file RDDs support `s3://` URIs. S3 support is always compiled in; credentials come from the standard AWS environment variables or an instance role.
 
 ```python
-# Python (build with: maturin develop --features s3)
+# Python
 import atomic_compute
 ctx = atomic_compute.Context()
 
@@ -218,7 +230,7 @@ rdd.map(str.upper).save_as_text_file("s3://my-bucket/output/")
 ```
 
 ```typescript
-// TypeScript (build with: napi build --features s3)
+// TypeScript
 const rdd = ctx.textFile('s3://my-bucket/data/logs/');
 rdd.map((line: string) => line.toUpperCase()).saveAsTextFile('s3://my-bucket/output/');
 ```
@@ -284,5 +296,5 @@ print(acc.value())  # 15
 - [Configuration Reference](/guides/configuration/) — all `ATOMIC_*` env vars and `Config` fields
 - [Deployment Guide](/guides/deployment/) — building, shipping binaries, mTLS, S3
 - [Architecture Overview](/architecture/overview/) — how the engine is built
-- [JS API Reference](/reference/js/) — generated TypeScript/JavaScript API docs
+- [JS API Reference](/reference/js/readme/) — generated TypeScript/JavaScript API docs
 - [Rust API (docs.rs)](https://docs.rs/atomic-compute) — full Rust API reference

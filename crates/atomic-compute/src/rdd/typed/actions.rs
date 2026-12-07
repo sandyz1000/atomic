@@ -310,7 +310,7 @@ impl<T: Data + Clone> TypedRdd<T> {
             task_name: F::NAME.to_string(),
             kind: StepKind::Task(TaskAction::Foreach),
             runtime: TaskRuntime::Native,
-            payload: task.encode_params(),
+            payload: task.encode_params()?,
         });
         self.context
             .dispatch_pipeline(self.rdd.clone(), source_partitions, steps)
@@ -320,12 +320,33 @@ impl<T: Data + Clone> TypedRdd<T> {
 
     /// Count the number of occurrences of each unique value.
     ///
-    /// Each partition's counts are folded in one at a time (bounded memory), then merged.
+    /// When the binary registered `register_shuffle_map!(T, ())`, each partition is counted
+    /// on the worker that holds it and the driver merges one row per distinct value of every
+    /// partition. Otherwise each partition's elements reach the driver, which folds their
+    /// counts in one at a time (bounded memory), then merges.
     pub fn count_by_value(&self) -> Result<std::collections::HashMap<T, u64>, DataError>
     where
         T: Eq + std::hash::Hash + Clone + WireSerde,
     {
         use std::collections::HashMap;
+
+        if let Some(step) = Self::registered_set_step(COUNT_KEYS_SUFFIX) {
+            let (source, mut steps) = self.resolve_pipeline()?;
+            steps.push(step);
+            let partials = self
+                .context
+                .dispatch_pipeline(self.rdd.clone(), source, steps)
+                .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
+            let mut counts: HashMap<T, u64> = HashMap::new();
+            for bytes in partials {
+                let rows = Vec::<(T, u64)>::decode_wire(&bytes)
+                    .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
+                for (value, n) in rows {
+                    *counts.entry(value).or_insert(0) += n;
+                }
+            }
+            return Ok(counts);
+        }
 
         self.reduce_partitions(HashMap::new(), |mut acc: HashMap<T, u64>, part| {
             for item in part {
@@ -496,8 +517,9 @@ impl<T: Data + Clone> TypedRdd<T> {
     }
 
     /// Resolve `(source_partitions, steps)` for dispatching this RDD's pipeline: the staged
-    /// pipeline's own source+steps if one was built by `_task` methods, or the raw RDD
-    /// partitions (freshly encoded) with no steps otherwise. The un-staged case first runs
+    /// pipeline's steps over its source (encoded now, not when the `_task` method ran) if one
+    /// was built by `_task` methods, or the raw RDD partitions (freshly encoded) with no
+    /// steps otherwise. The un-staged case first runs
     /// any pending shuffle-map stage (in either mode) so a `ShuffledRdd` node in the lineage
     /// has output registered with `MapOutputTracker` before `encode_rdd_partitions`'
     /// `.compute()` tries to fetch it — shared by every un-staged dispatcher
@@ -508,9 +530,17 @@ impl<T: Data + Clone> TypedRdd<T> {
         T: WireSerde,
     {
         match &self.staged {
-            Some(s) => Ok((s.source_partitions.clone(), s.steps.clone())),
+            Some(plan) => {
+                let resolved = plan
+                    .resolve(&self.context)
+                    .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
+                Ok((resolved.source_partitions, resolved.steps))
+            }
             None => {
                 let rdd_base = self.rdd.get_rdd_base();
+                // Staged `_task` plans below this RDD run now, from the top level: a plan
+                // reached later by a shuffle's map input would start a job inside another.
+                crate::rdd::staged::materialize_upstream(&rdd_base)?;
                 // Detect shuffles anywhere upstream, not just as a direct dep — a narrow hop
                 // (`.values()`/`.map_values()`/`.filter()`) between the shuffle and this
                 // terminal action would otherwise hide it, leaving the shuffle-map
@@ -525,10 +555,9 @@ impl<T: Data + Clone> TypedRdd<T> {
                 // A shuffle-crossing `.compute()` below needs a Tokio reactor for the
                 // `ShuffleFetcher` HTTP pull — enter one the same way `run_pending_shuffle_stages`
                 // does, since that call's own guard is already dropped by the time we get here.
-                let rdd = self.rdd.clone();
-                let src = crate::env::Env::run_in_async_rt(|| Context::encode_rdd_partitions(rdd))
-                    .map_err(|e| DataError::DowncastFailure(e.to_string()))?;
-                Ok((src, vec![]))
+                self.context
+                    .pipeline_source(self.rdd.clone())
+                    .map_err(|e| DataError::DowncastFailure(e.to_string()))
             }
         }
     }

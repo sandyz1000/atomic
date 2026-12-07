@@ -1,6 +1,6 @@
 //! Micro-batch streaming word count — `atomic-streaming` example.
 //!
-//! Mirrors Spark Streaming's `NetworkWordCount`, but driven by a
+//! A network-style word count driven by a
 //! `queue_stream` instead of a live TCP socket so the run is deterministic and
 //! CI-friendly. Each queued RDD is one "batch" of input lines; the DStream
 //! pipeline tokenizes, pairs, and the output operation aggregates per batch.
@@ -21,6 +21,7 @@
 //!
 //! To stream from a real socket instead, swap `queue_stream` for
 //! `ssc.socket_text_stream("127.0.0.1", 9999)` and `nc -lk 9999` lines into it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

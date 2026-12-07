@@ -1,4 +1,5 @@
 //! Tier B: rate source, AvailableNow trigger, and query naming.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +8,7 @@ use atomic_compute::context::Context;
 use atomic_streaming::context::StreamingContext;
 use atomic_structured::sink::MemorySink;
 use atomic_structured::source::{QueueSource, RateSource};
-use atomic_structured::{OutputMode, StreamingDataFrame, Trigger};
+use atomic_structured::{Agg, OutputMode, StreamingDataFrame, Trigger};
 
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -99,6 +100,73 @@ fn test_available_now() {
     q.await_termination().unwrap();
     // All three batches processed in one drain.
     assert_eq!(sink.row_count(), 3);
+}
+
+#[test]
+fn test_drain_filtered_batch() {
+    // The first batch is filtered to zero output rows; the drain must still reach batch two.
+    let source = Arc::new(QueueSource::from_batches(
+        kv_schema(),
+        vec![
+            vec![kv_batch(&["a"], &[1])],
+            vec![kv_batch(&["b"], &[500])],
+            vec![kv_batch(&["c"], &[600])],
+        ],
+    ));
+    let sink = Arc::new(MemorySink::new());
+    let q = StreamingDataFrame::read_stream(source.clone())
+        .sql("SELECT user FROM input WHERE amount > 100")
+        .output_mode(OutputMode::Append)
+        .trigger(Trigger::AvailableNow)
+        .format(sink.clone())
+        .start(&ssc())
+        .unwrap();
+    q.await_termination().unwrap();
+    assert_eq!(sink.row_count(), 2);
+    assert_eq!(source.remaining(), 0);
+}
+
+#[test]
+fn test_drain_append_windows() {
+    // Append finalizes a window only once the watermark passes it, so the first two batches
+    // emit nothing; the drain must keep going until the third batch finalizes window 0.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("user", DataType::Utf8, false),
+    ]));
+    let row = |ts: &[i64], u: &[&str]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ts.to_vec())),
+                Arc::new(StringArray::from(u.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+    let source = Arc::new(QueueSource::from_batches(
+        schema.clone(),
+        vec![
+            vec![row(&[100, 200], &["a", "a"])],
+            vec![row(&[300], &["a"])],
+            vec![row(&[1200], &["a"])],
+        ],
+    ));
+    let sink = Arc::new(MemorySink::new());
+    let q = StreamingDataFrame::read_stream(source.clone())
+        .with_watermark("ts", Duration::from_millis(0))
+        .window("ts", Duration::from_millis(1000))
+        .group_by(&["user"])
+        .aggregate(vec![Agg::count("cnt")])
+        .write_stream()
+        .output_mode(OutputMode::Append)
+        .trigger(Trigger::AvailableNow)
+        .format(sink.clone())
+        .start(&ssc())
+        .unwrap();
+    q.await_termination().unwrap();
+    assert_eq!(sink.row_count(), 1);
+    assert_eq!(source.remaining(), 0);
 }
 
 #[test]

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Word count using `#[task]` functions on distributed workers.
 ///
 /// This binary has two roles — driver (producer) and worker (consumer) — selected

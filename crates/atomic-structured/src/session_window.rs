@@ -34,7 +34,7 @@ use crate::query::BatchEngine;
 use crate::source::StreamSource;
 use crate::state::{Agg, AggKind, AggState, GroupVal};
 use crate::watermark::WatermarkTracker;
-use crate::windowed::{read_group, read_i64};
+use crate::windowed::{read_f64, read_group, read_i64, sum_partial};
 
 /// One extracted event: its grouping-key values, event time, and per-aggregate partials.
 pub(crate) type SessionEvent = (Vec<GroupVal>, i64, Vec<AggState>);
@@ -177,10 +177,7 @@ pub(crate) struct SessionEngine {
 }
 
 impl SessionEngine {
-    pub(crate) fn new(
-        source: Arc<dyn StreamSource>,
-        spec: SessionSpec,
-    ) -> StructuredResult<Self> {
+    pub(crate) fn new(source: Arc<dyn StreamSource>, spec: SessionSpec) -> StructuredResult<Self> {
         let watermark = WatermarkTracker::new(spec.watermark_delay_ms.unwrap_or(0));
         Ok(SessionEngine {
             source,
@@ -232,7 +229,7 @@ impl SessionEngine {
             let group: Vec<GroupVal> = group_idxs
                 .iter()
                 .map(|&ci| read_group(batch.column(ci).as_ref(), row))
-                .collect();
+                .collect::<StructuredResult<_>>()?;
 
             let partial: Vec<AggState> = self
                 .spec
@@ -241,29 +238,22 @@ impl SessionEngine {
                 .zip(agg_idxs.iter())
                 .map(|(agg, ci_opt)| match agg.kind {
                     AggKind::Count => AggState::Count(1),
-                    AggKind::Sum => {
-                        let v = ci_opt
-                            .and_then(|ci| read_i64(batch.column(ci).as_ref(), row))
-                            .unwrap_or(0) as f64;
-                        AggState::Sum(v)
-                    }
-                    AggKind::Min => {
-                        let v = ci_opt
-                            .and_then(|ci| read_i64(batch.column(ci).as_ref(), row))
-                            .unwrap_or(i64::MAX) as f64;
-                        AggState::Min(v)
-                    }
-                    AggKind::Max => {
-                        let v = ci_opt
-                            .and_then(|ci| read_i64(batch.column(ci).as_ref(), row))
-                            .unwrap_or(i64::MIN) as f64;
-                        AggState::Max(v)
-                    }
+                    AggKind::Sum => match ci_opt.map(|ci| batch.column(ci)) {
+                        Some(arr) => sum_partial(arr.as_ref(), row),
+                        None => AggState::SumInt(0),
+                    },
+                    AggKind::Min => AggState::Min(
+                        ci_opt.and_then(|ci| read_f64(batch.column(ci).as_ref(), row)),
+                    ),
+                    AggKind::Max => AggState::Max(
+                        ci_opt.and_then(|ci| read_f64(batch.column(ci).as_ref(), row)),
+                    ),
                     AggKind::Avg => {
-                        let v = ci_opt
-                            .and_then(|ci| read_i64(batch.column(ci).as_ref(), row))
-                            .unwrap_or(0) as f64;
-                        AggState::Avg { sum: v, count: 1 }
+                        let v = ci_opt.and_then(|ci| read_f64(batch.column(ci).as_ref(), row));
+                        AggState::Avg {
+                            sum: v.unwrap_or(0.0),
+                            count: i64::from(v.is_some()),
+                        }
                     }
                 })
                 .collect();
@@ -293,12 +283,11 @@ impl SessionEngine {
             fields.push(Field::new(name, dt, true));
         }
         for agg in &self.spec.aggs {
-            let dt = if agg.kind == AggKind::Count {
-                DataType::Int64
+            if agg.kind == AggKind::Count {
+                fields.push(Field::new(&agg.output_col, DataType::Int64, false));
             } else {
-                DataType::Float64
-            };
-            fields.push(Field::new(&agg.output_col, dt, false));
+                fields.push(Field::new(&agg.output_col, DataType::Float64, true));
+            }
         }
         let schema = Arc::new(Schema::new(fields));
 
@@ -344,10 +333,8 @@ impl SessionEngine {
                     .collect();
                 columns.push(Arc::new(Int64Array::from(vals)));
             } else {
-                let vals: Vec<f64> = cells
-                    .iter()
-                    .map(|(_, s)| s.agg[ai].output_value())
-                    .collect();
+                let vals: Vec<Option<f64>> =
+                    cells.iter().map(|(_, s)| s.agg[ai].output_opt()).collect();
                 columns.push(Arc::new(Float64Array::from(vals)));
             }
         }
@@ -421,11 +408,15 @@ pub(crate) struct SessionBatch {
 }
 
 impl BatchEngine for SessionEngine {
+    fn kind(&self) -> &'static str {
+        "session window"
+    }
+
     fn post_commit(&self, epoch: u64) {
         self.source.post_batch_commit(epoch);
     }
 
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn process(&self, epoch: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let gap = self.spec.gap_ms as i64;
         let sb = self.compute_events(epoch)?;
 

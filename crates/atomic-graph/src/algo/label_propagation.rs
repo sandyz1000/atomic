@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 
 use atomic_compute::task;
 
+use crate::error::GraphResult;
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::pregel;
 use crate::topology::{EdgeTriplet, VertexId, VertexMap};
+use atomic_data::distributed::WireSerde;
 
 /// Label-frequency message: `(label, count)` entries.
 type LabelFreq = Vec<(VertexId, usize)>;
@@ -64,15 +65,15 @@ fn lp_vprog(input: (VertexId, (VertexId, Option<LabelFreq>))) -> (VertexId, Vert
 ///
 /// Returns a [`VertexMap`] from vertex id to its community label. The algorithm is
 /// static (no convergence test), matching the conventional formulation.
-pub fn run<VD, ED>(graph: &Graph<VD, ED>, max_steps: usize) -> VertexMap<VertexId>
+pub fn run<VD, ED>(graph: &Graph<VD, ED>, max_steps: usize) -> GraphResult<VertexMap<VertexId>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
 {
     let g = graph.map_vertices(|vid, _| vid).map_edges(|_| ());
     let result =
-        pregel::run::<VertexId, (), LabelFreq, _, _, _>(&g, max_steps, LpSend, LpMerge, LpVprog);
-    result.collect_vertices().into_iter().collect()
+        pregel::run::<VertexId, (), LabelFreq, _, _, _>(&g, max_steps, LpSend, LpMerge, LpVprog)?;
+    Ok(result.collect_vertices()?.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -89,11 +90,15 @@ mod tests {
     fn vertices_get_labels() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 2), edge(2, 0)], ());
-        let n = g.num_vertices() as usize;
-        let labels = run(&g, 10);
+        let n = g.num_vertices().unwrap() as usize;
+        let labels = run(&g, 10).unwrap();
         assert_eq!(labels.len(), n);
-        let ids: std::collections::HashSet<VertexId> =
-            g.collect_vertices().into_iter().map(|(v, _)| v).collect();
+        let ids: std::collections::HashSet<VertexId> = g
+            .collect_vertices()
+            .unwrap()
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
         for &l in labels.values() {
             assert!(ids.contains(&l), "label {l} is not an original vertex id");
         }
@@ -104,7 +109,7 @@ mod tests {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> =
             Graph::from_vertices_edges(ctx, vec![(0, ()), (1, ()), (99, ())], vec![edge(0, 1)]);
-        let labels = run(&g, 5);
+        let labels = run(&g, 5).unwrap();
         assert_eq!(labels[&99], 99);
     }
 }

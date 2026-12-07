@@ -16,7 +16,7 @@ mod sort;
 mod transforms;
 mod with_context;
 
-/// Spark-compatible partition boundaries: exactly `np` half-open ranges
+/// Contiguous partition boundaries: exactly `np` half-open ranges
 /// `[i * total / np, (i + 1) * total / np)`. Surplus ranges are empty when `np > total`,
 /// so the requested partition count is always honored (it drives task parallelism).
 pub(crate) fn slice_positions(total: usize, np: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -191,12 +191,19 @@ impl JsRdd {
             .collect()
     }
 
+    /// Grouping identity for a shuffle key. The string is tagged with the key's JSON type, so
+    /// the number `1` and the string `"1"` stay distinct keys; numbers are normalized so `1`
+    /// and `1.0` (the same JavaScript number) match. Arrays, objects and `null` are rejected:
+    /// they have no stable identity across the JSON wire format.
     pub(crate) fn key_to_string(val: &JsonValue) -> Result<String> {
         match val {
-            JsonValue::String(s) => Ok(s.clone()),
-            JsonValue::Number(n) => Ok(n.to_string()),
-            JsonValue::Bool(b) => Ok(b.to_string()),
-            other => Err(Error::from_reason(format!("Unsupported key type: {other}"))),
+            JsonValue::String(s) => Ok(format!("s:{s}")),
+            JsonValue::Number(n) => Ok(format!("n:{}", normalized_number(n))),
+            JsonValue::Bool(b) => Ok(format!("b:{b}")),
+            other => Err(Error::from_reason(format!(
+                "Unsupported key type {}: keys must be a string, number or boolean (got {other})",
+                json_type_name(other)
+            ))),
         }
     }
 
@@ -210,5 +217,53 @@ impl JsRdd {
             (JsonValue::String(as_), JsonValue::String(bs)) => as_.cmp(bs),
             _ => a.to_string().cmp(&b.to_string()),
         }
+    }
+}
+
+fn json_type_name(v: &JsonValue) -> &'static str {
+    match v {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
+
+fn normalized_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    match n.as_f64() {
+        Some(f) if f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15 => (f as i64).to_string(),
+        Some(f) => f.to_string(),
+        None => n.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_key_types_distinct() {
+        let number = JsRdd::key_to_string(&json!(1)).unwrap();
+        let string = JsRdd::key_to_string(&json!("1")).unwrap();
+        assert_ne!(number, string, "1 and \"1\" must be different keys");
+    }
+
+    #[test]
+    fn test_number_forms_match() {
+        let int = JsRdd::key_to_string(&json!(1)).unwrap();
+        let float = JsRdd::key_to_string(&json!(1.0)).unwrap();
+        assert_eq!(int, float, "1 and 1.0 are the same JavaScript number");
+    }
+
+    #[test]
+    fn test_unsupported_key_named() {
+        let err = JsRdd::key_to_string(&json!([1, 2])).unwrap_err();
+        assert!(err.reason.contains("array"), "{}", err.reason);
     }
 }

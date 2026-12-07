@@ -2,13 +2,15 @@
 name = "atomic-data"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [features]
 default = []
 python = []                                                    # enables TaskRuntime::Python
 js = []                                                         # enables TaskRuntime::JavaScript
 scripted = ["python", "js"]                                    # both shipped (non-native) task runtimes
-kafka = []                                                     # enables TaskAction::KafkaConsume
+kafka = []                                                     # enables EngineAction::KafkaConsume
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
@@ -27,7 +29,6 @@ http = { workspace = true }
 hyper = { workspace = true }
 http-body-util = { workspace = true }
 hyper-util = { workspace = true }
-rand = { workspace = true }
 uuid = { workspace = true }
 crossbeam = { workspace = true }
 once_cell = { workspace = true }
@@ -38,3 +39,18 @@ arrow = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# Throwaway CAs and node certificates for the mutual-TLS tests.
+rcgen = { workspace = true }
+
+# Concurrency models: RUSTFLAGS="--cfg atomic_loom" cargo test --release -p atomic-data loom_
+[target.'cfg(atomic_loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true

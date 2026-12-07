@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs'
 // Package root is one level above this compiled file (dist/ → package root).
 const PKG_ROOT = join(__dirname, '..')
 
-const PACKAGE_VERSION = '0.1.0'
+const PACKAGE_VERSION = '0.1.0-beta.1'
 
 type NativeBinding = Record<string, unknown>
 

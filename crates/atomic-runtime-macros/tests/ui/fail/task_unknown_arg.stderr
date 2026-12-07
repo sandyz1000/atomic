@@ -1,0 +1,5 @@
+error: unknown #[task] argument; the only supported form is `name = "..."`
+ --> tests/ui/fail/task_unknown_arg.rs:3:8
+  |
+3 | #[task(nme = "x")]
+  |        ^^^

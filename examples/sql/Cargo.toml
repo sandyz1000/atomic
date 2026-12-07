@@ -2,6 +2,8 @@
 name = "sql"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "sql"
@@ -12,3 +14,6 @@ atomic-compute.workspace = true
 atomic-sql.workspace = true
 datafusion.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

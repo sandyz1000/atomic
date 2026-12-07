@@ -2,8 +2,10 @@
 name = "atomic-structured"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
-# Spark-style micro-batch Structured Streaming: DataFrame/SQL continuous queries
+# Micro-batch structured streaming: DataFrame/SQL continuous queries
 # on top of atomic-streaming's batch loop + atomic-sql (DataFusion). Kept in its
 # own crate so atomic-streaming stays DataFusion-free and edits here don't
 # recompile the DStream engine.
@@ -35,3 +37,6 @@ kafka = ["dep:rdkafka", "dep:serde_json", "atomic-streaming/kafka"]
 name = "atomic_structured"
 path = "src/lib.rs"
 doctest = false
+
+[lints]
+workspace = true

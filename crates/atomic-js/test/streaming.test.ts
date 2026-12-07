@@ -24,6 +24,13 @@ beforeAll(() => {
   }
 });
 
+// index.d.ts declares multi-argument callbacks as one tuple argument, but the binding calls
+// them with separate arguments; this adapter keeps the tests type-checking until the
+// generated typings are fixed.
+function spread<A extends unknown[], R>(f: (...args: A) => R): (arg: any) => any {
+  return f as unknown as (arg: any) => any;
+}
+
 function ssc() {
   return new StreamingContext(0.1);
 }
@@ -166,7 +173,7 @@ describe("reduceByKey", () => {
     const [stream, queue] = ctx.testPairQueueStream();
     const results: [string, number][] = [];
     ctx.foreachRdd(
-      stream.reduceByKey((a: number, b: number) => a + b),
+      stream.reduceByKey(spread((a: number, b: number) => a + b)),
       (b: [string, number][]) => results.push(...b)
     );
     queue.push([["a", 1], ["b", 2], ["a", 3]]);
@@ -180,7 +187,7 @@ describe("reduceByKey", () => {
     if (!moduleLoaded) return;
     const ctx = ssc();
     const [stream] = ctx.testQueueStream();
-    expect(() => stream.reduceByKey((a: number, b: number) => a + b)).toThrow();
+    expect(() => stream.reduceByKey(spread((a: number, b: number) => a + b))).toThrow();
   });
 });
 
@@ -274,8 +281,10 @@ describe("updateStateByKey", () => {
 
     ctx.foreachRdd(
       stream.updateStateByKey(
-        (newValues: number[], oldState: number | null) =>
-          (oldState ?? 0) + newValues.reduce((a, b) => a + b, 0)
+        spread(
+          (newValues: number[], oldState: number | null) =>
+            (oldState ?? 0) + newValues.reduce((a, b) => a + b, 0)
+        )
       ),
       (b: any[]) =>
         resultsBatch.push(Object.fromEntries(b.map(([k, v]: any) => [k, v])))

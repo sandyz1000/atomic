@@ -6,6 +6,7 @@
 //! Run all distributed tests with:
 //!
 //!   cargo test distributed -- --nocapture
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -686,5 +687,48 @@ fn distributed_state_shard_routing() {
         serde_json::json!([[0, "a", 2], [1000, "b", 1]]),
         "state-shard routing mismatch — a shard's second batch did not merge into its \
          first-batch worker state"
+    );
+}
+
+/// An unpaced loop of tiny jobs must not exhaust local ports or lose a worker.
+///
+/// The engine used to open a connection per task dispatch and per shuffle fetch, so a
+/// tight loop left tens of thousands of sockets in `TIME_WAIT`; after three failed connects
+/// the driver counted a healthy worker as dead and later jobs failed with "no live
+/// workers". Connections are now reused, and a failure to get a local port never counts
+/// against a worker. 1500 jobs are 3000 map tasks plus a shuffle every tenth job.
+#[test]
+#[ignore = "requires pre-built integration binary and free TCP ports"]
+fn distributed_unpaced_load() {
+    let port_a = free_port();
+    let port_b = free_port();
+    let mut worker_a = spawn_worker(port_a);
+    let mut worker_b = spawn_worker(port_b);
+    wait_for_port(port_a, Duration::from_secs(10));
+    wait_for_port(port_b, Duration::from_secs(10));
+
+    let driver_out = run_driver("unpaced_load", &[port_a, port_b]);
+    worker_a.kill().ok();
+    worker_a.wait().ok();
+    worker_b.kill().ok();
+    worker_b.wait().ok();
+
+    assert!(
+        driver_out.status.success(),
+        "unpaced_load driver failed:\nstderr: {}",
+        String::from_utf8_lossy(&driver_out.stderr)
+    );
+    let out: serde_json::Value = serde_json::from_slice(&driver_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON from unpaced_load: {e}\nstdout: {}",
+            String::from_utf8_lossy(&driver_out.stdout)
+        )
+    });
+    assert_eq!(out["wrong"], serde_json::json!(0), "wrong results: {out}");
+    assert_eq!(out["workers_before"], serde_json::json!(2));
+    assert_eq!(
+        out["workers_after"],
+        serde_json::json!(2),
+        "a worker was removed from the pool during the run: {out}"
     );
 }

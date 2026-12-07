@@ -2,10 +2,11 @@
 
 use atomic_compute::task;
 
+use crate::error::GraphResult;
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::pregel;
 use crate::topology::{EdgeTriplet, VertexId, VertexMap};
+use atomic_data::distributed::WireSerde;
 
 /// Propagate the smaller endpoint label across each edge (both directions).
 #[task]
@@ -43,7 +44,7 @@ fn cc_merge(a: VertexId, b: VertexId) -> VertexId {
 ///
 /// Returns a [`VertexMap`] mapping each vertex to the representative (lowest id) of
 /// its component.
-pub fn run<VD, ED>(graph: &Graph<VD, ED>, max_iterations: usize) -> VertexMap<VertexId>
+pub fn run<VD, ED>(graph: &Graph<VD, ED>, max_iterations: usize) -> GraphResult<VertexMap<VertexId>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -57,8 +58,8 @@ where
         CcSend,
         CcMerge,
         CcVprog,
-    );
-    result.collect_vertices().into_iter().collect()
+    )?;
+    Ok(result.collect_vertices()?.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -77,7 +78,7 @@ mod tests {
         // Component A: 0-1-2, Component B: 10-11
         let g: Graph<(), ()> =
             Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 2), edge(10, 11)], ());
-        let labels = run(&g, 10);
+        let labels = run(&g, 10).unwrap();
         assert_eq!(labels[&0], 0);
         assert_eq!(labels[&1], 0);
         assert_eq!(labels[&2], 0);
@@ -90,7 +91,7 @@ mod tests {
     fn single_component_cycle() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(3, 4), edge(4, 5), edge(5, 3)], ());
-        let labels = run(&g, 10);
+        let labels = run(&g, 10).unwrap();
         assert_eq!(labels[&3], 3);
         assert_eq!(labels[&4], 3);
         assert_eq!(labels[&5], 3);
@@ -101,7 +102,7 @@ mod tests {
         let ctx = Context::local().unwrap();
         let g: Graph<i64, ()> =
             Graph::from_vertices_edges(ctx, vec![(10, 0), (20, 0), (30, 0)], vec![]);
-        let labels = run(&g, 10);
+        let labels = run(&g, 10).unwrap();
         assert_eq!(labels[&10], 10);
         assert_eq!(labels[&20], 20);
         assert_eq!(labels[&30], 30);

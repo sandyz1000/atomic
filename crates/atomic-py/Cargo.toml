@@ -2,6 +2,8 @@
 name = "atomic-py"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [features]
 # Forward the Avro data source to atomic-sql / DataFusion.
@@ -29,3 +31,6 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

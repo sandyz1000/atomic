@@ -39,6 +39,8 @@ pub type MapOutputRecovery = Arc<dyn Fn(usize, usize) -> bool + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct LocalScheduler {
     max_failures: usize,
+    /// Wall-clock budget for one job; `None` for no deadline.
+    job_timeout: Option<Duration>,
     attempt_id: Arc<AtomicUsize>,
     resubmit_timeout: u128,
     poll_timeout: u64,
@@ -52,6 +54,8 @@ pub struct LocalScheduler {
     /// after unpacking a `PipelineTask`'s result; nothing routes through it for `ResultTask`/
     /// `ShuffleMapTask` since those predate `#[task]`-level accumulator support.
     accumulator_sink: Arc<std::sync::OnceLock<crate::distributed::AccumulatorSink>>,
+    /// Jobs whose event loop is running, mapped to whether `cancel_job` was called for them.
+    running_jobs: Arc<DashMap<usize, bool>>,
 }
 
 impl LocalScheduler {
@@ -63,13 +67,41 @@ impl LocalScheduler {
         LocalScheduler {
             state: SchedulerState::new().with_coalesce_threshold(coalesce_threshold_bytes),
             max_failures,
+            job_timeout: None,
             attempt_id: Arc::new(AtomicUsize::new(0)),
             resubmit_timeout: 2000,
             poll_timeout: 50,
             scheduler_lock: Arc::new(Mutex::new(())),
             map_output_recovery: Arc::new(std::sync::OnceLock::new()),
             accumulator_sink: Arc::new(std::sync::OnceLock::new()),
+            running_jobs: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Run ids of the jobs currently executing.
+    pub fn active_jobs(&self) -> Vec<usize> {
+        self.running_jobs.iter().map(|e| *e.key()).collect()
+    }
+
+    /// Cancel a running job by its `run_id`. The job's blocked caller gets
+    /// `SchedulerError::Cancelled`; a task already running on a thread finishes and its
+    /// result is dropped.
+    pub fn cancel_job(&self, run_id: usize) -> LibResult<()> {
+        match self.running_jobs.get_mut(&run_id) {
+            Some(mut cancelled) => {
+                *cancelled = true;
+                Ok(())
+            }
+            None => Err(crate::error::SchedulerError::TaskFailed(format!(
+                "job {run_id} not found or already completed"
+            ))),
+        }
+    }
+
+    /// Wall-clock budget for one job. `None` removes the deadline.
+    pub fn with_job_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.job_timeout = timeout;
+        self
     }
 
     /// Install the distributed map-output recovery hook. First call wins;
@@ -104,7 +136,7 @@ impl LocalScheduler {
         let _lock = sched.scheduler_lock.lock();
 
         // Run async code directly - tokio runtime should already be available
-        futures::executor::block_on(async move {
+        crate::dispatch_rt::block_on_job(async move {
             let partitions: Vec<_> = (0..final_rdd.number_of_splits()).collect();
             let listener = ApproxListener::new(evaluator, timeout, partitions.len());
             let jt =
@@ -140,7 +172,7 @@ impl LocalScheduler {
         let _lock = sched.scheduler_lock.lock();
 
         // Run async code directly - tokio runtime should already be available
-        futures::executor::block_on(async move {
+        crate::dispatch_rt::block_on_job(async move {
             let jt = JobTracker::from_scheduler(
                 &*self,
                 func,
@@ -168,7 +200,7 @@ impl LocalScheduler {
         let sched = self.clone();
         let _lock = sched.scheduler_lock.lock();
 
-        futures::executor::block_on(async move {
+        crate::dispatch_rt::block_on_job(async move {
             // Never invoked — `JobTracker::pipeline` being `Some` routes final-stage task
             // construction to `PipelineTask`, not this closure. Exists only so pipeline jobs
             // can reuse `JobTracker`'s single generic shape instead of a second one.
@@ -286,7 +318,8 @@ impl NativeScheduler for LocalScheduler {
         jt: Arc<JobTracker<F, U, T, L>>,
         failed_vals: FetchFailedVals,
         stage_id: usize,
-    ) where
+    ) -> LibResult<()>
+    where
         F: PartitionTask<T, U>,
         L: JobListener,
     {
@@ -299,7 +332,7 @@ impl NativeScheduler for LocalScheduler {
 
         let m = self.state();
         // The stage that hit the fetch failure re-runs once recovery is done.
-        let failed_stage = m.fetch_from_stage_cache(stage_id);
+        let failed_stage = m.fetch_from_stage_cache(stage_id)?;
         jt.running.lock().remove(&failed_stage);
         jt.failed.lock().insert(failed_stage);
 
@@ -311,7 +344,7 @@ impl NativeScheduler for LocalScheduler {
                     "fetch failed: shuffle {shuffle_id} map {map_id} already re-registered \
                      at {current:?}; retrying the fetching stage only"
                 );
-                return;
+                return Ok(());
             }
             m.unregister_map_output(shuffle_id, map_id, server_uri.clone());
             if recover(shuffle_id, map_id) {
@@ -319,7 +352,7 @@ impl NativeScheduler for LocalScheduler {
                     "fetch failed: shuffle {shuffle_id} map {map_id} on {server_uri} — \
                      recomputed on a live worker; retrying the fetching stage"
                 );
-                return;
+                return Ok(());
             }
             // No local fallback: an unfilled tracker slot is silently skipped by the
             // reduce fetch, so completing the job would drop that partition's data.
@@ -330,20 +363,38 @@ impl NativeScheduler for LocalScheduler {
                      could not be recomputed on any live worker"
                 ),
             );
-            return;
+            return Ok(());
         }
 
         log::warn!(
             "fetch failed: shuffle {shuffle_id} map {map_id} on {server_uri} — \
              invalidating the lost map output and resubmitting its stage for recompute"
         );
-        m.remove_stage_output_loc(shuffle_id, map_id, &server_uri);
+        m.remove_stage_output_loc(shuffle_id, map_id, &server_uri)?;
         m.unregister_map_output(shuffle_id, map_id, server_uri);
-        jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id));
+        jt.failed.lock().insert(m.stage_for_shuffle(shuffle_id)?);
+        Ok(())
     }
 
-    fn max_failures(&self) -> usize {
+    fn max_task_failures(&self) -> usize {
         self.max_failures
+    }
+
+    fn job_started(&self, run_id: usize) {
+        self.running_jobs.insert(run_id, false);
+    }
+
+    fn job_finished(&self, run_id: usize) {
+        self.running_jobs.remove(&run_id);
+        self.state.event_queues.remove(&run_id);
+    }
+
+    fn job_cancelled(&self, run_id: usize) -> bool {
+        self.running_jobs.get(&run_id).is_some_and(|c| *c)
+    }
+
+    fn job_timeout(&self) -> Option<Duration> {
+        self.job_timeout
     }
 
     fn resubmit_timeout(&self) -> u128 {
@@ -407,7 +458,7 @@ impl StagePlanner for LocalScheduler {
             Some(id) => {
                 // Return the up-to-date copy from stage_cache — shuffle_to_map_stage holds a
                 // stale clone that never sees add_stage_output_loc updates.
-                Ok(self.state.stage_cache.get(&id).unwrap().clone())
+                self.state.fetch_from_stage_cache(id)
             }
             None => {
                 log::debug!("started creating shuffle map stage before");
@@ -433,11 +484,11 @@ impl StagePlanner for LocalScheduler {
                     // staged pipelines). Only populate as many slots as the stage has.
                     for (partition, uri) in uris.into_iter().enumerate().take(stage.num_partitions)
                     {
-                        self.state.add_stage_output_loc(stage.id, partition, uri);
+                        self.state.add_stage_output_loc(stage.id, partition, uri)?;
                     }
                 }
                 // Re-fetch from stage_cache so output_locs mutations are reflected.
-                let updated = self.state.stage_cache.get(&stage.id).unwrap().clone();
+                let updated = self.state.fetch_from_stage_cache(stage.id)?;
                 self.state
                     .shuffle_to_map_stage
                     .insert(shuffle_id, updated.clone());

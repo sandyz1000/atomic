@@ -17,10 +17,15 @@
 //!     .start(&ssc)?;
 //! query.await_termination()?;
 //! ```
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 // cfg_kafka!/cfg_not_kafka! are defined once in `atomic_data` and shared workspace-wide.
 pub use atomic_data::{cfg_kafka, cfg_not_kafka};
 
+pub(crate) mod async_bridge;
+pub(crate) mod batch_commit;
+pub(crate) mod checkpoint;
+pub mod crash_point;
 pub mod dedup;
 pub mod distributed_state;
 pub mod errors;
@@ -41,6 +46,7 @@ pub(crate) mod stream_join_distributed;
 pub mod watermark;
 pub mod windowed;
 
+pub use crash_point::{CrashInjector, CrashPoint};
 pub use errors::{StructuredError, StructuredResult};
 pub use frame::{SessionBuilder, StreamWriter, StreamingDataFrame, WindowedBuilder};
 pub use map_groups_state::{GroupState, GroupStateTimeout};

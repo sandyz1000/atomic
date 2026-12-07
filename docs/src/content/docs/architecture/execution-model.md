@@ -75,7 +75,60 @@ parallelize_typed(data, n)
 
 When an action fires, the whole op chain is sent as one `TaskEnvelope` per
 partition. The action methods (`collect`, `count`, `take`, `reduce_task`,
-`fold_task`, and the rest) check for a staged pipeline and dispatch it.
+`fold_task`, and the rest) check for a staged pipeline and dispatch it with
+`Context::dispatch_pipeline`.
+
+A staged plan is also an RDD node. A transform that cannot run on workers, such as a
+closure `map`, reads the plan's result on the driver, so the next `_task` transform
+starts a new plan. The source partitions of a plan are encoded on the driver when an
+action fires.
+
+### Chained shuffles
+
+A plan whose source is the reduce side of a shuffle does not read its result on the driver
+when another shuffle follows. The next shuffle takes the plan as a deferred input and the
+scheduler resolves it once the earlier stage has finished. The map tasks of the later
+stage are the earlier shuffle's `ShuffleReduce`, the plan's steps and the next
+`ShuffleMap`, one task per reduce partition:
+
+```text
+parallelize_typed(rows)      driver encodes the source rows once
+  └─ map_task(Key)           map stage 1: steps, then ShuffleMap(1)
+       └─ reduce_by_key_task
+            └─ map_task(Bump)    map stage 2: ShuffleReduce(1), Bump, ShuffleMap(2)
+                 └─ sort_by_task
+                      └─ collect()   final stage: ShuffleReduce(2), then the rows to the driver
+```
+
+Only the source rows and the final result cross the driver. A lost map output of any
+shuffle in the chain is rerun from the recipe the scheduler recorded for it, and the
+reduce task that failed runs again. See [Shuffle](/architecture/shuffle/#chained-shuffles).
+
+## Failure handling
+
+A worker that panics inside a task fails that task only: the panic is caught and
+reported as a `FatalFailure` result, and the worker keeps serving. A malformed frame is
+answered with an `Error` frame and ends only its connection.
+
+The driver counts failures per `(stage, partition)`. Task retries and stage resubmits
+draw on one budget, `max_task_failures` (default 4); a partition that spends it fails
+the job with `MaxTaskFailures`. `job_timeout` bounds a whole job and fails it with
+`JobTimeout`. See [Configuration](/guides/configuration/#reliability).
+
+## Dispatch connections
+
+The driver keeps the connections it opens to each worker's task port and sends the next
+task over an idle one: up to 64 idle connections per worker, closed after 30 seconds
+unused. A worker serves any number of requests on one connection and closes it after 60
+idle seconds. An idle connection holds no execution slot; a request takes one of the
+worker's `max_tasks` slots only while its task runs. When a pooled connection turns out to
+be closed before the worker has sent a byte of its reply, the task is sent again on a new
+connection. A worker that closes after each reply, as older builds do, still works; it is
+just dialed per task. With a TLS identity the handshake runs once per connection.
+
+A failure to open a connection because this process has no free ephemeral port or file
+descriptor is not counted as a worker failure. The dial backs off and retries for about 15
+seconds, then fails with `LocalResourceExhausted`.
 
 ## Binary version safety
 
@@ -99,17 +152,29 @@ worker advertises  = 0xdeadbeef...  → proceed
 worker advertises  = 0xbadcafe0...  → log error: fingerprint mismatch, redeploy workers
 ```
 
-The check runs at registration, before any task is dispatched, so a mismatched
-worker fails early rather than silently diverging.
+The check runs at registration, before any task is dispatched. The scheduler
+refuses a worker whose fingerprint differs (`WorkerRejected`) and never sends it a
+task. A worker that advertises fingerprint 0, meaning a binary with no version
+information, is refused as well unless `allow_unversioned_workers` is set. Tasks
+registered by hand (`register_*!`) and built-in tasks contribute a hash derived from
+the crate version and the op name, so binaries from different releases disagree.
+
+Two entries that share a task name but are different functions make the binary panic
+at startup, instead of dispatching the wrong code.
 
 ## Cross-language tasks
 
-Python and JavaScript tasks travel with the job and need no recompilation:
+Python and JavaScript tasks travel with the job and need no recompilation. They are
+code execution on the worker by design; see
+[`SECURITY.md`](https://github.com/sandyz1000/atomic/blob/main/SECURITY.md):
 
-- Python functions are serialized with `cloudpickle` and run on the worker's
-  embedded PyO3 runtime.
-- JavaScript functions are captured as source text and evaluated by the
-  embedded V8 runtime.
+- Python functions are serialized with `cloudpickle` and run in a hardened Python
+  subprocess on the worker, one per step.
+- JavaScript functions are captured as source text and evaluated in a fresh V8
+  isolate on the worker.
+
+A worker runs either kind only when code shipping is enabled on it and an auth token is set
+(`ATOMIC_ALLOW_CODE_SHIPPING=1`); the sandbox limits the time, memory and output of each step.
 
 Both follow the same per-op dispatch path as native Rust tasks. Use a Rust
 `#[task]` when you want native speed and the compile-time dispatch guarantee;

@@ -1,5 +1,6 @@
 // Return-typed `task_fn!` closures need block bodies; clippy's unused_braces is a false positive.
 #![allow(unused_braces)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::{context::Context, task, task_fn};
 use std::sync::Arc;

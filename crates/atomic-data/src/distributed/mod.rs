@@ -2,12 +2,14 @@ use rkyv::{de::pooling::Pool, rancor::Error, ser::allocator::ArenaHandle, util::
 
 mod capabilities;
 mod envelope;
+mod sql_stage;
 mod transport;
 mod wire;
 pub mod wire_arrow;
 
 pub use capabilities::*;
 pub use envelope::*;
+pub use sql_stage::*;
 pub use transport::*;
 pub use wire::*;
 
@@ -16,8 +18,28 @@ pub type RkyvWireSerializer<'a> =
 pub type RkyvWireValidator<'a> = rkyv::api::high::HighValidator<'a, Error>;
 pub type RkyvWireStrategy = rkyv::rancor::Strategy<Pool, Error>;
 
-/// Semantic version for wire contracts used by distributed task transport.
-pub const WIRE_SCHEMA_V1: u16 = 1;
+/// Wire schema 2: ids and counts are fixed-width 64-bit integers ([`WireUsize`]); schema 1
+/// archived them as 32-bit and truncated larger values without an error.
+pub const WIRE_SCHEMA_V2: u16 = 2;
+
+/// Wire schema 3: adds `EngineAction::ShuffleReduce`, its payload types, and
+/// `ResultStatus::FetchFailed`.
+pub const WIRE_SCHEMA_V3: u16 = 3;
+
+/// Wire schema 4: adds `EngineAction::SqlStage` and its payload types.
+pub const WIRE_SCHEMA_V4: u16 = 4;
+
+/// Wire schema 5: `WorkerCapabilities` carries a [`PlatformInfo`], the build and platform the
+/// driver checks at registration.
+pub const WIRE_SCHEMA_V5: u16 = 5;
+
+/// Wire schema 6: `ShuffleReducePayload` carries extra inputs (`others`), and `ReduceKind`
+/// gains `Passthrough`, `Sort`, `Keys` and `Join` with `JoinKind`, so a reduce task can read
+/// two shuffles and run sorts, joins and set operations on workers.
+pub const WIRE_SCHEMA_V6: u16 = 6;
+
+/// The schema version this build writes and the only one it accepts on decode.
+pub const WIRE_SCHEMA_VERSION: u16 = WIRE_SCHEMA_V6;
 
 /// Decode an rkyv-encoded value from a byte slice.
 pub fn decode_payload<T: WireDecode>(bytes: &[u8]) -> crate::error::DataResult<T> {
@@ -176,6 +198,8 @@ mod tests {
             | EngineAction::Cache { .. }
             | EngineAction::ReadFileSplit
             | EngineAction::MergeState { .. }
+            | EngineAction::ShuffleReduce { .. }
+            | EngineAction::SqlStage
             | EngineAction::CombineByKey { .. } => true,
             #[cfg(feature = "kafka")]
             EngineAction::KafkaConsume => true,

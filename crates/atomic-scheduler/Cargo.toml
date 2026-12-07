@@ -2,6 +2,8 @@
 name = "atomic-scheduler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [dependencies]
 atomic-utils = { workspace = true }
@@ -14,9 +16,22 @@ parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 futures = { workspace = true }
 tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
 prometheus = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
+
+[dev-dependencies]
+atomic-simtest = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+
+# Concurrency models: RUSTFLAGS="--cfg atomic_loom" cargo test --release -p atomic-scheduler loom_
+[target.'cfg(atomic_loom)'.dev-dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,10 +1,11 @@
 use std::any::Any;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
 use lru::LruCache;
+use parking_lot::Mutex;
 
 use crate::distributed::{WireDecode, WireEncode, WireSerde};
 
@@ -100,7 +101,7 @@ impl PartitionStore {
 
     /// Create a store with a custom LRU cap.
     pub fn with_cap(cap: usize) -> Self {
-        let cap = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::new(1).unwrap());
+        let cap = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN);
         PartitionStore {
             map: Mutex::new(LruCache::new(cap)),
             spill: DashMap::new(),
@@ -150,7 +151,7 @@ impl PartitionStore {
 
         // Phase 1: memory hit (hold mutex briefly — no disk I/O inside lock)
         {
-            let mut map = self.map.lock().unwrap();
+            let mut map = self.map.lock();
             if let Some(entry) = map.get(&key) {
                 let result = entry.downcast_ref::<Arc<Vec<T>>>().cloned();
                 if result.is_none() {
@@ -174,7 +175,7 @@ impl PartitionStore {
 
         // Re-insert restored partition into memory
         let evicted = {
-            let mut map = self.map.lock().unwrap();
+            let mut map = self.map.lock();
             map.push(key, Box::new(arc.clone()))
         };
         // If the re-insert itself evicted another entry, spill it too
@@ -201,7 +202,7 @@ impl PartitionStore {
         data: Arc<Vec<T>>,
     ) {
         let key = (rdd_id, partition);
-        let evicted = self.map.lock().unwrap().push(key, Box::new(data));
+        let evicted = self.map.lock().push(key, Box::new(data));
         // True LRU eviction (not a same-key replacement) with a registered spill handler.
         if let Some((evicted_key, evicted_val)) = evicted
             && evicted_key != key
@@ -215,7 +216,7 @@ impl PartitionStore {
     /// Remove all cached partitions for an RDD (unpersist).
     pub fn remove_rdd(&self, rdd_id: usize, num_partitions: usize) {
         {
-            let mut map = self.map.lock().unwrap();
+            let mut map = self.map.lock();
             for p in 0..num_partitions {
                 map.pop(&(rdd_id, p));
             }
@@ -227,17 +228,17 @@ impl PartitionStore {
 
     /// Returns `true` if the given `(rdd_id, partition)` pair is currently in the cache.
     pub fn contains(&self, rdd_id: usize, partition: usize) -> bool {
-        self.map.lock().unwrap().contains(&(rdd_id, partition))
+        self.map.lock().contains(&(rdd_id, partition))
     }
 
     /// Current number of cached partitions.
     pub fn len(&self) -> usize {
-        self.map.lock().unwrap().len()
+        self.map.lock().len()
     }
 
     /// Returns `true` if no partitions are currently cached in memory.
     pub fn is_empty(&self) -> bool {
-        self.map.lock().unwrap().is_empty()
+        self.map.lock().is_empty()
     }
 }
 
@@ -279,25 +280,21 @@ impl WorkerPartitionCache {
 
     /// Store a partition's bytes, evicting the LRU entry if at capacity.
     pub fn put(&self, rdd_id: usize, partition: usize, bytes: Vec<u8>) {
-        self.inner.lock().unwrap().put((rdd_id, partition), bytes);
+        self.inner.lock().put((rdd_id, partition), bytes);
     }
 
     /// Fetch a partition's bytes (promotes it in the LRU), or `None` on a miss.
     pub fn get(&self, rdd_id: usize, partition: usize) -> Option<Vec<u8>> {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(&(rdd_id, partition))
-            .cloned()
+        self.inner.lock().get(&(rdd_id, partition)).cloned()
     }
 
     pub fn contains(&self, rdd_id: usize, partition: usize) -> bool {
-        self.inner.lock().unwrap().contains(&(rdd_id, partition))
+        self.inner.lock().contains(&(rdd_id, partition))
     }
 
     /// Drop every cached partition for an RDD (used by `unpersist`).
     pub fn remove_rdd(&self, rdd_id: usize) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock();
         let keys: Vec<(usize, usize)> = guard
             .iter()
             .map(|(k, _)| *k)
@@ -310,7 +307,7 @@ impl WorkerPartitionCache {
 
     /// Number of cached partitions (for tests/metrics).
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap().len()
+        self.inner.lock().len()
     }
 
     pub fn is_empty(&self) -> bool {

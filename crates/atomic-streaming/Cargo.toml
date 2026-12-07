@@ -2,26 +2,20 @@
 name = "atomic-streaming"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
 
 # randomness
-rand = { workspace = true }
 # serialization
 rkyv = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-rayon = { workspace = true }
-petgraph = { workspace = true }
-bit-set = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 atomic-compute = { workspace = true }
 atomic-data = { workspace = true }
-uuid = { workspace = true }
 num_cpus = { workspace = true }
 
 # Optional Kafka source (KafkaInputDStream). Off by default — enabling it pulls in
@@ -44,3 +38,6 @@ tempfile = { workspace = true }
 name = "atomic_streaming"
 path = "src/lib.rs"
 doctest = false
+
+[lints]
+workspace = true

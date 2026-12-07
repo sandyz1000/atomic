@@ -6,6 +6,7 @@ use dashmap::DashMap;
 use once_cell::sync::Lazy;
 
 use crate::distributed::WireDecode;
+use crate::error::{DataError, DataResult};
 
 static NEXT_BROADCAST_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -59,7 +60,7 @@ pub fn evict_broadcast(id: usize) {
 }
 
 /// A handle to a broadcast value, created on the driver by `Context::broadcast(value)`
-/// and read on workers via [`value`](Self::value). It carries only the id; the bytes
+/// and read on workers via [`try_value`](Self::try_value). It carries only the id; the bytes
 /// live in each worker's process-global broadcast cache.
 ///
 /// `T` must implement `WireEncode` (driver) and `WireDecode` (worker) — both blanket
@@ -81,12 +82,17 @@ where
         }
     }
 
-    /// Read the value from this worker's cache. Panics if the id was never cached —
-    /// [`ensure_broadcasts_cached`] guards every task first, so reaching this panic
-    /// means the id was missing from the envelope's `broadcast_ids`.
-    pub fn value(&self) -> T {
+    /// Read the value from this worker's cache.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the [`BROADCAST_CACHE_MISS`] message if the id was never cached
+    /// ([`ensure_broadcasts_cached`] guards every task first, so this means the id was
+    /// missing from the envelope's `broadcast_ids`), or with a wire error if the cached
+    /// bytes do not decode as `T`.
+    pub fn try_value(&self) -> DataResult<T> {
         let bytes = cached_broadcast(self.id)
-            .unwrap_or_else(|| panic!("BroadcastVar {}: not cached on this worker", self.id));
-        T::decode_wire(&bytes).expect("BroadcastVar: decode failed")
+            .ok_or_else(|| DataError::Other(BroadcastError(self.id).to_string()))?;
+        T::decode_wire(&bytes)
     }
 }

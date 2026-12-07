@@ -43,6 +43,9 @@ pub enum S3Error {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    #[error("could not build a runtime for S3: {0}")]
+    Runtime(#[source] std::io::Error),
 }
 
 /// List all object keys under `bucket/prefix`. Returns at most 1000 keys per page
@@ -50,7 +53,7 @@ pub enum S3Error {
 pub fn list_keys(bucket: &str, prefix: &str) -> Vec<String> {
     let bucket = bucket.to_owned();
     let prefix = prefix.to_owned();
-    run_sync(async move {
+    let listed = run_sync(async move {
         let client = make_client().await;
         let mut keys = Vec::new();
         let mut paginator = client
@@ -75,6 +78,10 @@ pub fn list_keys(bucket: &str, prefix: &str) -> Vec<String> {
             }
         }
         keys
+    });
+    listed.unwrap_or_else(|e| {
+        log::error!("S3 list_objects error: {e}");
+        Vec::new()
     })
 }
 
@@ -82,7 +89,7 @@ pub fn list_keys(bucket: &str, prefix: &str) -> Vec<String> {
 pub fn read_lines(bucket: &str, key: &str) -> Vec<String> {
     let bucket = bucket.to_owned();
     let key = key.to_owned();
-    run_sync(async move {
+    let read = run_sync(async move {
         let client = make_client().await;
         match client.get_object().bucket(&bucket).key(&key).send().await {
             Ok(resp) => match resp.body.collect().await {
@@ -100,6 +107,10 @@ pub fn read_lines(bucket: &str, key: &str) -> Vec<String> {
                 vec![]
             }
         }
+    });
+    read.unwrap_or_else(|e| {
+        log::error!("S3 get_object error: {e}");
+        Vec::new()
     })
 }
 
@@ -122,24 +133,24 @@ pub fn write_text(bucket: &str, key: &str, content: String) -> Result<(), S3Erro
                 source: Box::new(e),
             })
             .map(|_| ())
-    })
+    })?
 }
 
 /// Run an async block synchronously. Safe to call from `spawn_blocking` tasks
 /// because `block_in_place` yields the executor thread to the runtime while
 /// the blocking work runs.
-fn run_sync<F, T>(fut: F) -> T
+fn run_sync<F, T>(fut: F) -> Result<T, S3Error>
 where
     F: std::future::Future<Output = T>,
 {
     // block_in_place is only available inside a multi-thread tokio runtime.
     // If we're outside tokio (e.g. unit tests), fall back to a one-shot runtime.
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
-        Err(_) => tokio::runtime::Builder::new_current_thread()
+        Ok(handle) => Ok(tokio::task::block_in_place(|| handle.block_on(fut))),
+        Err(_) => Ok(tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("failed to build tokio runtime for S3")
-            .block_on(fut),
+            .map_err(S3Error::Runtime)?
+            .block_on(fut)),
     }
 }

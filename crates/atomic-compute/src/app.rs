@@ -163,14 +163,13 @@ impl AtomicApp {
     /// Binds the TCP port declared in `--port`, initialises shuffle and task
     /// runtimes, then enters the task-dispatch loop. **Never returns.**
     ///
-    /// # Panics
-    ///
-    /// Panics if called on an `AtomicApp` that was built without `--worker`.
+    /// Called on an `AtomicApp` that was built without `--worker`, it logs the mistake and
+    /// exits the process with status 2.
     pub fn run_worker(&self) -> ! {
-        let config = self
-            .worker_config
-            .clone()
-            .expect("run_worker() called on a Driver AtomicApp — pass --worker to the binary");
+        let Some(config) = self.worker_config.clone() else {
+            log::error!("run_worker() called on a Driver AtomicApp — pass --worker to the binary");
+            std::process::exit(2);
+        };
         start_worker(config)
     }
 

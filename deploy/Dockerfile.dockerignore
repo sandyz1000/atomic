@@ -1,0 +1,11 @@
+# Used by BuildKit for `docker build -f deploy/Dockerfile .` (the build context is the repo root).
+**/target
+**/.venv
+**/node_modules
+.git
+.github
+.claude
+notes
+docs
+**/*.log
+.atomic

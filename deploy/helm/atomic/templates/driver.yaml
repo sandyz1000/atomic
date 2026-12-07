@@ -1,6 +1,13 @@
 {{- $isJob := eq .Values.driver.kind "Job" -}}
-# The driver runs the same image with no --worker flag. It discovers workers via
-# the headless Service DNS (see driver.args in values.yaml).
+{{- /*
+  Driver args: `driver.args` verbatim when set; otherwise discover the standing workers by
+  DNS when there are any, and pass nothing when there are none (allocator: kube).
+*/ -}}
+{{- $args := .Values.driver.args -}}
+{{- if and (not $args) .Values.worker.enabled -}}
+{{- $args = list "--workers" "dns:$(WORKER_DNS):$(WORKER_TASK_PORT)" -}}
+{{- end -}}
+# The driver runs the same image with no --worker flag.
 {{- if $isJob }}
 apiVersion: batch/v1
 kind: Job
@@ -24,21 +31,33 @@ spec:
   replicas: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: {{ include "atomic.name" . }}
-      app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: driver
+      {{- include "atomic.driverSelectorLabels" . | nindent 6 }}
   template:
 {{- end }}
     metadata:
       labels:
-        app.kubernetes.io/name: {{ include "atomic.name" . }}
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: driver
+        {{- include "atomic.driverSelectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     spec:
       serviceAccountName: {{ include "atomic.serviceAccountName" . }}
+      # Only the Kubernetes allocator needs the API; everything else runs without a token.
+      automountServiceAccountToken: {{ eq .Values.allocator "kube" }}
       restartPolicy: {{ if $isJob }}Never{{ else }}Always{{ end }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: driver
@@ -47,12 +66,17 @@ spec:
           {{- with .Values.command }}
           command: {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with $args }}
           args:
-            {{- toYaml .Values.driver.args | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "atomic.fullname" . }}-env
           env:
+            {{- if .Values.auth.enabled }}
+            {{- include "atomic.authEnv" . | nindent 12 }}
+            {{- end }}
             {{- if eq .Values.allocator "kube" }}
             # Driver pod identity for OwnerReference GC of per-job worker pods.
             - name: POD_NAME
@@ -74,15 +98,11 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.driver.resources | nindent 12 }}
-          {{- if .Values.tls.enabled }}
-          volumeMounts:
-            - name: tls
-              mountPath: /etc/atomic/tls
-              readOnly: true
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
           {{- end }}
-      {{- if .Values.tls.enabled }}
+          volumeMounts:
+            {{- include "atomic.volumeMounts" . | nindent 12 }}
       volumes:
-        - name: tls
-          secret:
-            secretName: {{ .Values.tls.secretName }}
-      {{- end }}
+        {{- include "atomic.volumes" . | nindent 8 }}

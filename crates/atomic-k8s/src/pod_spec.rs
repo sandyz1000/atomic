@@ -6,10 +6,14 @@ use std::collections::BTreeMap;
 
 use atomic_scheduler::{AllocatorError, AllocatorResult, ResourceProfile};
 use k8s_openapi::api::core::v1::{
-    Affinity, Container, ContainerPort, Pod, PodSpec, ResourceRequirements, Toleration,
+    Affinity, Container, ContainerPort, Pod, PodSpec, Probe, ResourceRequirements, TCPSocketAction,
+    Toleration,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
+use crate::security::WorkerSecurity;
 
 /// Label carrying the per-allocation id; `release` deletes by this selector.
 pub const ALLOC_ID_LABEL: &str = "atomic.dev/alloc-id";
@@ -32,6 +36,7 @@ pub(crate) struct PodTemplate<'a> {
     pub task_port: u16,
     pub command: &'a [String],
     pub owner: Option<&'a DriverOwner>,
+    pub security: &'a WorkerSecurity,
 }
 
 /// Build the `Pod` for worker `index` of allocation `alloc_id`.
@@ -48,7 +53,16 @@ pub(crate) fn build_pod(
         labels.insert(k.clone(), v.clone());
     }
 
-    let env = crate::env_vars(&profile.env);
+    let mut env = crate::env_vars(&profile.env);
+    // A profile that sets one of these itself wins over the cluster-wide Secret wiring.
+    env.extend(
+        tmpl.security
+            .env()
+            .into_iter()
+            .filter(|e| !profile.env.contains_key(&e.name)),
+    );
+    let volume_mounts = tmpl.security.volume_mounts();
+    let volumes = tmpl.security.volumes();
 
     let tolerations: Option<Vec<Toleration>> = match &profile.tolerations {
         Some(v) => Some(
@@ -82,6 +96,8 @@ pub(crate) fn build_pod(
         }]),
         resources: Some(build_resources(profile)),
         env: (!env.is_empty()).then_some(env),
+        readiness_probe: Some(readiness_probe(tmpl.task_port)),
+        volume_mounts: (!volume_mounts.is_empty()).then_some(volume_mounts),
         ..Default::default()
     };
 
@@ -106,6 +122,7 @@ pub(crate) fn build_pod(
         },
         spec: Some(PodSpec {
             containers: vec![container],
+            volumes: (!volumes.is_empty()).then_some(volumes),
             service_account_name: tmpl.service_account.map(str::to_string),
             node_selector,
             tolerations,
@@ -116,6 +133,22 @@ pub(crate) fn build_pod(
         }),
         ..Default::default()
     })
+}
+
+/// The pod is `Ready` only once the task port accepts connections, so [`ready_ip`] never
+/// hands the driver an endpoint that is not listening yet.
+fn readiness_probe(task_port: u16) -> Probe {
+    Probe {
+        tcp_socket: Some(TCPSocketAction {
+            port: IntOrString::Int(i32::from(task_port)),
+            host: None,
+        }),
+        initial_delay_seconds: Some(1),
+        period_seconds: Some(1),
+        timeout_seconds: Some(1),
+        failure_threshold: Some(3),
+        ..Default::default()
+    }
 }
 
 fn build_resources(profile: &ResourceProfile) -> ResourceRequirements {
@@ -146,8 +179,8 @@ fn build_resources(profile: &ResourceProfile) -> ResourceRequirements {
     }
 }
 
-/// Return the pod's IP once it is `Running` and its `Ready` condition is `True`,
-/// else `None` (still coming up).
+/// Return the pod's IP once it is `Running` and its `Ready` condition is `True` (which the
+/// readiness probe ties to the task port listening), else `None` (still coming up).
 pub(crate) fn ready_ip(pod: &Pod) -> Option<String> {
     let status = pod.status.as_ref()?;
     if status.phase.as_deref() != Some("Running") {
@@ -176,6 +209,7 @@ mod tests {
             task_port: 10001,
             command: &[],
             owner: None,
+            security: &WorkerSecurity::default(),
         };
         let profile = ResourceProfile::new(1)
             .with_cpu("4", "8")
@@ -210,5 +244,96 @@ mod tests {
                 "10001".to_string()
             ]
         );
+    }
+
+    fn plain_template(security: &WorkerSecurity) -> PodTemplate<'_> {
+        PodTemplate {
+            namespace: "atomic",
+            image: "atomic:1",
+            service_account: None,
+            task_port: 10001,
+            command: &[],
+            owner: None,
+            security,
+        }
+    }
+
+    #[test]
+    fn test_readiness_task_port() {
+        let security = WorkerSecurity::default();
+        let pod = build_pod(
+            &plain_template(&security),
+            "abc",
+            0,
+            &ResourceProfile::new(1),
+        )
+        .unwrap();
+        let probe = pod.spec.unwrap().containers[0]
+            .readiness_probe
+            .clone()
+            .unwrap();
+        assert_eq!(
+            probe.tcp_socket.unwrap().port,
+            IntOrString::Int(10001),
+            "readiness must check the task port"
+        );
+    }
+
+    #[test]
+    fn test_no_secrets_no_volumes() {
+        let security = WorkerSecurity::default();
+        let pod = build_pod(
+            &plain_template(&security),
+            "abc",
+            0,
+            &ResourceProfile::new(1),
+        )
+        .unwrap();
+        let spec = pod.spec.unwrap();
+        assert!(spec.volumes.is_none());
+        assert!(spec.containers[0].volume_mounts.is_none());
+        assert!(spec.containers[0].env.is_none());
+    }
+
+    #[test]
+    fn test_auth_secret_env() {
+        let security = WorkerSecurity::default().with_auth_token("atomic-auth", "token");
+        let pod = build_pod(
+            &plain_template(&security),
+            "abc",
+            0,
+            &ResourceProfile::new(1),
+        )
+        .unwrap();
+        let env = pod.spec.unwrap().containers[0].env.clone().unwrap();
+        let token = env.iter().find(|e| e.name == "ATOMIC_AUTH_TOKEN").unwrap();
+        assert_eq!(
+            token
+                .value_from
+                .as_ref()
+                .unwrap()
+                .secret_key_ref
+                .as_ref()
+                .unwrap()
+                .name,
+            "atomic-auth"
+        );
+    }
+
+    #[test]
+    fn test_tls_volume_mounted() {
+        let security = WorkerSecurity::default().with_tls_secret("atomic-tls");
+        let pod = build_pod(
+            &plain_template(&security),
+            "abc",
+            0,
+            &ResourceProfile::new(1),
+        )
+        .unwrap();
+        let spec = pod.spec.unwrap();
+        let volume = &spec.volumes.as_ref().unwrap()[0];
+        let mount = &spec.containers[0].volume_mounts.as_ref().unwrap()[0];
+        assert_eq!(volume.name, mount.name);
+        assert_eq!(mount.read_only, Some(true));
     }
 }

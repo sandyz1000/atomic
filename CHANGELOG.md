@@ -7,533 +7,202 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased] — Dead-Code Audit Cleanup, Distributed `mapWithState`
-
-### Removed: `atomic-nlq` crate
-
-Deleted the whole `atomic-nlq` crate — the coordinator-level agentic loop
-(`LlmPlanner`/`AgentLoop`/`WorkflowExecutor`/`ToolRegistry`) and the LLM-native
-DataFusion operators (`llm_filter`/`llm_map`/`embed`/`vector_search`). Atomic's
-core product does not own an agentic layer; that job moves to an external MCP
-plugin that lets Pi/Claude Code drive Atomic directly.
-
-- **Breaking change**: `PyNlqContext` (`atomic-py`) and `JsNlqContext` /
-  `NlqContextOptions` (`atomic-js`) are gone, along with their exports.
-- Removed `examples/nlq`, `examples/nlq_demo`, `examples/agent_workflow_dag`,
-  and the `docs/.../guides/nlq.md` guide.
-
-### Added: `packages/pi-atomic` MCP server
-
-New Node/TS package exposing Atomic's distributed compute as MCP tools, so an external
-agent (Pi/Claude Code) drives the engine directly and supplies the planning loop Atomic
-no longer ships.
-
-- Fixed tools: `atomic_register_source`, `atomic_sql` (returns a handle plus a row
-  preview), `atomic_collect_handle` (paged read-back).
-- `registerTask()` turns a user-authored TypeScript task function into its own MCP tool,
-  named and described by its spec. The function runs its own map-reduce through the
-  `@atomic-compute/js` RDD API; the plugin only exposes it.
-- A task can declare `handleArgs` to consume a handle produced by an earlier tool —
-  `atomic_sql` or another task — so chained results stay server-side and only the handle
-  crosses the model's context.
-- Query-inspection tools mirroring `pyspark-mcp`, so an agent can read a query's analyzed,
-  optimized, and physical plans, its result schema, and its source tables without running
-  it: `atomic_explain`, `atomic_plan_tables`, `atomic_estimate_size`, `atomic_query_schema`,
-  `atomic_list_tables`, `atomic_table_schema`, `atomic_read_head`, `atomic_version`.
-  `atomic_sql` now also returns the result schema.
-- Size estimates come from `physical_plan_with_stats`, which reports row counts for Parquet
-  and nothing for CSV/JSON, and DataFusion's `ANALYZE TABLE` is parsed but unimplemented —
-  so `atomic_estimate_size` returns `rows`/`bytes` as `number | null`, `null` meaning
-  unavailable rather than zero, mirroring the sentinel `pyspark-mcp`'s own size-estimation
-  tool returns (`-1.0`, `"missing"`) when its regex over `EXPLAIN COST` doesn't match.
-- ​Catalog and database introspection do not map: Atomic's SQL context is a flat table
-  namespace, and DataFusion's `information_schema` is disabled in its `SessionConfig`, so
-  `SHOW TABLES` fails too.
-- stdio by default; `ATOMIC_TRANSPORT=http` serves Streamable HTTP on `ATOMIC_HTTP_PORT`.
-- Distributed execution comes from `Context::from_env()` (`ATOMIC_DEPLOYMENT_MODE`,
-  `~/hosts.conf`), so it needs no plugin-side configuration.
-
-### New feature: distributed `mapWithState`
-
-`PairDStreamFunctions::map_with_state` now shards per-key state across the cluster via
-the same `EngineAction::MergeState` / `WORKER_STATE_STORE` mechanism `atomic-structured`
-uses for windowed/session state, instead of the old fully driver-local implementation.
-
-- **`MapWithStateTask<K, V, S, M>`** (new trait, `atomic-streaming::dstream::map_with_state`)
-  replaces the old `Fn(&K, &[V], Option<S>) -> (Option<M>, Option<S>)` closure parameter —
-  Atomic never ships raw closures to workers, so the per-key mapping logic is now a
-  compile-time registered task (`register_map_with_state!`), the same convention as
-  `#[task]`.
-- **`StateSpec::initial_state(rdd)`** and **`.num_partitions(n)`** are wired up: initial
-  state seeds each shard on the first batch that runs; `num_partitions` sets the shard
-  count (default 1). Both were previously accepted and silently discarded.
-- Per-shard state persists worker-side in `WORKER_STATE_STORE`, transparently local or
-  distributed via `Context::dispatch_pipeline` — the same call path atomic-structured's
-  `DistributedStateEngine` uses, so no `is_distributed()` branch is needed here either.
-- **Breaking change**: `map_with_state`'s signature changed from a closure parameter to
-  a `T: MapWithStateTask<K, V, S, M>` instance. The only in-tree caller (a test) was
-  updated.
-
-### Repo-wide dead-code audit and cleanup (ponytail)
-
-Four-phase removal of confirmed-dead code and duplicated logic found by a full-workspace
-audit, plus the `atomic-py::socket_text_stream` stub fix:
-
-- Removed: unused `ConfigBuilder`/`ConfigKey`, the superseded `io/local_file` reader
-  subsystem, the never-wired `AgentStep` engine action and its per-partition agent
-  runner (superseded by the coordinator-level `WorkflowExecutor` DSL), the unused
-  `atomic-streaming` Receiver/BlockGenerator/WriteAheadLog/`ReceiverTracker` framework
-  (superseded by `DistributedSource`'s driver-authoritative re-plan recovery),
-  `EventLoop`/`RecurringTimer`/`RateEstimator` stubs, and the unused `LiveListenerBus`
-  Spark-style job-event bus in `atomic-scheduler`.
-- Replaced the hand-rolled `AtomicTableProvider`/`AtomicScanExec` (atomic-sql) with
-  DataFusion's own `MemTable`. `variance()`/`stdev()` (atomic-compute) now delegate to
-  `stats()`'s single-pass accumulator instead of running a separate distributed pass.
-- Deduplicated repeated sort/comparator logic in `atomic-py`/`atomic-js`'s RDD bindings,
-  the `is_bool_type`/`is_vec_type`/body-hash boilerplate in `atomic-runtime-macros`, and
-  the LLM-client retry-backoff logic in `atomic-nlq`. `atomic-js`'s PageRank now
-  delegates to `atomic-graph` instead of a duplicate hand-rolled implementation.
-- **`atomic-py::socket_text_stream`** — was a stub that discarded `host`/`port` and
-  always returned an empty batch. Now spawns a background `TcpStream` reader (mirroring
-  `atomic_streaming::dstream::input::SocketInputDStream`'s pattern) and buffers lines
-  into each batch.
-- Also removed 8 unused Cargo dependencies and ~15 dead internal items (unused traits,
-  test-only dead code, duplicate free functions) across `atomic-data`, `atomic-utils`,
-  `atomic-scheduler`, `atomic-sql`, `atomic-structured`, and `atomic-nlq`.
+## Unreleased
 
 ---
 
-## [Unreleased] — K8s, Structured Streaming, Kafka, Distributed Cache, Distributed Correctness, Distributed Streaming Sources, Task Safety
+## 0.1.0-beta.1 — 2026-12-05
 
-### New feature: per-job Kubernetes worker allocation
-
-Different jobs can now request different resources. `Context::with_workers(profile, |sc| …)`
-provisions workers dedicated to one job, runs it pinned to exactly those workers, and releases
-them on completion.
-
-- **`ResourceProfile`** (`atomic-scheduler`) — per-job worker shape: count, CPU/memory
-  requests+limits, extended resources (e.g. `nvidia.com/gpu`), `nodeSelector`, affinity,
-  tolerations, env, labels.
-- **`WorkerAllocator`** trait + **`StaticAllocator`** (default, scopes over the existing pool;
-  behavior unchanged) + **`KubeWorkerAllocator`** (new crate **`atomic-k8s`**, behind the
-  `atomic-compute` `k8s` feature) which creates/awaits/deletes pods via `kube-rs`.
-- **Dedicated isolation** via `DistributedScheduler::scoped_to(endpoints)` — a scheduler view
-  with a private placement queue; all existing placement/shuffle/cache code restricts to the
-  job's workers with no changes.
-- **Config**: `allocator` (`ATOMIC_ALLOCATOR` = `static` | `kube`) + `KubeAllocatorConfig`
-  (`ATOMIC_K8S_*`). **Helm**: `allocator: kube` adds a driver pod-management `Role`/`RoleBinding`,
-  downward-API `POD_NAME`/`POD_UID` for `OwnerReference` GC, and `worker.enabled: false` to drop
-  the standing StatefulSet/HPA.
-
-### New crate: `atomic-structured`
-
-Spark Structured Streaming–style continuous SQL/DataFrame queries on the micro-batch
-loop. Three delivery phases:
-
-- **4a (stateless)** — per-batch SQL transform over an `input` table. Zero state
-  carryover between batches. `OutputMode::Append`.
-- **4b (windowed)** — tumbling event-time windows with watermark + late-data drop.
-  Mergeable aggregates (`count`, `sum`, `min`, `max`, `avg`). `OutputMode::Append`
-  for finalized windows and `OutputMode::Update` for partial updates.
-- **4c (complete + Kafka + recovery)** — `OutputMode::Complete` emits the full state
-  table every batch. Kafka source/sink (`kafka` feature). Checkpoint + recovery: the
-  state store is serialized with bincode and written atomically after each batch;
-  `StreamingQuery::restore(dir)` replays it on restart.
-
-**Sinks:** `MemorySink` (test), `ConsoleSink` (stdout), `FileSink` (Parquet per
-batch), `KafkaSink` (`kafka` feature).
-
-**Sources:** `QueueSource` (test), `KafkaSource` (`kafka` feature).
-
-**State store** — bincode-serialized `BTreeMap<group_key, aggregate_cells>` written
-to `{checkpoint_dir}/state.bin` on each batch; loaded on recovery.
-
-**Windows beyond tumbling:**
-
-- **Sliding windows** — `WindowedBuilder::slide(step)` (`WindowedSpec.slide_ms`). A row
-  at `t` fans out to every covering window via an Arrow `take` expansion before the
-  `GROUP BY window_start`; `None` slide means tumbling (`slide == size`).
-- **Session windows** — `StreamingDataFrame::session_window(col, gap)` →
-  `SessionBuilder`. `SessionEngine` keeps per-group sessions with dynamic bounds: an
-  event within `gap` extends a session, a bridging event merges two sessions, and a
-  session finalizes (and evicts) when `session_end + gap <= watermark`. `Append` emits
-  on finalize, `Update` re-emits on every change; `Complete` is rejected (unbounded key
-  space).
-- **Stream-stream joins** — `StreamingDataFrame::join_stream(right, left_key, right_key,
-  JoinType, time_bound)`. `StreamJoinEngine` buffers each side in a watermark-bounded
-  store, probes the opposite buffer per batch, and (for outer joins) emits unmatched
-  rows once the watermark passes their wait bound. Equi-join without a time bound is
-  rejected at plan time to keep state bounded.
-
-### New feature: distributed streaming sources
-
-`atomic-streaming` generalizes the Kafka Direct model into a `DistributedSource` trait
-(`dstream/distributed_source.rs`): `plan_batch(batch_time_ms)` returns per-partition
-read tasks (offset range / file split) that dispatch to workers as ordinary
-`TaskEnvelope`s.
-
-- **`DistributedFileSource`** — a watched directory becomes file-split tasks
-  (`TaskAction::ReadFileSplit` + `FileSplitPayload`); `StreamingContext::distributed_file_stream`
-  collects the worker blocks into one RDD per batch. The Kafka Direct source is the
-  second `DistributedSource` impl.
-- **`ReceiverTracker`** now tracks per-batch partition placement and gains a
-  `distributed: bool` (it no longer logs "local mode" unconditionally). A partition on a
-  dead worker is re-planned next batch — offsets/splits are driver-authoritative, so
-  recovery is at-least-once re-dispatch.
-- Push/receiver-model sources (custom `Receiver`, socket fan-in) stay driver-local by
-  design; only the Direct/pull model distributes.
-
-### New feature: polyglot task serialization safety
-
-Driver-side preflight for the dynamic (Python/JS/TS) task path, turning silent or late
-worker failures into typed driver-side errors:
-
-- **`atomic-js`** rejects native/bound functions (`f.toString()` containing
-  `[native code]`) at stage time with a clear message, and exposes explicit context
-  capture through `*WithContext` ops (`mapWithContext`, `filterWithContext`, …) so
-  captured free variables cross the wire instead of becoming `undefined` on the worker.
-- **`atomic-py`** round-trips every dispatched task through `cloudpickle.loads` on the
-  driver before the job leaves, so a value that pickles but fails to load (open files,
-  locks, C-extension handles) fails fast with a typed error instead of an opaque worker
-  `PyErr`.
-
-### Change: `atomic-js` is a TypeScript project
-
-The hand-maintained native-binding loader moved to `index.ts`, compiled to
-`dist/index.js` (the package `main`). `napi build --no-js` no longer emits a root
-`index.js`; the loader supports only the published targets (macOS arm64, Linux
-x64/arm64 — glibc and musl).
-
-### New feature: distributed structured-streaming state
-
-The structured-streaming window/join engines previously kept all keyed state in a
-single driver-local store. State can now be **sharded across the cluster**:
-
-- **New compute-layer primitive** (reusable, content-agnostic): `TaskAction::MergeState`
-  + `StateMergePayload` (`atomic-data`), a worker-resident `WORKER_STATE_STORE`
-  (`atomic-data::state_store`), and a `register_state_merge!` / `STATE_MERGE_REGISTRY`
-  (`atomic-compute`) that dispatches a named, byte-level state-merge function. The
-  data/compute layers carry no streaming types.
-- **Sharded engines**: `DistributedStateEngine` (windowed — tumbling + sliding),
-  `DistributedSessionEngine`, and `DistributedJoinEngine`. Each batch's partials/events/
-  rows route by a stable key hash to a `MergeState` task that merges into the shard's
-  persistent state and returns only the cells to emit; the driver assembles the output.
-  Append / Update / Complete modes and the watermark are carried per shard.
-- **Opt-in API**: `.distributed(num_shards)` on the windowed and session builders, and
-  `join_stream(...).distributed(num_shards)` for stream-stream joins.
-- **Per-shard checkpoint + recovery**: the `MergeState` handler persists each shard's
-  post-merge state under the query's checkpoint dir and reloads a cold shard after a
-  restart (verified by a recover-across-restart test).
-- The same `dispatch_pipeline` path runs the merge in-process in local mode (shards
-  share the process store) and on workers in distributed mode. Each shard is pinned to
-  a stable worker (`DistributedScheduler::pin_state_shard`, reusing the cache-locality
-  preferred-worker path) so its state stays local across batches; under worker
-  add/remove the pin reshuffles and moved shards reload from shared (`s3://`) checkpoint
-  storage. Local mode is fully correct and tested.
-
-### New feature: transactional Kafka sink (exactly-once output)
-
-`KafkaSink::transactional(brokers, topic, transactional_id)` configures an
-idempotent producer with a stable `transactional.id` and commits each batch as one
-Kafka transaction (begin → produce → commit, with abort on a produce error). A
-batch's rows become visible to read-committed consumers atomically, and a batch
-retried after a crash fences the previous producer instead of double-writing.
-`KafkaSink::new` remains the at-least-once mode. The structured-streaming file sink
-is already idempotent (deterministic `part-{epoch}.parquet`), verified by the
-`recovery_no_double_emit` test. Broker-gated test:
-`transactional_sink_commits_atomically` (`--features kafka -- --ignored`).
-
-### New feature: report-back state-shard affinity (autoscaling-robust)
-
-Structured-streaming state shards (`TaskAction::MergeState`) now use the same
-report-back pattern as distributed RDD caching: the worker embeds its held
-`state_id`s in `TaskResultEnvelope.held_state_ids`; the driver registers them in
-`DistributedScheduler::state_locs` (`DashMap<u64, SocketAddrV4>`).
-`pin_state_shard` prefers the registered worker over the modulo fallback, so a
-shard already in memory on a worker is routed back to that worker every subsequent
-batch — no state reload needed on a stable cluster. On worker death,
-`remove_worker` calls `invalidate_state_for_worker` to clear stale registrations,
-and the modulo fallback then picks a live worker that cold-loads from the per-shard
-checkpoint. Three unit tests: `register_state_locs_and_pin_prefers_registered`,
-`invalidate_state_for_worker_clears_its_shards`,
-`pin_state_shard_falls_back_when_worker_gone`.
-
-### New feature: end-to-end exactly-once Kafka→Kafka delivery
-
-`KafkaSource` now runs with `enable.auto.commit=false` and tracks the consumed
-`TopicPartitionList` atomically alongside the row buffer (via `SourceShared` under
-one `Mutex`). `pending_offsets()` returns an `OffsetCommit` (TPL +
-`ConsumerGroupMetadata`) after each batch. When `QueryRunner::run_batch` detects a
-transactional sink and a non-empty `pending_offsets`, it calls
-`KafkaSink::add_batch_with_offsets` which runs: begin-transaction → produce rows →
-`send_offsets_to_transaction` → commit. Source offsets and output records become
-durable in a single broker transaction; a crash between them is impossible.
-At-least-once mode (`KafkaSink::new` + `post_batch_commit`) is unchanged.
-Broker-gated test: `exactly_once_kafka_to_kafka` (`--features kafka -- --ignored`).
-
-### Performance: bounded reduce-side memory for wide sort-shuffles
-
-The sort-shuffle reduce already merged its output lazily, but it first decoded
-**every** fetched run into a `Vec` — O(total reduce-partition bytes) resident.
-`ShuffleFetcher::fetch_runs_spilled` now streams each fetched run to an anonymous
-temp file, and `SpilledRunIter` decodes it one `(K, V)` at a time into the same
-lazy k-way merge. `ShuffledRdd::compute` uses this path once a reduce partition
-draws from more than `ATOMIC_REDUCE_SPILL_THRESHOLD_RUNS` map outputs (default 64);
-narrow shuffles keep the in-memory path. Peak input memory drops to one run plus
-the O(#runs) merge working set. Output is byte-identical (verified by running the
-`joins` example through both paths).
-
-### New feature: Kubernetes deployment
-
-- **`deploy/Dockerfile`** — single multi-stage image; one binary handles both driver
-  and worker roles (`--worker`/driver mode read at launch).
-- **Helm chart** (`deploy/helm/atomic/`) — worker `StatefulSet` + headless `Service`,
-  optional driver `Job` or `Deployment`, `ConfigMap` for env vars, optional
-  `HorizontalPodAutoscaler`, optional mTLS `Secret`, `/health` + `/metrics` probes.
-- **`--workers dns:<svc>:<port>`** — DNS worker discovery. `start_worker_discovery`
-  resolves the headless service every 10 s and calls `dynamically_add_worker` so the
-  scheduler tracks new pods added by HPA autoscaling.
-
-### New feature: Kafka streaming source/sink
-
-`atomic-streaming` crate gains `KafkaInputDStream` (`kafka` feature, vendored
-librdkafka). `StreamingContext::kafka_stream(brokers, group_id, topics)` returns a
-`DStream<String>` over Kafka topics at-least-once; the structured crate's `KafkaSource`
-and `KafkaSink` add Arrow-typed integration for Structured Streaming.
-
-### New feature: distributed RDD caching + locality scheduling
-
-A distributed `.cache()` / `.persist()` now actually pins partition bytes on workers:
-
-- **`TaskAction::Cache { rdd_id }`** — terminal pipeline op; the worker stores the
-  output bytes in `WORKER_PARTITION_CACHE` (process-global LRU `DashMap`) and reports
-  `(rdd_id, partition)` in `TaskResultEnvelope.cached_partitions`.
-- **`plan_cache_dispatch`** — pure decision function on the driver; when all partitions
-  of a source `CachedRdd` are in `Mutators.cache_locs`, it builds per-partition
-  `cache_source` envelopes.
-- **Locality pinning** — `pick_preferred_worker` routes each cache-source task to the
-  worker holding that partition; falls back to round-robin on no match.
-- **Fault handling** — `remove_worker` invalidates that host's `cache_locs` entries;
-  the next job recomputes from lineage on a surviving worker. `unpersist()` clears
-  `cache_locs[rdd_id]` on the driver.
-- **Local mode unchanged** — `PartitionStore` + `CachedRdd` path is untouched.
-
-### New feature: distributed correctness improvements
-
-- **Named custom-partitioner registry** (`register_partitioner!` macro +
-  `partition_by_named(name, n)`) — ship a named partitioner to workers by string ID;
-  workers look it up in the static registry. Enables custom partitioners in fully
-  distributed pipelines.
-- **`TypedPartitioner<K>`** — blanket impl over any `CustomPartitioner` that avoids
-  `&dyn Any` downcasts; `PartitionerSpec::from_named` resolves to a `TypedPartitioner`
-  on workers.
-- **`sort_by_task`** — distributed non-pair sort keyed by a registered `#[task]`
-  function. Avoids the closure serialization limitation of `sort_by`.
-- **Lazy k-way sort-merge reduce** — `ShuffledRdd::compute` merges pre-sorted runs
-  on demand via `itertools::kmerge_by` + `coalesce`; the merged output is never fully
-  materialised in memory. Verified globally-ordered by `sort_shuffle_globally_ordered`.
-
-### New feature: `atomic-js` SQL parity
-
-`atomic-js` reaches full SQL parity with `atomic-py`:
-
-- `SqlContext.registerRdd(name, rdd)` — register a live `JsRdd` as a SQL table
-  (`RddTableProvider`).
-- `DataFrame.toArrow()` — returns collected results as Arrow IPC bytes.
-- `SqlContext` and `DataFrame` fully exported from `index.js`.
-
-### Bug fixes
-
-- **`checkpoint()` rdd_id mismatch** — partitions were written under the source RDD's
-  id but read back under the new `CheckpointRdd`'s id (always a file-not-found miss).
-  Fixed by allocating `checkpoint_id = ctx.new_rdd_id()` before the write loop and
-  keying written files by `checkpoint_id`.
-
----
-
-## [Unreleased] — Binary Version Safety + Code Quality
-
-### New features
-
-- **`TaskEntry.body_hash: u64`** — every `#[task]` and `task_fn!` entry now carries an FNV-1a hash
-  of the function body tokens, computed at compile time by the proc-macro.
-- **Op_id body-hash suffix** — `#[task]` op_ids are now `"crate::module::fn::body_hash_short"`
-  (e.g. `"myapp::transform::normalize::a1b2c3d4"`). Changing the function body changes the op_id,
-  so stale workers fail at dispatch with a clear "task not registered" error rather than silently
-  executing old code.
-- **`REGISTRY_FINGERPRINT: Lazy<u64>`** (`atomic_compute::task_registry`) — FNV-1a fold of all
-  sorted `(op_id, body_hash)` pairs; represents the entire compiled-in task set as a single value.
-  Two independently compiled binaries with identical task implementations produce the same fingerprint.
-- **`WorkerCapabilities.registry_fingerprint: u64`** — workers advertise their fingerprint during
-  the TCP handshake (default `0` for old workers that have not been redeployed).
-- **`DistributedScheduler::with_driver_fingerprint(u64)`** builder — stores the driver fingerprint
-  without introducing a dependency from `atomic-scheduler` onto `atomic-compute`.
-  `Context::new_with_config` chains `.with_driver_fingerprint(*REGISTRY_FINGERPRINT)` automatically.
-- **`DistributedScheduler::register_worker` mismatch detection** — compares driver vs worker
-  fingerprints on registration. Logs `warn!` for old workers (fingerprint = 0) and `error!` for
-  active mismatches. Check fires before any task is dispatched.
-
-### Internal improvements
-
-- `Job::run_id` and `Job::job_id` are now `pub` fields; getter methods `run_id()` / `job_id()` removed.
-- `TypedRdd::get_context()` removed; internal callers use `self.context.clone()` directly.
-- 57 test functions with 4–7-word names shortened to 2–3 words across 10 test files.
-
----
-
-## [Unreleased] — QOL Refactor
-
-### Changed
-
-- **Backend file renames**: `native.rs` → `native_executor.rs`, `python_pool.rs` → `python_executor.rs`, `js_runtime.rs` → `js_executor.rs`. Names now reflect responsibility (executor), not implementation detail (pool/runtime).
-- **`NativeBackend` refactored** (`backend/native_executor.rs`): now holds `HashMap<TaskRuntime, Box<dyn OpDispatcher>>` for O(1) per-op routing. `OpDispatcher` trait (`backend/mod.rs`) allows adding a new runtime via one new `impl` + one `HashMap::insert` — `execute()` never changes.
-- **`RddCore<T>` applied to `map_partitions.rs`**: `MapPartitionsRdd` and `MapPartitionsPairRdd` now use the shared `RddCore<T>` composition struct, eliminating ~30 lines of duplicated boilerplate. Pattern already applied to `mapper.rs` and `flatmapper.rs`.
-- **`TypedRdd::map_rdd` helper**: private method replaces the 3-line `new_rdd_id` / `clone context` / `Arc::new(SomeRdd::new(id, rdd, ...))` construction idiom at 18+ call sites.
-- **`group_by_key` delegates to `group_by_key_n`**: removed ~40-line duplicate body; `group_by_key_n` is now the single source of truth.
-- **`TaskRuntime` derives `Hash`** in `atomic-data`: enables `HashMap<TaskRuntime, _>` keying without a wrapper type.
-
-### Fixed
-
-- `_market_u` typo in `rdd/cartesian.rs` corrected to `_marker_u`.
-- Removed no-op `ConfigBuilder::app_name` method that ignored its parameter and did a pointless self-clone.
-- Removed misleading `log::debug!` calls with trailing commas in `pair.rs` and `map_partitions.rs`.
-- Removed stale commented-out `impl PairRdd` block from `pair.rs`.
-- Removed stale `// #[derive(Serialize, Deserialize)]` comment from `partitionwise_sampled.rs`.
-
----
-
-## [Unreleased] — RDD Spark Behavioral Parity
-
-### RDD API — Spark Parity
-
-Five unintentional divergences from Spark's RDD semantics have been closed. The core
-transformation/action API (~85-90% of real-world usage) was already semantically correct; these
-fixes address the remaining behavioral gaps.
-
-- **Shuffle-based joins/cogroup** — `join`, `left_outer_join`, `right_outer_join`,
-  `full_outer_join`, and `cogroup` now route through two shuffle stages instead of collecting both
-  RDDs to the driver. O(partition_size) memory per worker; no single-machine bottleneck at scale.
-  - Driver-side (small-data) variants retained as `join_local`, `left_outer_join_local`,
-    `right_outer_join_local`, `full_outer_join_local`, `cogroup_local`.
-  - `cogroup_shuffle(other, num_partitions)` exposed as a public low-level building block.
-
-- **Distributed `sort_by_key`** — replaced driver-side collect-and-sort with a three-step
-  distributed approach: sample ~20 keys per partition → build `RangePartitioner` from sample
-  boundaries → shuffle into range-ordered buckets → sort within each partition. No full-dataset
-  driver collect.
-
-- **`repartition_shuffle(n)`** — true element-level redistribution across `n` partitions using a
-  stride-based bucket assignment and a modulo custom partitioner. `repartition(n)` / `coalesce(n,
-  true)` continue to use whole-partition reassignment (no type-bound requirements); use
-  `repartition_shuffle` when element uniformity matters.
-
-- **`flat_map_values(f)`** — like `flat_map` but keys are preserved and emitted once per output
-  value. Wraps the existing (but previously unexposed) `FlatMappedValuesRdd`.
-
-- **`map_partitions_to_pair(f)`** — pair-aware `map_partitions` where the output correctly
-  participates in `reduce_by_key`, `join`, and `cogroup`. The critical difference from plain
-  `map_partitions`: `cogroup_iterator_any` boxes key and value separately, satisfying the cogroup
-  protocol. Backed by the now-complete `MapPartitionsPairRdd`.
-
----
-
-## [1.0.0] — Unreleased
+First beta. Wire schema 6; builds of earlier revisions do not interoperate.
 
 ### Added
 
-#### Core Execution
-- `#[task]` proc-macro and `TASK_REGISTRY` for compile-time task dispatch — no closure serialization
-- `task_fn!` macro for inline task lambdas (content-hash stable `op_id`)
-- `NativeBackend` — single execution backend; dispatches by `op_id` string
-- `LocalScheduler` — full DAG/stage/shuffle support, thread-pool execution
-- `DistributedScheduler` — TCP dispatch, capacity-aware placement, speculative execution
-- Unified `_task` API: `map_task`, `filter_task`, `flat_map_task`, `fold_task`, `reduce_task`
+- RDD API: `_task` variants of the narrow transforms and reductions (`map_task`, `filter_task`,
+  `flat_map_task`, `map_partitions_task`, `fold_task`, `reduce_task`, `for_each_task`), `#[task]`
+  and `task_fn!` registration by string ID, and `AtomicApp::build()` as the driver and worker
+  entry point. `sort_by_task`, `partition_by_named` with `register_partitioner!`, and
+  `repartition_shuffle`.
+- A `_task` pipeline is an RDD node (`StagedRdd`), so any transform composes after it. A
+  transform that cannot run on workers reads the plan's result on the driver.
+- Shuffle reduce on workers: merge, group, passthrough (`partition_by_named`), sort
+  (`sort_by_key`, `sort_by_task`, `repartition_and_sort`, with `register_sort_shuffle_map!`),
+  two-input join (`join`, the outer joins, `cogroup`, `subtract_by_key`, with `register_join!`)
+  and keyed set operations (`distinct`, `subtract`, `intersection`). `count_by_value` counts each
+  partition on its worker. Closure reducers (`reduce_by_key`, `combine_by_key`, an unnamed
+  `partition_by`, the closure `sort_by`) reduce on the driver.
+- Chained shuffles on workers: a shuffle whose input is the reduce side of an earlier shuffle takes a
+  `DeferredInput` that the scheduler resolves at dispatch, so a chain of registered tasks routes no
+  intermediate rows through the driver. A sort samples its keys on the workers when a pipeline
+  feeds it. `atomic_data::shuffle::traffic` counts the shuffle bytes a process decodes and encodes.
+- Lazy k-way merge of sorted runs on the reduce side, and disk-spilled runs once a reduce partition
+  draws from more than `ATOMIC_REDUCE_SPILL_THRESHOLD_RUNS` map outputs (default 64).
+- Distributed RDD caching with locality pinning: `cache()` and `persist()` store partitions on
+  workers, and tasks that read them run on the holder.
+- `Context::cancel_job`, `Config.job_timeout` (`ATOMIC_JOB_TIMEOUT_SECS`) and
+  `Config.max_task_failures` (`ATOMIC_MAX_TASK_FAILURES`, default 4), with the typed errors
+  `Cancelled`, `JobTimeout`, `MaxTaskFailures` and `JobAborted`.
+- Distributed SQL: `AtomicSqlContext::sql_distributed` runs a query as stages on the workers of a
+  distributed `Context`. The driver splits the physical plan with `StageSplitter` and serializes
+  each stage with `AtomicPhysicalCodec` (`datafusion-proto` bytes inside the rkyv envelope).
+  Scans read their own files on the workers, one task per file group, and only the final stage's
+  rows return to the driver. Stage output is stored in the producing worker's shuffle cache and
+  fetched by the next stage. `QueryLimits` apply a memory pool with spill, a timeout and a row cap.
+  A lost upstream output reruns only the lost tasks. `SqlStageStats` reports each stage.
+- SQL RDD tables: `register_rdd` stores each partition in a worker's partition cache and scans it
+  there (`TableScanExec`). `register_rdd_on_driver` keeps the driver-only table, which
+  `sql_distributed` refuses with `AtomicSqlError::DriverOnly`.
+- SQL cached tables: `register_cached_table` and `register_cached_dataframe` store a query result on
+  the workers that produced it. A lost partition is rebuilt from the stored plan.
+  `drop_cached_table`, `deregister_table` and dropping the context free the storage, and
+  `table_locations` reports the holders.
+- SQL object stores: `register_object_store` registers an S3-compatible store on the driver and in
+  every stage plan. Workers build the store from the spec and their own environment, so no
+  credential is in a spec or a plan.
+- SQL UDFs: `register_scalar_udf!`, `register_aggregate_udf!` and `register_window_udf!` register a
+  function by name in the compile-time registry, and the registration is part of the registry
+  fingerprint. `register_script_udf` defines a scalar function in Python or JavaScript source that
+  travels in the plan and runs in the sandbox on the worker, under the code-shipping gate
+  (`AtomicSqlError::CodeShippingDisabled`). `atomic-sql` has a `js` feature for JavaScript UDFs.
+- Python and Node.js SQL: `sql_distributed` / `sqlDistributed` and `explain_stages` /
+  `explainStages` with memory, row and timeout limits and typed error kinds;
+  `register_script_udf` / `registerScriptUdf` and `dry_run_script_udf` / `dryRunScriptUdf`.
+- Code-execution sandbox for Python and JavaScript: a fresh V8 isolate per job, and a hardened
+  Python subprocess per job (cleared environment, resource limits, a deadline, and on Linux
+  `no_new_privs` and a seccomp filter). Limits are 60 s, 256 MiB, 64 MiB output and 64 KiB source by
+  default (`ATOMIC_CODE_*`). `ATOMIC_AUDIT_LOG` records each execution without row data.
+- Code-shipping gate: a worker runs shipped Python or JavaScript only with
+  `ATOMIC_ALLOW_CODE_SHIPPING=1` (or `Config::allow_code_shipping`) and a non-empty auth token.
+- Mixed-architecture clusters: `WorkerCapabilities` carries a `PlatformInfo`, and registration
+  refuses a worker whose endianness, pointer width, wire schema, `atomic`, DataFusion or Arrow
+  version differs, naming the field. SQL stage buckets use a fixed hash
+  (`atomic-sql` `stages/stable_hash.rs`). Golden vectors pin the hash, the RDD partition ids and
+  the wire bytes.
+- Structured streaming: stateless, tumbling and sliding windows, session windows, stream-stream
+  joins, watermarks, mergeable aggregates, and `.distributed(n)` to shard window, session and join
+  state across workers. `MemorySink`, `ConsoleSink`, `FileSink` and `KafkaSink`;
+  `KafkaSink::transactional` commits source offsets and output in one broker transaction.
+- Structured streaming recovery: each batch commits through one protocol (state, sink write under
+  the batch id, then `commit.bin` with the batch id, source offsets and state). Stateless,
+  windowed and distributed windowed queries support checkpoints; the session, join,
+  deduplication and map-groups queries return `StructuredError::CheckpointUnsupported`.
+- Distributed streaming sources: the `DistributedSource` trait with `DistributedFileSource` and
+  `direct_kafka_stream`, and `map_with_state` with per-key state sharded across workers through a
+  registered `MapWithStateTask`.
+- Kubernetes: per-job worker pods (`Context::with_workers`, `ResourceProfile`,
+  `KubeWorkerAllocator` in `atomic-k8s`, `ATOMIC_ALLOCATOR=kube`), DNS worker discovery
+  (`--workers dns:<service>:<port>`), `atomic submit-k8s` with `--image` or `--binary`, and the
+  `atomic-bootstrap` fetch-and-exec binary.
+- Helm chart: worker `StatefulSet`, headless `Service`, driver `Job` or `Deployment`,
+  auth-token `Secret`, `NetworkPolicy`, `PodDisruptionBudget`, optional autoscaler, TLS Secret
+  mounting and security contexts. `deploy/Dockerfile` and `deploy/Dockerfile.worker` build
+  non-root images.
+- `packages/pi-atomic`: an MCP server with tools for registering sources, read-only SQL, handles,
+  query inspection (`atomic_explain`, `atomic_plan_tables`, `atomic_estimate_size`,
+  `atomic_query_schema`, `atomic_list_tables`, `atomic_table_schema`, `atomic_read_head`,
+  `atomic_version`) and registered tasks. `atomic_transform` and `atomic_define_udf` run
+  agent-written JavaScript or Python in the sandbox (`ATOMIC_MCP_AGENT_CODE`).
+  `ATOMIC_MCP_CLUSTER` configures a cluster, and `ATOMIC_MCP_SQL_DISTRIBUTED=1` runs
+  `atomic_sql` as stages on it.
+- `atomic-simtest`: scripted fake workers, a fault-injecting TCP proxy, a sequential oracle,
+  generated pipelines, `LocalCluster`, seed replay through `ATOMIC_SIM_SEED`, and a `soak` binary.
+  `fuzz/` holds `cargo-fuzz` targets for the frame and envelope decoders, and `loom` models cover
+  the map-output tracker and completed-partition set.
+- CI on push and pull request (format, clippy, tests, MSRV, `cargo deny`, Python, Node.js,
+  `pi-atomic`, docs drift, forbidden terms, versions), a nightly workflow (differential pipelines,
+  fault simulation, fuzzing, loom, soak, Kafka tests) and a release gate with a six-hour soak.
+  `scripts/check_versions.sh` checks that every version string agrees.
+- Documentation: execution matrix, structured streaming, Kubernetes, `pi-atomic`, troubleshooting
+  and release notes pages, and a docs site build on Starlight.
 
-#### RDD API
-- Full `TypedRdd<T>` API: `map`, `filter`, `flat_map`, `reduce_by_key`, `group_by_key`, `combine_by_key`
-- Pair RDD operations: `join`, `left_outer_join`, `right_outer_join`, `full_outer_join`, `cogroup` (shuffle-based), `*_local` driver-side variants, `cogroup_shuffle`, `keys`, `values`, `map_values`, `flat_map_values`
-- Partition operations: `map_partitions`, `map_partitions_with_index`, `map_partitions_to_pair`, `glom`, `coalesce`, `repartition`, `repartition_shuffle`
-- Set operations: `union`, `cartesian`, `zip`, `distinct`, `subtract`, `intersection`
-- Sort operations: `sort_by`, `sort_by_key` (distributed, range-partition), `sort_by_key_range`
-- Actions: `collect`, `count`, `take`, `first`, `reduce`, `fold`, `aggregate`, `for_each`, `for_each_partition`, `count_by_value`, `is_empty`, `top`, `take_ordered`, `max`, `min`
-- Pair actions: `count_by_key`, `lookup`, `collect_partitions`
-- `AtomicApp::build()` — unified driver/worker entry point
+### Changed
 
-#### Caching & Persistence
-- `cache()` / `persist(StorageLevel)` — in-process `PartitionStore` with LRU eviction (1024 partitions)
-- `persist_with_disk()` — `MemoryAndDisk` and `DiskOnly` storage levels (bincode-encoded)
-- `unpersist()` / `is_cached()` / `collect_partitions()`
+- Wire schema is 6. Ids and counts on the wire are fixed 64-bit integers (`WireUsize`), a decoder
+  rejects an envelope with another schema version, and the rkyv features are pinned
+  (`little_endian`, `pointer_width_32`, `aligned`). `atomic-data` refuses to compile on
+  big-endian or non-64-bit targets.
+- The registry fingerprint check refuses a mismatched worker at registration, and a worker with
+  fingerprint 0 unless `allow_unversioned_workers` (`ATOMIC_ALLOW_UNVERSIONED_WORKERS`) is set.
+  Hand-registered and built-in tasks contribute a version-derived hash, and two different
+  functions registered under one task name panic at startup.
+- Actions go through `Context::dispatch_pipeline`: `collect`, `count`, `take`, `first`, `top`,
+  `reduce`, `for_each`, `max` and `min`. A closure passed to `reduce` or `for_each` runs on the
+  driver.
+- Graph algorithms return `GraphResult`; a failed job stops the algorithm with `GraphError`.
+  Python and Node.js raise it as an exception.
+- The driver keeps connections to each worker's task port (up to 64 idle per worker, 30 seconds)
+  and shuffle fetches reuse HTTP keep-alive connections. Running out of local ports or descriptors
+  is not counted as a worker failure and surfaces as `LocalResourceExhausted`.
+- `Config::local()`, `distributed_driver()`, `worker()` and `from_env()` read the `ATOMIC_TLS_*`
+  variables, so `AtomicApp::build()` honours them. `Config::validate()` rejects a partial TLS set.
+- `map_with_state` takes a `MapWithStateTask` instead of a closure.
+- `atomic-js` is a TypeScript project: the native-binding loader is `index.ts`, compiled to
+  `dist/index.js`.
+- The Helm chart reads `ATOMIC_SHUFFLE_SERVICE_PORT`, which `Config` reads.
+- The release version is `0.1.0-beta.1` for crates, `0.1.0b1` for the Python package, and
+  `0.1.0-beta.1` for the npm packages and the Helm chart.
+- Library code no longer panics on runtime paths: network input, plan bytes, task payloads, files,
+  SQL, configuration and Python or JavaScript values return typed errors. The workspace sets the
+  `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented` and `dbg_macro` lints to warn,
+  and CI lints `atomic-py`, `atomic-js` and `atomic-worker` as well. Two `expect`s remain, each
+  with a stated reason: a duplicate task registration at startup and the dispatch runtime builder.
+- Removed the panicking forms `BroadcastVar::value`, `Accumulator::add`, `Partitioner::range`,
+  `Partitioner::get_partition`, `encode_transport_frame`, `PoissonSampler::new` and
+  `BernoulliSampler::new`; use the `try_` forms. `Context::broadcast`, `accumulator` and
+  `accumulator_value` return `ComputeResult`, and `*Task::encode_params` returns `DataResult`.
+- `CustomPartitioner` implementers provide `try_partition_for_key`, and a key of the wrong type is
+  an error. This breaks external implementers of the trait.
 
-#### Shuffle
-- Lazy shuffle pipeline: `ShuffleDependency` + `ShuffledRdd` + `Aggregator`
-- `DashMapShuffleCache` + `ShuffleManager` HTTP server
-- `ShuffleFetcher` + `MapOutputTracker`
-- Adaptive shuffle coalescing: `Config::coalesce_shuffle_threshold_bytes`
-- Partition result ordering via `partition_id` in `TaskResultEnvelope`
+### Fixed
 
-#### I/O
-- `Context::text_file(uri)` — `s3://`, `file://`, local path, directory (one partition per file)
-- `TypedRdd::save_as_text_file(uri)` — local and `s3://` (requires `s3` feature)
-- RDD checkpointing: `TypedRdd::checkpoint(dir)` — lineage truncation, local or S3
+- A task that panics fails that task only; the worker keeps its shuffle outputs and cache.
+- Lost map outputs are tracked per map id, so a lost output is recomputed on a live worker and a
+  loss that cannot be recovered fails the job with `JobAborted`.
+- A stale `unregister_map_output` no longer erases a newer registration of the same map id.
+- A failure raised while a transform builds its RDD (for example `sort_by_key` sampling) surfaces
+  from the first action as a `DataError`.
+- Partitioners report a wrong key type or undecodable range bounds as an error instead of
+  misrouting rows.
+- `partition_by` and `partition_by_named` keep every row.
+- `checkpoint()` reads back under the id it wrote with.
+- `Accumulator` `add` calls in one task each contribute their delta, and `Broadcast::try_value` and
+  `try_add` return errors where `value` and `add` panic.
+- `DirectKafkaBatchRdd` implements `get_rdd` and `get_rdd_base`.
+- Local jobs no longer stall after a long-lived caller has run a few hundred of them.
+- `atomic stop` sends the auth token and shuts workers down through their signal port.
 
-#### Streaming (`atomic-streaming`)
-- Micro-batch `StreamingContext` with `DStreamGraph` and batch loop
-- `QueueInputDStream`, `SocketInputDStream`, `FileInputDStream`
-- `MappedDStream`, `FlatMappedDStream`, `FilteredDStream`, `WindowedDStream`
-- `ReducedWindowedDStream`, `JoinDStream`, `UpdateStateByKeyDStream`
-- Bincode checkpoint serialization
+### Security
 
-#### SQL (`atomic-sql`)
-- `AtomicSqlContext` — wraps DataFusion 53 `SessionContext`
-- `DataFrame` lazy result type with full SQL operator set
-- `register_csv`, `register_parquet`, `register_json`, `register_rdd`, `register_batches`
-- `DataFrame::write_parquet`, `DataFrame::write_csv`
+- Workers read at most a 4 KiB `Auth` frame before the token is checked, and drop a connection
+  whose first frame is anything else. Every transport frame length is checked against a cap before
+  allocation (64 MiB, `ATOMIC_MAX_FRAME_LEN`), a frame header must arrive within 30 seconds, and a
+  malformed frame ends only its connection. Token comparison is constant time.
+- The shutdown signal port, the shuffle server, the map-output server and the
+  worker-registration endpoint require the token. The map-output server limits request size and
+  answers `504` when a registered shuffle never receives locations
+  (`ATOMIC_MAP_OUTPUT_WAIT_SECS`).
+- Mutual TLS covers every connection between Atomic processes: task dispatch, the capability
+  handshake, the heartbeat, the signal port, shuffle fetch, the map-output tracker and worker
+  registration. Servers require a client certificate signed by the cluster CA; clients verify the
+  server certificate against the CA and the address dialled, or `ATOMIC_TLS_SERVER_NAME`. Nothing
+  falls back to plaintext once TLS is configured.
+- `atomic ship --sha256` pins the binary hash, `atomic submit` refuses a rebuilt binary whose hash
+  differs from `.atomic/cluster.toml`, and `atomic-bootstrap` requires `ATOMIC_FETCH_SHA256` and
+  installs nothing on a mismatch.
+- `atomic-k8s` reads the auth token from a Secret (`ATOMIC_K8S_AUTH_SECRET`) and mounts an optional
+  TLS Secret. The chart runs pods as non-root with a read-only root filesystem and no
+  capabilities.
+- `pi-atomic` SQL is read-only, file access is confined to data roots, the HTTP transport binds to
+  loopback by default and checks Host and Origin, and agent code runs only in the sandbox.
+- `SECURITY.md` has a threat model.
 
-#### Graph (`atomic-graph`)
-- `Graph<VD, ED>` — vertex RDD + edge RDD
-- Pregel bulk-synchronous message-passing engine
-- Built-in algorithms: PageRank, ShortestPath (Dijkstra), SCC (Kosaraju), LabelPropagation, TriangleCount, ConnectedComponents
+### Removed
 
-#### Language Bindings (v1.0)
-
-- `atomic-py` (PyPI: `atomic-compute`): full RDD and SQL API via PyO3/maturin; Python `.pyi` type stubs
-- `atomic-js` (npm: `@atomic-compute/js`): full RDD and SQL API via napi-rs
-
-#### Language Bindings — Phase 4 additions
-
-**`atomic-py` and `atomic-js` now expose:**
-
-- **RDD API gaps**: `join`, `left_outer_join`, `sort_by`, `sort_by_key`, `glom`, `cache`, `persist`, `unpersist`, `checkpoint`
-- **Broadcast variables**: `ctx.broadcast(value)` → `BroadcastVar` — pickled/JSON-serialized, `.value()` for read-back
-- **Accumulators**: `ctx.accumulator(zero)` → `Accumulator` — supports int/float add, list append, string concat; `.add(delta)`, `.value()`, `.reset()`
-- **Graph bindings** (`Graph` class): construct from vertex/edge lists; `pageRank`, `connectedComponents`, `stronglyConnectedComponents`, `labelPropagation`, `triangleCount`, `shortestPath`
-- **Streaming bindings** (`StreamingContext`, `DStream`): full pair-stream API — `map`, `filter`, `flatMap`, `reduceByKey`, `groupByKey`, `join`, `leftOuterJoin`, `updateStateByKey`, `mapValues`; deterministic `runOneBatch()` for tests
-
-#### Infrastructure
-- `atomic-cli`: cross-compilation via `cargo-zigbuild`; SSH/SFTP binary distribution; host-key verification; SHA-256 integrity check
-- `atomic-worker`: standalone worker binary with embedded PyO3 and V8 runtimes
-- TLS (mTLS) for worker TCP communication (`tls` feature, rustls)
-- S3 object store support (`s3` feature, `aws-sdk-s3`)
-- Prometheus metrics endpoint: `Config::metrics_port`, `GET /metrics`
-- Speculative execution: `Config::speculation_multiplier`
-- Dynamic resource allocation: heartbeat-based dead-worker removal
-- CI pipeline (GitHub Actions): local tests, distributed tests, lint, `cargo deny` audit
-- PyPI release pipeline (`release-py.yml`): maturin wheels for 4 targets
-- npm release pipeline (`release-js.yml`): napi-rs bindings for 4 targets
-
-#### Natural Language Query
-- `atomic-nlq`: `NlqContext`, `LlmPlanner`, `IrParser`, `LlmBatchingRule` — fully wired end-to-end
-- `LlmFilterExec`, `LlmMapExec`, `EmbedExec`, `VectorSearchExec` — physical executors complete
-- `InMemoryVectorIndex` (cosine similarity, for testing)
-- 31 unit tests; `test_full_nlq_pipeline` auto-skips without `ANTHROPIC_API_KEY`
-- `examples/nlq/` — runnable demo (NLQ path with API key; SQL fallback without)
-
-#### Language Bindings — Phase 5 additions
-
-- **S3 I/O for `atomic-py` / `atomic-js`**: `Context.text_file(uri)` and `Rdd.save_as_text_file(uri)` now dispatch through `atomic-compute`'s `TextFileRdd`, supporting `s3://bucket/prefix` when built with `--features s3`. Local paths unchanged.
-- **Custom Pregel programs for `atomic-py` / `atomic-js`**: `PyGraph.run_pregel(initial_msg, max_iterations, vprog, send_msg, merge_msg)` and `JsGraph.runPregelF64(...)` expose the full generic Pregel API with user-defined vertex programs. Message type is `f64`; `send_msg` returns `[(target_vertex_id, message)]` pairs.
-- **pyo3 0.28 compatibility**: Updated `atomic-py` bindings (`sql.rs`, `shared.rs`, `context.rs`, `graph.rs`) for pyo3 0.28 API changes — `PyObject` → `Py<PyAny>`, `Python::with_gil` → `Python::attach`, `bool::into_pyobject` `Borrowed` handling.
-- **Streaming scheduler timer fix**: Batch loop no longer recomputes `batch_time_ms` from wall clock after sleep — uses the pre-computed boundary to prevent duplicate batch execution under load.
+- The `atomic-nlq` crate, its Python and Node.js exports, and its examples and guide.
+- Unused workspace dependencies and dead code: `ConfigBuilder`, the `io/local_file` reader, the
+  `AgentStep` engine action, the `atomic-streaming` receiver framework, and the scheduler's
+  `LiveListenerBus`.
+- The documentation of speculative execution and of the `tls` and `s3` build features, which the
+  code does not provide.
 
 ---
 
@@ -541,5 +210,4 @@ fixes address the remaining behavioral gaps.
 
 Initial private development release.
 
-[1.0.0]: https://github.com/sandip-dey/atomic/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/sandip-dey/atomic/releases/tag/v0.1.0
+[0.1.0]: https://github.com/sandyz1000/atomic/releases/tag/v0.1.0

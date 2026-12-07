@@ -14,12 +14,13 @@ fn pool_cell() -> &'static Mutex<Option<Py<PyAny>>> {
 
 fn get_or_create_pool(py: Python<'_>, n: usize) -> PyResult<Bound<'_, PyAny>> {
     let mut guard = pool_cell().lock();
-    if guard.is_none() {
-        let cf = py.import("concurrent.futures")?;
-        let pool = cf.getattr("ProcessPoolExecutor")?.call1((n,))?.unbind();
-        *guard = Some(pool);
+    if let Some(pool) = guard.as_ref() {
+        return Ok(pool.bind(py).clone());
     }
-    Ok(guard.as_ref().unwrap().bind(py).clone())
+    let cf = py.import("concurrent.futures")?;
+    let pool = cf.getattr("ProcessPoolExecutor")?.call1((n,))?;
+    *guard = Some(pool.clone().unbind());
+    Ok(pool)
 }
 
 /// Shut down the pool. Called by `PyContext::stop()`.

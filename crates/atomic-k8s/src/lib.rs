@@ -10,9 +10,11 @@
 //! carries an `OwnerReference` to the driver pod (see [`DriverOwner`]), so deleting
 //! the driver cascades to its workers. Bare-process drivers (no owner) must rely on
 //! `release` or manual cleanup of `atomic.dev/role=worker` pods.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod driver_job;
 mod pod_spec;
+mod security;
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -27,6 +29,10 @@ use kube::{Api, Client};
 pub use driver_job::{DriverJobSpec, InitFetch, build_driver_job};
 pub use pod_spec::{ALLOC_ID_LABEL, DriverOwner, ROLE_LABEL};
 use pod_spec::{PodTemplate, build_pod, ready_ip};
+pub use security::{
+    AUTH_SECRET_ENV, AUTH_SECRET_KEY_ENV, DEFAULT_AUTH_SECRET_KEY, SecretKeyRef, TLS_SECRET_ENV,
+    TLS_SERVER_NAME_ENV, WorkerSecurity,
+};
 
 /// Convert a plain env map into Kubernetes `EnvVar`s (no `valueFrom` support).
 fn env_vars(env: &BTreeMap<String, String>) -> Vec<EnvVar> {
@@ -63,16 +69,28 @@ pub struct KubeWorkerAllocator {
     /// the driver only contacts the API server when a job actually allocates workers.
     client: tokio::sync::OnceCell<Client>,
     config: KubeConfig,
+    security: WorkerSecurity,
 }
 
 impl KubeWorkerAllocator {
     /// Build an allocator. The Kubernetes client (ambient in-cluster service account,
     /// or `~/.kube/config` locally) is created on first `allocate`/`release`.
+    ///
+    /// Worker pods get the auth-token and TLS Secrets named by `ATOMIC_K8S_AUTH_SECRET`,
+    /// `ATOMIC_K8S_AUTH_SECRET_KEY` and `ATOMIC_K8S_TLS_SECRET` (see [`WorkerSecurity`]);
+    /// override with [`with_security`](Self::with_security).
     pub fn new(config: KubeConfig) -> Self {
         Self {
             client: tokio::sync::OnceCell::new(),
             config,
+            security: WorkerSecurity::from_env(),
         }
+    }
+
+    /// Replace the Secrets wired into worker pods.
+    pub fn with_security(mut self, security: WorkerSecurity) -> Self {
+        self.security = security;
+        self
     }
 
     async fn client(&self) -> AllocatorResult<&Client> {
@@ -100,6 +118,7 @@ impl KubeWorkerAllocator {
             task_port: self.config.task_port,
             command: &self.config.command,
             owner: self.config.owner.as_ref(),
+            security: &self.security,
         }
     }
 

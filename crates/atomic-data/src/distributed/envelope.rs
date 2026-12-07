@@ -1,9 +1,10 @@
+use rkyv::with::{Identity, Map};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::partitioner::PartitionerSchema;
 
-use super::WIRE_SCHEMA_V1;
+use super::{Pair, WIRE_SCHEMA_VERSION, WireUsize, WireVersion};
 
 /// Which execution runtime handles a [`Step`] on the worker.
 ///
@@ -15,11 +16,11 @@ use super::WIRE_SCHEMA_V1;
 /// Runtime variants are feature-gated so pure-Rust deployments compile without
 /// pulling in Python or V8 symbols:
 /// - feature `python`     → enables [`TaskRuntime::Python`]
-/// - feature `javascript` → enables [`TaskRuntime::JavaScript`]
+/// - feature `js`         → enables [`TaskRuntime::JavaScript`]
 ///
 /// Discriminants are pinned explicitly. Driver and worker binaries routinely compile
 /// this crate with *different* feature sets (e.g. `atomic-py` enables only `python`,
-/// `atomic-js` enables only `javascript`, while `atomic-worker` enables both) — without
+/// `atomic-js` enables only `js`, while `atomic-worker` enables both) — without
 /// pinned values, the implicit "position among compiled-in variants" discriminant for
 /// `JavaScript` would shift between those builds (1 vs 2), corrupting the wire protocol
 /// silently. Pinning makes the discriminant a property of the variant, not the build.
@@ -91,7 +92,10 @@ pub enum TaskAction {
     Reduce,
     /// Aggregate partition. `payload` carries the rkyv-encoded zero/identity value.
     Aggregate,
-    /// Collect all elements from partition (identity pass-through).
+    /// Collect a partition's output. For a `#[task]`/`task_fn!` function this runs the same
+    /// element-wise mapping as [`TaskAction::Map`] (the function is applied, not skipped);
+    /// the engine's whole-partition builtins (top-k, take-ordered) use it to return their
+    /// per-partition result.
     Collect,
     /// Apply the task function to the whole partition at once: `Vec<T> -> Vec<U>`.
     /// The task is a `UnaryTask<Vec<T>, Vec<U>>`; `data` is the rkyv-encoded partition.
@@ -117,13 +121,18 @@ pub enum TaskAction {
 pub enum EngineAction {
     /// Shuffle map phase: repartition elements by key into `num_output_partitions` buckets.
     ShuffleMap {
+        #[rkyv(with = WireUsize)]
         shuffle_id: usize,
+        #[rkyv(with = WireUsize)]
         num_output_partitions: usize,
     },
     /// Terminal identity op that caches this partition's bytes on the worker under
     /// `(rdd_id, partition_id)`, so a later job can be scheduled here and served from
     /// cache instead of recomputing. Emitted by a distributed `.cache()` / `persist()`.
-    Cache { rdd_id: usize },
+    Cache {
+        #[rkyv(with = WireUsize)]
+        rdd_id: usize,
+    },
     /// File-split source op. The worker opens `path`, optionally seeks to `start_byte`,
     /// reads lines up to `end_byte` (or EOF), and returns them as rkyv-encoded `Vec<String>`.
     /// All config is in the task `data` (rkyv-encoded `FileSplitPayload`); `op.payload`
@@ -154,6 +163,34 @@ pub enum EngineAction {
         lift_task_name: Option<String>,
         merge_task_name: String,
     },
+    /// Reduce side of a shuffle, run on a worker. Reduce task `r` (the task's `partition_id`)
+    /// fetches bucket `r` of every map output of `shuffle_id` through the worker's own
+    /// `ShuffleFetcher`, decodes it and applies the reduce selected by `reduce_key` (a
+    /// `TASK_REGISTRY` key registered next to the shuffle-map handler for the same key and
+    /// value types). The result continues into the following steps of the pipeline, which
+    /// may include another `ShuffleMap`, so a chain of stages stays on workers.
+    ///
+    /// The step's `payload` is a [`ShuffleReducePayload`]. Its map output locations are
+    /// filled in by the scheduler when the task is dispatched, after the upstream stage has
+    /// finished, never when the plan was built. The task's `data` is the reduce partition
+    /// number as eight little-endian bytes, which stays correct when an action dispatches
+    /// only some of the partitions.
+    ShuffleReduce {
+        #[rkyv(with = WireUsize)]
+        shuffle_id: usize,
+        /// `TASK_REGISTRY` key of the registered reduce handler.
+        reduce_key: String,
+    },
+    /// One task of a distributed SQL stage, run on a worker. The step's `payload` is a
+    /// [`SqlStagePayload`](super::SqlStagePayload) (a serialized DataFusion plan fragment, the
+    /// shuffle locations of its inputs, and the task limits); the task's `data` is the stage
+    /// task index as eight little-endian bytes. A non-final stage stores its output buckets
+    /// in the worker's shuffle store and answers with the shuffle-server URI, like
+    /// `ShuffleMap`; the final stage answers with Arrow IPC frames of its rows.
+    ///
+    /// The handler is a registered task under [`SQL_STAGE_KEY`](super::SQL_STAGE_KEY)
+    /// (registered by `atomic-sql`), so the registry fingerprint covers it.
+    SqlStage,
     /// Kafka Direct source op (requires `kafka` feature). The worker `assign`+`seek`s to
     /// the given offset range and polls until `end_offset`, returning the messages as
     /// `rkyv`-encoded `Vec<String>`. `data` in the TaskEnvelope is ignored; all config
@@ -241,6 +278,7 @@ crate::cfg_kafka! {
         /// Exclusive end offset — stop before consuming this offset.
         pub end_offset: i64,
         /// Upper bound on messages consumed regardless of offset gap.
+        #[rkyv(with = WireUsize)]
         pub max_records: usize,
     }
 }
@@ -280,6 +318,110 @@ pub struct ShuffleMapPayload {
     pub partitioner_spec: PartitionerSchema,
 }
 
+/// What a [`EngineAction::ShuffleReduce`] step does with the rows it fetched.
+///
+/// The task's output is encoded rows whose type follows from the kind and from the registered
+/// handler: `Merge` yields `(K, V)`, `Group` yields `(K, Vec<V>)`, `Passthrough` yields every
+/// fetched `(K, V)`, `Sort` yields `(K, V)` or `V` in key order, `Keys` yields the distinct
+/// `K`, and `Join` yields the rows of [`JoinKind`].
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum ReduceKind {
+    /// Merge the values of each key with the registered binary task `merge_task`.
+    /// `zero`, when set, is the rkyv-encoded value folded in front of every key's values.
+    Merge {
+        merge_task: String,
+        zero: Option<Vec<u8>>,
+    },
+    /// Gather the values of each key into a `Vec`.
+    Group,
+    /// Keep every fetched row. Used by `partition_by`, whose shuffle only moves rows.
+    Passthrough,
+    /// Sort the fetched rows by key; equal keys keep an unspecified relative order. With
+    /// `values_only` the keys are dropped from the output.
+    Sort { ascending: bool, values_only: bool },
+    /// One row per distinct key: the key alone.
+    Keys,
+    /// Combine two shuffles key by key. The step carries the left input in the payload's own
+    /// fields and the right input in [`ShuffleReducePayload::others`].
+    Join(JoinKind),
+}
+
+/// How a two-input reduce combines the values of one key from both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub enum JoinKind {
+    /// `(K, Vec<V>, Vec<W>)` for every key on either side.
+    CoGroup,
+    /// `(K, (V, W))` for every pair of values under a key present on both sides.
+    Inner,
+    /// `(K, (V, Option<W>))`: every left value, paired with each right value or `None`.
+    LeftOuter,
+    /// `(K, (Option<V>, W))`: every right value, paired with each left value or `None`.
+    RightOuter,
+    /// `(K, (Option<V>, Option<W>))` for every key on either side.
+    FullOuter,
+    /// `(K, V)`: the left rows whose key has no right row.
+    SubtractRows,
+    /// `K`: the key of each left row whose key has no right row. Set difference of elements
+    /// that keeps duplicates, so it matches filtering the left side by the right.
+    SubtractKeys,
+    /// `K`: the key of each left row whose key also occurs on the right.
+    IntersectKeys,
+}
+
+/// One shuffle a reduce task reads: its id, the number of reduce partitions the map side
+/// wrote, and where each map output lives.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ReduceInput {
+    #[rkyv(with = WireUsize)]
+    pub shuffle_id: usize,
+    /// Number of reduce partitions the map side wrote.
+    #[rkyv(with = WireUsize)]
+    pub num_reduce_partitions: usize,
+    /// Number of reduce tasks after adaptive coalescing, when it ran for this shuffle.
+    #[rkyv(with = Map<WireUsize>)]
+    pub coalesced_partitions: Option<usize>,
+    /// Shuffle-server URI of each map output, indexed by `map_id`; `None` is a lost output.
+    /// Empty means the executing process resolves the locations from its own tracker.
+    pub locations: Vec<Option<String>>,
+}
+
+/// Payload for one `EngineAction::ShuffleReduce` pipeline op.
+///
+/// One payload serves every reduce task of the stage; the task's `partition_id` picks the
+/// bucket. The `locations` of each input are the only fields the scheduler rewrites at
+/// dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct ShuffleReducePayload {
+    pub kind: ReduceKind,
+    /// Number of reduce partitions the map side wrote.
+    #[rkyv(with = WireUsize)]
+    pub num_reduce_partitions: usize,
+    /// Number of reduce tasks after adaptive coalescing, when it ran for this shuffle.
+    #[rkyv(with = Map<WireUsize>)]
+    pub coalesced_partitions: Option<usize>,
+    /// Shuffle-server URI of each map output, indexed by `map_id`; `None` is a lost output.
+    /// Empty means the executing process resolves the locations from its own tracker.
+    pub locations: Vec<Option<String>>,
+    /// The shuffles read besides the one named by the step. A join has one, its right side.
+    pub others: Vec<ReduceInput>,
+}
+
+impl ShuffleReducePayload {
+    /// The pipeline step that runs this reduce on a worker.
+    pub fn into_step(self, shuffle_id: usize, reduce_key: &str) -> crate::error::DataResult<Step> {
+        use super::WireEncode;
+        Ok(Step {
+            task_name: format!("shuffle-reduce-{shuffle_id}"),
+            kind: StepKind::Engine(EngineAction::ShuffleReduce {
+                shuffle_id,
+                reduce_key: reduce_key.to_string(),
+            }),
+            runtime: TaskRuntime::Native,
+            payload: self.encode_wire()?,
+        })
+    }
+}
+
 /// Per-shard input for a `MergeState` task (rkyv-encoded into task `data`).
 #[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StateMergePayload {
@@ -306,6 +448,48 @@ pub enum ResultStatus {
     /// The driver recovers by re-dispatching the full recompute pipeline for this
     /// partition and removing the stale `cache_locs` entry.
     CacheMiss,
+    /// A `ShuffleReduce` task could not read a map output (`error` holds a
+    /// [`FetchFailedInfo`] line). The scheduler reruns that map task, then the reduce task.
+    FetchFailed,
+}
+
+/// A map output a reduce task could not read.
+///
+/// Travels as one text line (`to_line`) in an error string, because the registered handler
+/// ABI returns `Result<_, String>`. [`find_in`](Self::find_in) recovers it from any message
+/// that embeds the line, however many layers of context were wrapped around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchFailedInfo {
+    pub shuffle_id: usize,
+    pub map_id: usize,
+    pub server_uri: String,
+}
+
+impl FetchFailedInfo {
+    const MARKER: &'static str = "atomic-fetch-failed";
+
+    pub fn to_line(&self) -> String {
+        format!(
+            "{} shuffle={} map={} uri={}",
+            Self::MARKER,
+            self.shuffle_id,
+            self.map_id,
+            self.server_uri
+        )
+    }
+
+    pub fn find_in(text: &str) -> Option<Self> {
+        let rest = &text[text.find(Self::MARKER)? + Self::MARKER.len()..];
+        let mut fields = rest.split_whitespace();
+        let shuffle_id = fields.next()?.strip_prefix("shuffle=")?.parse().ok()?;
+        let map_id = fields.next()?.strip_prefix("map=")?.parse().ok()?;
+        let server_uri = fields.next()?.strip_prefix("uri=")?.to_string();
+        Some(Self {
+            shuffle_id,
+            map_id,
+            server_uri,
+        })
+    }
 }
 
 /// The wire envelope sent from driver to worker for every distributed task.
@@ -317,11 +501,17 @@ pub enum ResultStatus {
 /// Workers execute `steps` in order, threading partition data through each step.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct TaskEnvelope {
+    #[rkyv(with = WireVersion)]
     pub version: u16,
+    #[rkyv(with = WireUsize)]
     pub run_id: usize,
+    #[rkyv(with = WireUsize)]
     pub stage_id: usize,
+    #[rkyv(with = WireUsize)]
     pub task_id: usize,
+    #[rkyv(with = WireUsize)]
     pub attempt_id: usize,
+    #[rkyv(with = WireUsize)]
     pub partition_id: usize,
     /// Correlates scheduler logs and worker logs.
     pub trace_id: String,
@@ -331,14 +521,17 @@ pub struct TaskEnvelope {
     pub data: Vec<u8>,
     /// Every broadcast id this task reads. Always the full set the task needs; the
     /// worker resolves each id from its process-global broadcast cache.
+    #[rkyv(with = Map<WireUsize>)]
     pub broadcast_ids: Vec<usize>,
     /// Broadcast payloads `(broadcast_id, rkyv-encoded value)` the **target worker does
     /// not yet hold**. A worker caches each broadcast by id for its process lifetime, so
     /// the driver sends the bytes only on the first task that reaches a given worker;
     /// later tasks carry just `broadcast_ids` and the worker reads from cache.
+    #[rkyv(with = Map<Pair<WireUsize, Identity>>)]
     pub broadcast_values: Vec<(usize, Vec<u8>)>,
     /// When `Some(rdd_id)`, the worker loads this partition's input from its local
     /// cache instead of `data` — a locality-scheduled read of a previously-cached partition.
+    #[rkyv(with = Map<WireUsize>)]
     pub cache_source: Option<usize>,
 }
 
@@ -355,7 +548,7 @@ impl TaskEnvelope {
         data: Vec<u8>,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -411,11 +604,17 @@ impl TaskEnvelope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub struct TaskResultEnvelope {
+    #[rkyv(with = WireVersion)]
     pub version: u16,
+    #[rkyv(with = WireUsize)]
     pub run_id: usize,
+    #[rkyv(with = WireUsize)]
     pub stage_id: usize,
+    #[rkyv(with = WireUsize)]
     pub task_id: usize,
+    #[rkyv(with = WireUsize)]
     pub attempt_id: usize,
+    #[rkyv(with = WireUsize)]
     pub partition_id: usize,
     pub status: ResultStatus,
     pub data: Vec<u8>,
@@ -424,8 +623,10 @@ pub struct TaskResultEnvelope {
     /// Set by the worker when the task contained a `ShuffleMap` action op.
     pub shuffle_server_uri: Option<String>,
     /// Accumulator deltas collected during task execution: `(accumulator_id, rkyv-encoded delta)`.
+    #[rkyv(with = Map<Pair<WireUsize, Identity>>)]
     pub accumulator_deltas: Vec<(usize, Vec<u8>)>,
     /// Partitions this task cached on its worker: `(rdd_id, partition_id)` pairs.
+    #[rkyv(with = Map<Pair<WireUsize, WireUsize>>)]
     pub cached_partitions: Vec<(usize, usize)>,
     /// State shards merged on this worker: the `state_id` values from any `MergeState` steps.
     /// The driver uses these to update `state_locs` for autoscaling-robust shard affinity.
@@ -445,7 +646,7 @@ impl TaskResultEnvelope {
         shuffle_server_uri: Option<String>,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -475,7 +676,7 @@ impl TaskResultEnvelope {
         shuffle_server_uri: Option<String>,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -502,7 +703,7 @@ impl TaskResultEnvelope {
         error: String,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -531,7 +732,7 @@ impl TaskResultEnvelope {
         rdd_id: usize,
     ) -> Self {
         Self {
-            version: WIRE_SCHEMA_V1,
+            version: WIRE_SCHEMA_VERSION,
             run_id,
             stage_id,
             task_id,
@@ -542,6 +743,35 @@ impl TaskResultEnvelope {
             error: Some(format!(
                 "cache evicted: rdd {rdd_id} partition {partition_id}"
             )),
+            worker_id,
+            shuffle_server_uri: None,
+            accumulator_deltas: vec![],
+            cached_partitions: vec![],
+            held_state_ids: vec![],
+        }
+    }
+
+    /// A reduce task could not read a map output: the scheduler reruns the lost map task
+    /// and then this task.
+    pub fn fetch_failed(
+        run_id: usize,
+        stage_id: usize,
+        task_id: usize,
+        attempt_id: usize,
+        partition_id: usize,
+        worker_id: String,
+        info: &FetchFailedInfo,
+    ) -> Self {
+        Self {
+            version: WIRE_SCHEMA_VERSION,
+            run_id,
+            stage_id,
+            task_id,
+            attempt_id,
+            partition_id,
+            status: ResultStatus::FetchFailed,
+            data: Vec::new(),
+            error: Some(info.to_line()),
             worker_id,
             shuffle_server_uri: None,
             accumulator_deltas: vec![],

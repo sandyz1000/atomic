@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 mod common;
 use common::{col_as_string, make_employees_batch, make_kv_batch, make_salaries_batch, total_rows};
 

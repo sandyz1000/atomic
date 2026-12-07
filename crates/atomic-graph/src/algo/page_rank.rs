@@ -10,21 +10,15 @@ use std::collections::HashMap;
 
 use atomic_compute::task;
 
+use crate::error::GraphResult;
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::pregel;
 use crate::topology::{Edge, EdgeTriplet, VertexId, VertexMap};
+use atomic_data::distributed::WireSerde;
 
 /// Per-vertex PageRank state: the current `rank`, plus the precomputed `base`
 /// (`reset/n`) and `damping` (`1 - reset`) constants.
-#[derive(
-    Clone,
-    Debug,
-    PartialEq,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
-)]
+#[derive(Clone, Debug, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct PrVertex {
     pub rank: f64,
     pub base: f64,
@@ -68,7 +62,11 @@ fn deg_add(a: i64, b: i64) -> i64 {
 /// Edge attributes on the input are ignored; only topology matters. Returns a
 /// [`VertexMap`] of vertex id to PageRank score. `reset_prob` is the teleportation
 /// probability (a common default is `0.15`).
-pub fn run<VD, ED>(graph: &Graph<VD, ED>, num_iter: usize, reset_prob: f64) -> VertexMap<f64>
+pub fn run<VD, ED>(
+    graph: &Graph<VD, ED>,
+    num_iter: usize,
+    reset_prob: f64,
+) -> GraphResult<VertexMap<f64>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -86,17 +84,17 @@ pub fn run_until_convergence<VD, ED>(
     tol: f64,
     reset_prob: f64,
     max_iterations: usize,
-) -> VertexMap<f64>
+) -> GraphResult<VertexMap<f64>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
 {
-    let n = graph.num_vertices();
+    let n = graph.num_vertices()?;
     if n == 0 {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let nf = n as f64;
-    let (verts, edges) = prepare_weighted_graph(graph, nf, reset_prob, None);
+    let (verts, edges) = prepare_weighted_graph(graph, nf, reset_prob, None)?;
     let wg = Graph::from_vertices_edges(graph.context().clone(), verts, edges);
 
     let converged = |before: &[(VertexId, PrVertex)], after: &[(VertexId, PrVertex)]| {
@@ -116,12 +114,12 @@ where
         PrMerge,
         PrVprog,
         &converged,
-    );
-    result
-        .collect_vertices()
+    )?;
+    Ok(result
+        .collect_vertices()?
         .into_iter()
         .map(|(vid, pv)| (vid, pv.rank))
-        .collect()
+        .collect())
 }
 
 /// Compute personalized PageRank biased toward `sources`.
@@ -133,7 +131,7 @@ pub fn run_personalized<VD, ED>(
     sources: &[VertexId],
     num_iter: usize,
     reset_prob: f64,
-) -> VertexMap<f64>
+) -> GraphResult<VertexMap<f64>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -141,6 +139,9 @@ where
     let source_set: std::collections::HashSet<VertexId> = sources.iter().copied().collect();
     run_inner(graph, num_iter, reset_prob, Some(&source_set))
 }
+
+/// Weighted vertices and edges PageRank iterates over.
+type WeightedGraph = (Vec<(VertexId, PrVertex)>, Vec<Edge<f64>>);
 
 /// Build the weighted vertex and edge vectors PageRank iterates over: each vertex carries
 /// the precomputed `base`/`damping` constants, each edge the weight `1 / out_degree(src)`.
@@ -151,7 +152,7 @@ fn prepare_weighted_graph<VD, ED>(
     nf: f64,
     reset_prob: f64,
     sources: Option<&std::collections::HashSet<VertexId>>,
-) -> (Vec<(VertexId, PrVertex)>, Vec<Edge<f64>>)
+) -> GraphResult<WeightedGraph>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -162,8 +163,7 @@ where
         .clone()
         .map_partitions_to_pair(|_idx, iter| Box::new(iter.map(|e| (e.src, 1i64))))
         .reduce_by_key_task(DegAdd)
-        .collect()
-        .unwrap_or_default()
+        .collect()?
         .into_iter()
         .collect();
 
@@ -171,7 +171,7 @@ where
 
     // Weighted vertices.
     let verts: Vec<(VertexId, PrVertex)> = graph
-        .collect_vertices()
+        .collect_vertices()?
         .into_iter()
         .map(|(vid, _)| {
             let base = if let Some(srcs) = sources {
@@ -196,7 +196,7 @@ where
 
     // Weighted edges: attr = 1 / out_degree(src).
     let edges: Vec<Edge<f64>> = graph
-        .collect_edges()
+        .collect_edges()?
         .into_iter()
         .map(|e| {
             let deg = (*out_deg.get(&e.src).unwrap_or(&1)).max(1) as f64;
@@ -208,7 +208,7 @@ where
         })
         .collect();
 
-    (verts, edges)
+    Ok((verts, edges))
 }
 
 /// Shared PageRank inner loop for the fixed-iteration entry points.
@@ -217,23 +217,25 @@ fn run_inner<VD, ED>(
     num_iter: usize,
     reset_prob: f64,
     sources: Option<&std::collections::HashSet<VertexId>>,
-) -> VertexMap<f64>
+) -> GraphResult<VertexMap<f64>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
 {
-    let n = graph.num_vertices();
+    let n = graph.num_vertices()?;
     if n == 0 {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let nf = n as f64;
-    let (verts, edges) = prepare_weighted_graph(graph, nf, reset_prob, sources);
+    let (verts, edges) = prepare_weighted_graph(graph, nf, reset_prob, sources)?;
     let wg = Graph::from_vertices_edges(graph.context().clone(), verts, edges);
-    pregel::run::<PrVertex, f64, f64, _, _, _>(&wg, num_iter, PrSend, PrMerge, PrVprog)
-        .collect_vertices()
-        .into_iter()
-        .map(|(vid, pv)| (vid, pv.rank))
-        .collect()
+    Ok(
+        pregel::run::<PrVertex, f64, f64, _, _, _>(&wg, num_iter, PrSend, PrMerge, PrVprog)?
+            .collect_vertices()?
+            .into_iter()
+            .map(|(vid, pv)| (vid, pv.rank))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -254,7 +256,7 @@ mod tests {
     #[test]
     fn hub_highest_rank() {
         let ctx = Context::local().unwrap();
-        let ranks = run(&star_graph(ctx), 10, 0.15);
+        let ranks = run(&star_graph(ctx), 10, 0.15).unwrap();
         let hub = ranks[&0];
         for (&vid, &r) in &ranks {
             if vid != 0 {
@@ -267,7 +269,7 @@ mod tests {
     fn empty_graph_ranks() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_vertices_edges(ctx, vec![], vec![]);
-        let ranks = run(&g, 10, 0.15);
+        let ranks = run(&g, 10, 0.15).unwrap();
         assert!(ranks.is_empty());
     }
 
@@ -275,15 +277,15 @@ mod tests {
     fn cycle_equal_ranks() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 0)], ());
-        let ranks = run(&g, 20, 0.15);
+        let ranks = run(&g, 20, 0.15).unwrap();
         assert!((ranks[&0] - ranks[&1]).abs() < 0.01);
     }
 
     #[test]
     fn test_convergence_matches() {
         let ctx = Context::local().unwrap();
-        let fixed = run(&star_graph(ctx.clone()), 30, 0.15);
-        let converged = run_until_convergence(&star_graph(ctx), 1e-6, 0.15, 30);
+        let fixed = run(&star_graph(ctx.clone()), 30, 0.15).unwrap();
+        let converged = run_until_convergence(&star_graph(ctx), 1e-6, 0.15, 30).unwrap();
         for (vid, r) in &fixed {
             assert!((converged[vid] - r).abs() < 1e-3, "vertex {vid} diverged");
         }
@@ -305,7 +307,7 @@ mod tests {
             ],
             (),
         );
-        let ranks = run_personalized(&g, &[0], 30, 0.15);
+        let ranks = run_personalized(&g, &[0], 30, 0.15).unwrap();
         assert!(ranks[&0] > ranks[&1], "source should outrank non-source");
         assert!(ranks[&0] > ranks[&2], "source should outrank non-source");
     }

@@ -1,5 +1,7 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Distributed sort via `sort_by_key` (sample-based range partitioning) —
-/// benchmark counterpart to `benchmarks/spark/sort_benchmark.py`'s `sortByKey`.
+/// benchmark counterpart to the sort comparison script in `benchmarks/`.
 ///
 /// Generates pseudo-random `(key, value)` pairs with a deterministic xorshift
 /// PRNG, sorts by key, and verifies the result is globally ordered.

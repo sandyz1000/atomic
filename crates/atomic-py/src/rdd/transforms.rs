@@ -1,3 +1,4 @@
+use crate::scalars::IntoPyInfallible;
 use std::sync::Arc;
 
 use atomic_data::distributed::TaskAction;
@@ -39,8 +40,11 @@ impl PyRdd {
                     Arc::clone(&self.context),
                 ))
             }
+            // Distributed: the pipeline is staged and the driver holds no elements, so an
+            // in-process fallback would silently return an empty RDD. Surface the error.
+            Err(e) if self.context.is_distributed() => Err(e),
             Err(_) => {
-                // Closure captures unpicklable values (e.g. BroadcastVar);
+                // Local mode: closure captures unpicklable values (e.g. BroadcastVar);
                 // fall back to direct in-process call.
                 let elements = self
                     .elements
@@ -83,6 +87,7 @@ impl PyRdd {
                     Arc::clone(&self.context),
                 ))
             }
+            Err(e) if self.context.is_distributed() => Err(e),
             Err(_) => {
                 let elements = self
                     .elements
@@ -132,6 +137,7 @@ impl PyRdd {
                     Arc::clone(&self.context),
                 ))
             }
+            Err(e) if self.context.is_distributed() => Err(e),
             Err(_) => {
                 let mut elements = Vec::new();
                 for item in &self.elements {
@@ -479,7 +485,7 @@ impl PyRdd {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let idx = i.into_pyobject(py).unwrap().into_any().unbind();
+                let idx = i.into_py_infallible(py);
                 PyTuple::new(py, [e.bind(py).clone(), idx.bind(py).clone()])
                     .map(|t| t.into_any().unbind())
                     .unwrap_or_else(|_| py.None())
@@ -498,7 +504,7 @@ impl PyRdd {
         for (part_idx, (start, end)) in super::slice_positions(total, np).enumerate() {
             for (i, elem) in self.elements[start..end].iter().enumerate() {
                 let id = (part_idx + i * np) as u64;
-                let id_obj = id.into_pyobject(py).unwrap().into_any().unbind();
+                let id_obj = id.into_py_infallible(py);
                 let pair = PyTuple::new(py, [elem.bind(py).clone(), id_obj.bind(py).clone()])
                     .map(|t| t.into_any().unbind())
                     .unwrap_or_else(|_| py.None());

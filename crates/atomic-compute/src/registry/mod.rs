@@ -16,7 +16,9 @@
 //! other subsystem's registry end to end.
 
 pub mod combine;
+pub mod join;
 pub mod partitioner;
+pub mod reduce;
 pub mod shuffle;
 pub mod state_merge;
 
@@ -24,8 +26,15 @@ pub use combine::{
     COMBINE_KEY_REGISTRY, CombineKeyEntry, combine_handler, combine_handler_registered,
     combine_lift_handler,
 };
+pub use join::{JOIN_KEY_REGISTRY, JoinKeyEntry, join_handler_registered, reduce_join_handler};
 pub use partitioner::{
     PARTITIONER_REGISTRY, PartitionerEntry, PartitionerFactoryFn, lookup_partitioner,
+};
+pub use reduce::{
+    COUNT_KEYS_SUFFIX, GROUP_SUFFIX, KEY_UNIT_SUFFIX, KEYS_SUFFIX, MERGE_SUFFIX,
+    PASSTHROUGH_SUFFIX, SAMPLE_SUFFIX, SORT_SUFFIX, ShuffleReduceCtx, count_keys_handler,
+    key_unit_handler, reduce_group_handler, reduce_keys_handler, reduce_merge_handler,
+    reduce_passthrough_handler, reduce_sort_handler, sort_sample_handler,
 };
 pub use shuffle::{
     HashShuffleWriter, SHUFFLE_KEY_REGISTRY, ShuffleKeyEntry, ShuffleWriteCtx, SortShuffleWriter,
@@ -78,25 +87,68 @@ impl TaskEntry {
 
 inventory::collect!(TaskEntry);
 
+/// FNV-1a 64-bit offset basis and prime, shared by the registry fingerprint and
+/// [`effective_body_hash`].
+const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
+const FNV_PRIME: u64 = 1_099_511_628_211;
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// The hash an entry contributes to [`REGISTRY_FINGERPRINT`].
+///
+/// `#[task]`/`task_fn!` carry a compile-time hash of their signature and body. Entries
+/// registered by hand (`register_*!`, builtins) have no body to hash and set `body_hash` to
+/// 0; for those the hash is derived from this crate's version and the op name, so two
+/// binaries built from different releases disagree on the fingerprint even when a worker's
+/// builtin set looks identical. Never 0.
+pub fn effective_body_hash(entry: &TaskEntry) -> u64 {
+    if entry.body_hash != 0 {
+        return entry.body_hash;
+    }
+    let hash = fnv1a_update(FNV_OFFSET, env!("CARGO_PKG_VERSION").as_bytes());
+    let hash = fnv1a_update(hash, b":");
+    // Hand-registered ops are rare enough that a zero hash is not worth special-casing.
+    fnv1a_update(hash, entry.task_name.as_bytes()).max(1)
+}
+
+/// Whether two entries submitted under one `task_name` are the same op.
+///
+/// The same handler is always the same op. Different handlers are accepted only when both
+/// carry the same non-zero compile-time hash — identical `task_fn!` bodies in one module.
+/// A zero hash says nothing about the code, so two different hand-registered handlers under
+/// one name (for example two types that share a name in different modules) are a conflict.
+fn same_op(existing: &TaskEntry, entry: &TaskEntry) -> bool {
+    existing.handler as usize == entry.handler as usize
+        || (existing.body_hash != 0 && existing.body_hash == entry.body_hash)
+}
+
 /// Global compile-time task registry — built once at startup from all
 /// `inventory::submit!(TaskEntry { ... })` calls linked into the binary.
 ///
 /// Keyed by `task_name`. Workers call `TASK_REGISTRY.get(task_name)` to dispatch.
 ///
-/// Panics at startup if two entries share the same `task_name` AND point to different
-/// handler addresses (a sign of a copy-paste error in `#[task(name = "…")]`).
-/// Identical handlers for the same `task_name` are silently deduplicated — this is the
-/// expected case for two `task_fn!` closures with the same body in the same module.
+/// Panics at startup if two entries share the same `task_name` but are not the same op (see
+/// `same_op`): different handlers with different or unknown (zero) hashes. That is a
+/// copy-paste error in `#[task(name = "…")]` or a name collision between hand-registered
+/// ops, and running either would dispatch the wrong code. Identical handlers, and identical
+/// `task_fn!` closures in the same module, are deduplicated.
+#[expect(
+    clippy::panic,
+    reason = "a duplicate op name is a build defect: refuse to start rather than dispatch the wrong code"
+)]
 pub static TASK_REGISTRY: Lazy<HashMap<&'static str, &'static TaskEntry>> = Lazy::new(|| {
     let mut map: HashMap<&'static str, &'static TaskEntry> = HashMap::new();
     for entry in inventory::iter::<TaskEntry> {
         match map.get(entry.task_name) {
-            // Two entries for the same task_name: allow only if they carry the same
-            // body_hash (identical task_fn! bodies). A hash mismatch here means a
-            // copy-paste error in `#[task(name = "…")]`.
-            Some(existing) if existing.body_hash != entry.body_hash => {
+            Some(existing) if !same_op(existing, entry) => {
                 panic!(
-                    "Atomic task registry: duplicate task_name \"{}\" with different bodies.\n\
+                    "Atomic task registry: duplicate task_name \"{}\" with different handlers.\n\
                          Fix: give each task a unique name.",
                     entry.task_name
                 );
@@ -118,28 +170,28 @@ pub static TASK_REGISTRY: Lazy<HashMap<&'static str, &'static TaskEntry>> = Lazy
 /// The driver checks this against each worker's advertised fingerprint during
 /// registration. A mismatch means the binaries diverged — redeploy workers.
 pub static REGISTRY_FINGERPRINT: Lazy<u64> = Lazy::new(|| {
-    const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
-    const FNV_PRIME: u64 = 1_099_511_628_211;
-
-    let mut entries: Vec<(&str, u64)> = inventory::iter::<TaskEntry>
-        .into_iter()
-        .map(|e| (e.task_name, e.body_hash))
-        .collect();
-    // Sort for determinism — inventory iteration order is not guaranteed.
-    entries.sort_unstable_by_key(|(id, _)| *id);
-
-    entries.iter().fold(FNV_OFFSET, |mut h, (id, hash)| {
-        for b in id.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        for b in hash.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(FNV_PRIME);
-        }
-        h
-    })
+    fingerprint_of(
+        inventory::iter::<TaskEntry>
+            .into_iter()
+            .map(|e| (e.task_name, effective_body_hash(e))),
+    )
 });
+
+/// Fold `(task_name, hash)` pairs into a registry fingerprint, whatever order they arrive in.
+///
+/// [`REGISTRY_FINGERPRINT`] is this over every compiled-in entry. It is public so a test can
+/// state what a binary without some entries would advertise.
+pub fn fingerprint_of<'a>(entries: impl IntoIterator<Item = (&'a str, u64)>) -> u64 {
+    let mut entries: Vec<(&str, u64)> = entries.into_iter().collect();
+    // Sort for determinism — inventory iteration order is not guaranteed. Equal names sort
+    // by hash so identical `task_fn!` duplicates do not depend on link order either.
+    entries.sort_unstable();
+
+    entries.iter().fold(FNV_OFFSET, |h, (id, hash)| {
+        let h = fnv1a_update(h, id.as_bytes());
+        fnv1a_update(h, &hash.to_le_bytes())
+    })
+}
 
 /// Failure modes of [`invoke_str_task`], one variant per step of the dispatch.
 ///
@@ -225,6 +277,55 @@ mod tests {
         // Registry may be empty in unit tests (no #[task] functions in this crate),
         // but it must be constructible without panicking.
         let _ = &*TASK_REGISTRY;
+    }
+
+    #[test]
+    fn test_effective_hash_nonzero() {
+        fn handler(_: &TaskAction, _: &[u8], _: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(vec![])
+        }
+        let hand = TaskEntry {
+            task_name: "demo::hand_registered",
+            body_hash: 0,
+            handler,
+        };
+        let other = TaskEntry {
+            task_name: "demo::other",
+            body_hash: 0,
+            handler,
+        };
+        let compiled = TaskEntry {
+            task_name: "demo::compiled",
+            body_hash: 77,
+            handler,
+        };
+        assert_ne!(effective_body_hash(&hand), 0);
+        assert_eq!(effective_body_hash(&hand), effective_body_hash(&hand));
+        assert_ne!(effective_body_hash(&hand), effective_body_hash(&other));
+        assert_eq!(effective_body_hash(&compiled), 77);
+    }
+
+    #[test]
+    fn test_same_op_rules() {
+        fn first(_: &TaskAction, _: &[u8], _: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(vec![1])
+        }
+        fn second(_: &TaskAction, _: &[u8], _: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(vec![2])
+        }
+        let entry = |hash, handler| TaskEntry {
+            task_name: "demo::op",
+            body_hash: hash,
+            handler,
+        };
+        // Same handler is the same op, even with no hash.
+        assert!(same_op(&entry(0, first), &entry(0, first)));
+        // Different handlers with no hash cannot be told apart from a name collision.
+        assert!(!same_op(&entry(0, first), &entry(0, second)));
+        // Different handlers with different compiled hashes are different code.
+        assert!(!same_op(&entry(1, first), &entry(2, second)));
+        // Identical compiled bodies are accepted.
+        assert!(same_op(&entry(5, first), &entry(5, second)));
     }
 
     #[test]

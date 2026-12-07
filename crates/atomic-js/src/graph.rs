@@ -4,6 +4,7 @@ use atomic_graph::{
         connected_component, label_propagation, page_rank, shortest_path,
         strongly_connected_component, triangle_count,
     },
+    error::GraphError,
     graph::Graph,
     topology::Edge,
 };
@@ -27,6 +28,29 @@ type TripletMapFn<'a> = Function<'a, FnArgs<(f64, f64, f64, f64, f64)>, f64>;
 pub struct JsGraph {
     ctx: Arc<Context>,
     inner: Graph<f64, f64>,
+}
+
+/// Map a failed graph job to a JS `Error`.
+fn graph_err(e: GraphError) -> napi::Error {
+    napi::Error::from_reason(e.to_string())
+}
+
+impl JsGraph {
+    fn verts(&self) -> Result<Vec<(VertexId, f64)>> {
+        self.inner.collect_vertices().map_err(graph_err)
+    }
+
+    fn edge_list(&self) -> Result<Vec<Edge<f64>>> {
+        self.inner.collect_edges().map_err(graph_err)
+    }
+
+    fn vertex_count(&self) -> Result<u64> {
+        self.inner.num_vertices().map_err(graph_err)
+    }
+
+    fn edge_count(&self) -> Result<u64> {
+        self.inner.num_edges().map_err(graph_err)
+    }
 }
 
 #[napi]
@@ -74,6 +98,13 @@ impl JsGraph {
             })
             .collect::<Result<_>>()?;
 
+        // Edges that reference an unknown vertex are dropped, as in the Python binding.
+        let known: HashSet<VertexId> = verts.iter().map(|(id, _)| *id).collect();
+        let edge_list: Vec<Edge<f64>> = edge_list
+            .into_iter()
+            .filter(|e| known.contains(&e.src) && known.contains(&e.dst))
+            .collect();
+
         let ctx = Context::local().map_err(|e| napi::Error::from_reason(e.to_string()))?;
         let inner = Graph::from_vertices_edges(ctx.clone(), verts, edge_list);
         Ok(Self { ctx, inner })
@@ -81,95 +112,106 @@ impl JsGraph {
 
     /// Return the number of vertices.
     #[napi]
-    pub fn num_vertices(&self) -> u32 {
-        self.inner.num_vertices() as u32
+    pub fn num_vertices(&self) -> Result<u32> {
+        Ok({ self.vertex_count()? as u32 })
     }
 
     /// Return the number of edges.
     #[napi]
-    pub fn num_edges(&self) -> u32 {
-        self.inner.num_edges() as u32
+    pub fn num_edges(&self) -> Result<u32> {
+        Ok({ self.edge_count()? as u32 })
     }
 
     /// Return all vertices as an array of `[vertexId, data]` pairs.
     #[napi(ts_return_type = "Array<[number, number]>")]
-    pub fn vertices(&self) -> serde_json::Value {
-        let arr: Vec<serde_json::Value> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(id, data)| serde_json::json!([id, data]))
-            .collect();
-        serde_json::Value::Array(arr)
+    pub fn vertices(&self) -> Result<serde_json::Value> {
+        Ok({
+            let arr: Vec<serde_json::Value> = self
+                .verts()?
+                .into_iter()
+                .map(|(id, data)| serde_json::json!([id, data]))
+                .collect();
+            serde_json::Value::Array(arr)
+        })
     }
 
     /// Return all edges as an array of `[srcId, dstId, weight]` triples.
     #[napi(ts_return_type = "Array<[number, number, number]>")]
-    pub fn edges(&self) -> serde_json::Value {
-        let arr: Vec<serde_json::Value> = self
-            .inner
-            .collect_edges()
-            .into_iter()
-            .map(|e| serde_json::json!([e.src, e.dst, e.attr]))
-            .collect();
-        serde_json::Value::Array(arr)
+    pub fn edges(&self) -> Result<serde_json::Value> {
+        Ok({
+            let arr: Vec<serde_json::Value> = self
+                .edge_list()?
+                .into_iter()
+                .map(|e| serde_json::json!([e.src, e.dst, e.attr]))
+                .collect();
+            serde_json::Value::Array(arr)
+        })
     }
 
     /// Run PageRank. Returns Record<string, number> (keys are vertex ID strings).
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn page_rank(&self, num_iter: u32, reset_prob: f64) -> serde_json::Value {
-        let result = page_rank::run(&self.inner, num_iter as usize, reset_prob);
-        i64map_f64_to_json(result)
+    pub fn page_rank(&self, num_iter: u32, reset_prob: f64) -> Result<serde_json::Value> {
+        Ok({
+            let result =
+                page_rank::run(&self.inner, num_iter as usize, reset_prob).map_err(graph_err)?;
+            i64map_f64_to_json(result)
+        })
     }
 
     /// Connected components (weakly). Returns Record<string, number>.
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn connected_components(&self) -> serde_json::Value {
-        let result = connected_component::run(&self.inner, usize::MAX);
-        i64_map_to_json(result)
+    pub fn connected_components(&self) -> Result<serde_json::Value> {
+        Ok({
+            let result = connected_component::run(&self.inner, usize::MAX).map_err(graph_err)?;
+            i64_map_to_json(result)
+        })
     }
 
     /// Strongly connected components (Tarjan's). Returns Record<string, number>.
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn strongly_connected_components(&self) -> serde_json::Value {
-        let result = strongly_connected_component::run(&self.inner, 0);
-        i64_map_to_json(result)
+    pub fn strongly_connected_components(&self) -> Result<serde_json::Value> {
+        Ok({
+            let result = strongly_connected_component::run(&self.inner, 0).map_err(graph_err)?;
+            i64_map_to_json(result)
+        })
     }
 
     /// Label propagation community detection. Returns Record<string, number>.
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn label_propagation(&self, max_iter: u32) -> serde_json::Value {
-        let result = label_propagation::run(&self.inner, max_iter as usize);
-        i64_map_to_json(result)
+    pub fn label_propagation(&self, max_iter: u32) -> Result<serde_json::Value> {
+        Ok({
+            let result =
+                label_propagation::run(&self.inner, max_iter as usize).map_err(graph_err)?;
+            i64_map_to_json(result)
+        })
     }
 
     /// Triangle count per vertex. Returns Record<string, number>.
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn triangle_count(&self) -> serde_json::Value {
-        let result = triangle_count::run(&self.inner);
-        // result is HashMap<VertexId, usize>
-        let m: serde_json::Map<String, serde_json::Value> = result
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), serde_json::Value::Number(v.into())))
-            .collect();
-        serde_json::Value::Object(m)
+    pub fn triangle_count(&self) -> Result<serde_json::Value> {
+        Ok({
+            let result = triangle_count::run(&self.inner).map_err(graph_err)?;
+            // result is HashMap<VertexId, usize>
+            let m: serde_json::Map<String, serde_json::Value> = result
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), serde_json::Value::Number(v.into())))
+                .collect();
+            serde_json::Value::Object(m)
+        })
     }
 
-    /// Shortest path distances from landmarks.
+    /// Shortest path distances from every vertex to the landmarks, following edges in their
+    /// direction. Landmarks a vertex cannot reach are absent from its entry.
     /// Returns Record<string, Record<string, number>>.
     #[napi(ts_return_type = "Record<string, Record<string, number>>")]
     pub fn shortest_path(&self, landmarks: Vec<i64>) -> Result<serde_json::Value> {
         // shortest_path::run requires Graph<(), f64>; build one from our f64/f64 graph.
-        let verts: Vec<(VertexId, ())> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(id, _)| (id, ()))
-            .collect();
-        let edges: Vec<Edge<f64>> = self.inner.collect_edges();
+        let verts: Vec<(VertexId, ())> =
+            self.verts()?.into_iter().map(|(id, _)| (id, ())).collect();
+        let edges: Vec<Edge<f64>> = self.edge_list()?;
         let unit_graph: Graph<(), f64> = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
 
-        let result = shortest_path::run(&unit_graph, &landmarks);
+        let result = shortest_path::run(&unit_graph, &landmarks).map_err(graph_err)?;
 
         let outer: serde_json::Map<String, serde_json::Value> = result
             .into_iter()
@@ -231,8 +273,8 @@ impl JsGraph {
         // Run the Pregel loop on the driver so JS functions stay on the current
         // thread and no Send/Sync bounds are needed. Python/JS closures cannot be
         // compiled into engine tasks, so custom Pregel materializes the graph.
-        let vertices = self.inner.collect_vertices();
-        let edges = self.inner.collect_edges();
+        let vertices = self.verts()?;
+        let edges = self.edge_list()?;
 
         // Superstep 0: apply vprog with initial_msg to every vertex.
         let mut vdata: HashMap<VertexId, f64> = vertices
@@ -297,29 +339,28 @@ impl JsGraph {
 
     /// Randomly chosen vertex id, or `null` if the graph is empty.
     #[napi]
-    pub fn pick_random_vertex(&self) -> Option<i64> {
-        self.inner.pick_random_vertex()
+    pub fn pick_random_vertex(&self) -> Result<Option<i64>> {
+        Ok({ self.inner.pick_random_vertex().map_err(graph_err)? })
     }
 
     /// Edge attribute for `(src, dst)` if the edge exists.
     #[napi]
-    pub fn find(&self, src: i64, dst: i64) -> Option<f64> {
-        self.inner.find(src, dst)
+    pub fn find(&self, src: i64, dst: i64) -> Result<Option<f64>> {
+        Ok({ self.inner.find(src, dst).map_err(graph_err)? })
     }
 
     /// Map vertex attributes: `f(vertexId, currentAttr) => newAttr`.
     #[napi]
     pub fn map_vertices(&self, f: Function<FnArgs<(f64, f64)>, f64>) -> Result<JsGraph> {
         let verts: Vec<(VertexId, f64)> = self
-            .inner
-            .collect_vertices()
+            .verts()?
             .into_iter()
             .map(|(vid, vd)| {
                 let new_vd = f.call(FnArgs::from((vid as f64, vd)))?;
                 Ok((vid, new_vd))
             })
             .collect::<Result<_>>()?;
-        let edges = self.inner.collect_edges();
+        let edges = self.edge_list()?;
         let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
         Ok(JsGraph {
             ctx: self.ctx.clone(),
@@ -330,10 +371,9 @@ impl JsGraph {
     /// Map edge attributes: `f(srcId, dstId, currentAttr) => newAttr`.
     #[napi]
     pub fn map_edges(&self, f: Function<FnArgs<(f64, f64, f64)>, f64>) -> Result<JsGraph> {
-        let verts = self.inner.collect_vertices();
+        let verts = self.verts()?;
         let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
+            .edge_list()?
             .into_iter()
             .map(|e| {
                 let new_attr = f.call(FnArgs::from((e.src as f64, e.dst as f64, e.attr)))?;
@@ -361,14 +401,14 @@ impl JsGraph {
     ) -> Result<JsGraph> {
         let mut kept_verts: Vec<(VertexId, f64)> = Vec::new();
         let mut live: HashSet<VertexId> = HashSet::new();
-        for (vid, vd) in self.inner.collect_vertices() {
+        for (vid, vd) in self.verts()? {
             if vpred.call(FnArgs::from((vid as f64, vd)))? {
                 kept_verts.push((vid, vd));
                 live.insert(vid);
             }
         }
         let mut kept_edges: Vec<Edge<f64>> = Vec::new();
-        for e in self.inner.collect_edges() {
+        for e in self.edge_list()? {
             if live.contains(&e.src)
                 && live.contains(&e.dst)
                 && epred.call(FnArgs::from((e.src as f64, e.dst as f64, e.attr)))?
@@ -386,47 +426,40 @@ impl JsGraph {
     /// Restrict this graph to the vertices and edges present in `other` (attributes kept from
     /// self). A vertex survives if its id is in `other`; an edge survives if its `(src, dst)` is.
     #[napi]
-    pub fn mask(&self, other: &JsGraph) -> JsGraph {
-        let other_v: HashSet<VertexId> = other
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(v, _)| v)
-            .collect();
-        let other_e: HashSet<(VertexId, VertexId)> = other
-            .inner
-            .collect_edges()
-            .into_iter()
-            .map(|e| (e.src, e.dst))
-            .collect();
-        let verts: Vec<(VertexId, f64)> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .filter(|(v, _)| other_v.contains(v))
-            .collect();
-        let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
-            .into_iter()
-            .filter(|e| other_e.contains(&(e.src, e.dst)))
-            .collect();
-        let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
-        JsGraph {
-            ctx: self.ctx.clone(),
-            inner,
-        }
+    pub fn mask(&self, other: &JsGraph) -> Result<JsGraph> {
+        Ok({
+            let other_v: HashSet<VertexId> = other.verts()?.into_iter().map(|(v, _)| v).collect();
+            let other_e: HashSet<(VertexId, VertexId)> = other
+                .edge_list()?
+                .into_iter()
+                .map(|e| (e.src, e.dst))
+                .collect();
+            let verts: Vec<(VertexId, f64)> = self
+                .verts()?
+                .into_iter()
+                .filter(|(v, _)| other_v.contains(v))
+                .collect();
+            let edges: Vec<Edge<f64>> = self
+                .edge_list()?
+                .into_iter()
+                .filter(|e| other_e.contains(&(e.src, e.dst)))
+                .collect();
+            let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
+            JsGraph {
+                ctx: self.ctx.clone(),
+                inner,
+            }
+        })
     }
 
     /// Map each edge's attribute using the full triplet:
     /// `f(srcId, srcAttr, dstId, dstAttr, edgeAttr) => newAttr`.
     #[napi]
     pub fn map_triplets(&self, f: TripletMapFn) -> Result<JsGraph> {
-        let vattr: HashMap<VertexId, f64> = self.inner.collect_vertices().into_iter().collect();
-        let verts = self.inner.collect_vertices();
+        let vattr: HashMap<VertexId, f64> = self.verts()?.into_iter().collect();
+        let verts = self.verts()?;
         let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
+            .edge_list()?
             .into_iter()
             .map(|e| {
                 let sv = vattr.get(&e.src).copied().unwrap_or(0.0);
@@ -450,10 +483,10 @@ impl JsGraph {
     /// Merge parallel edges (same `(src, dst)`) with `f(attr1, attr2) => attr`.
     #[napi]
     pub fn group_edges(&self, f: Function<FnArgs<(f64, f64)>, f64>) -> Result<JsGraph> {
-        let verts = self.inner.collect_vertices();
+        let verts = self.verts()?;
         let mut merged: HashMap<(VertexId, VertexId), f64> = HashMap::new();
         let mut order: Vec<(VertexId, VertexId)> = Vec::new();
-        for e in self.inner.collect_edges() {
+        for e in self.edge_list()? {
             match merged.get(&(e.src, e.dst)) {
                 Some(acc) => {
                     let m = f.call(FnArgs::from((*acc, e.attr)))?;
@@ -491,15 +524,14 @@ impl JsGraph {
         let map: HashMap<VertexId, f64> =
             table.into_iter().map(|(vid, v)| (vid as i64, v)).collect();
         let verts: Vec<(VertexId, f64)> = self
-            .inner
-            .collect_vertices()
+            .verts()?
             .into_iter()
             .map(|(vid, vd)| {
                 let new_vd = f.call(FnArgs::from((vid as f64, vd, map.get(&vid).copied())))?;
                 Ok((vid, new_vd))
             })
             .collect::<Result<_>>()?;
-        let edges = self.inner.collect_edges();
+        let edges = self.edge_list()?;
         let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
         Ok(JsGraph {
             ctx: self.ctx.clone(),
@@ -518,8 +550,7 @@ impl JsGraph {
         let map: HashMap<VertexId, f64> =
             table.into_iter().map(|(vid, v)| (vid as i64, v)).collect();
         let verts: Vec<(VertexId, f64)> = self
-            .inner
-            .collect_vertices()
+            .verts()?
             .into_iter()
             .map(|(vid, vd)| match map.get(&vid) {
                 Some(v) => {
@@ -529,7 +560,7 @@ impl JsGraph {
                 None => Ok((vid, vd)),
             })
             .collect::<Result<_>>()?;
-        let edges = self.inner.collect_edges();
+        let edges = self.edge_list()?;
         let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
         Ok(JsGraph {
             ctx: self.ctx.clone(),
@@ -539,131 +570,142 @@ impl JsGraph {
 
     /// Return a new graph with all edges reversed.
     #[napi]
-    pub fn reverse(&self) -> JsGraph {
-        let verts = self.inner.collect_vertices();
-        let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
-            .into_iter()
-            .map(|e| Edge {
-                src: e.dst,
-                dst: e.src,
-                attr: e.attr,
-            })
-            .collect();
-        let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
-        JsGraph {
-            ctx: self.ctx.clone(),
-            inner,
-        }
+    pub fn reverse(&self) -> Result<JsGraph> {
+        Ok({
+            let verts = self.verts()?;
+            let edges: Vec<Edge<f64>> = self
+                .edge_list()?
+                .into_iter()
+                .map(|e| Edge {
+                    src: e.dst,
+                    dst: e.src,
+                    attr: e.attr,
+                })
+                .collect();
+            let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
+            JsGraph {
+                ctx: self.ctx.clone(),
+                inner,
+            }
+        })
     }
 
     /// `(inDegree, outDegree)` per vertex as `Record<string, [number, number]>`.
     #[napi(ts_return_type = "Record<string, [number, number]>")]
-    pub fn degrees(&self) -> serde_json::Value {
-        let mut deg: HashMap<VertexId, (usize, usize)> = HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            deg.entry(vid).or_insert((0, 0));
-        }
-        for e in self.inner.collect_edges() {
-            deg.entry(e.src).or_insert((0, 0)).1 += 1;
-            deg.entry(e.dst).or_insert((0, 0)).0 += 1;
-        }
-        let m: serde_json::Map<String, serde_json::Value> = deg
-            .into_iter()
-            .map(|(k, (ir, out))| (k.to_string(), serde_json::json!([ir, out])))
-            .collect();
-        serde_json::Value::Object(m)
+    pub fn degrees(&self) -> Result<serde_json::Value> {
+        Ok({
+            let mut deg: HashMap<VertexId, (usize, usize)> = HashMap::new();
+            for (vid, _) in self.verts()? {
+                deg.entry(vid).or_insert((0, 0));
+            }
+            for e in self.edge_list()? {
+                deg.entry(e.src).or_insert((0, 0)).1 += 1;
+                deg.entry(e.dst).or_insert((0, 0)).0 += 1;
+            }
+            let m: serde_json::Map<String, serde_json::Value> = deg
+                .into_iter()
+                .map(|(k, (ir, out))| (k.to_string(), serde_json::json!([ir, out])))
+                .collect();
+            serde_json::Value::Object(m)
+        })
     }
 
     /// In-degree per vertex.
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn in_degrees(&self) -> serde_json::Value {
-        let mut deg: HashMap<VertexId, usize> = HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            deg.entry(vid).or_insert(0);
-        }
-        for e in self.inner.collect_edges() {
-            *deg.entry(e.dst).or_insert(0) += 1;
-        }
-        let m: serde_json::Map<String, serde_json::Value> = deg
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-            .collect();
-        serde_json::Value::Object(m)
+    pub fn in_degrees(&self) -> Result<serde_json::Value> {
+        Ok({
+            let mut deg: HashMap<VertexId, usize> = HashMap::new();
+            for (vid, _) in self.verts()? {
+                deg.entry(vid).or_insert(0);
+            }
+            for e in self.edge_list()? {
+                *deg.entry(e.dst).or_insert(0) += 1;
+            }
+            let m: serde_json::Map<String, serde_json::Value> = deg
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect();
+            serde_json::Value::Object(m)
+        })
     }
 
     /// Out-degree per vertex.
     #[napi(ts_return_type = "Record<string, number>")]
-    pub fn out_degrees(&self) -> serde_json::Value {
-        let mut deg: HashMap<VertexId, usize> = HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            deg.entry(vid).or_insert(0);
-        }
-        for e in self.inner.collect_edges() {
-            *deg.entry(e.src).or_insert(0) += 1;
-        }
-        let m: serde_json::Map<String, serde_json::Value> = deg
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-            .collect();
-        serde_json::Value::Object(m)
+    pub fn out_degrees(&self) -> Result<serde_json::Value> {
+        Ok({
+            let mut deg: HashMap<VertexId, usize> = HashMap::new();
+            for (vid, _) in self.verts()? {
+                deg.entry(vid).or_insert(0);
+            }
+            for e in self.edge_list()? {
+                *deg.entry(e.src).or_insert(0) += 1;
+            }
+            let m: serde_json::Map<String, serde_json::Value> = deg
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect();
+            serde_json::Value::Object(m)
+        })
     }
 
     /// Neighbor IDs per vertex. `direction` = "in", "out", or "either" (default).
     #[napi(ts_return_type = "Record<string, number[]>")]
-    pub fn collect_neighbor_ids(&self, direction: Option<String>) -> serde_json::Value {
-        let dir = direction.unwrap_or_else(|| "either".to_string());
-        let mut neigh: HashMap<VertexId, Vec<VertexId>> = HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            neigh.entry(vid).or_default();
-        }
-        for e in self.inner.collect_edges() {
-            match dir.as_str() {
-                "in" => neigh.entry(e.dst).or_default().push(e.src),
-                "out" => neigh.entry(e.src).or_default().push(e.dst),
-                _ => {
-                    neigh.entry(e.src).or_default().push(e.dst);
-                    neigh.entry(e.dst).or_default().push(e.src);
+    pub fn collect_neighbor_ids(&self, direction: Option<String>) -> Result<serde_json::Value> {
+        Ok({
+            let dir = direction.unwrap_or_else(|| "either".to_string());
+            let mut neigh: HashMap<VertexId, Vec<VertexId>> = HashMap::new();
+            for (vid, _) in self.verts()? {
+                neigh.entry(vid).or_default();
+            }
+            for e in self.edge_list()? {
+                match dir.as_str() {
+                    "in" => neigh.entry(e.dst).or_default().push(e.src),
+                    "out" => neigh.entry(e.src).or_default().push(e.dst),
+                    _ => {
+                        neigh.entry(e.src).or_default().push(e.dst);
+                        neigh.entry(e.dst).or_default().push(e.src);
+                    }
                 }
             }
-        }
-        let m: serde_json::Map<String, serde_json::Value> = neigh
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
-            .collect();
-        serde_json::Value::Object(m)
+            let m: serde_json::Map<String, serde_json::Value> = neigh
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect();
+            serde_json::Value::Object(m)
+        })
     }
 
     /// Neighbor `(neighborId, edgeAttr)` pairs per vertex.
     #[napi(ts_return_type = "Record<string, [number, number][]>")]
-    pub fn collect_neighbors(&self, direction: Option<String>) -> serde_json::Value {
-        let dir = direction.unwrap_or_else(|| "either".to_string());
-        let mut neigh: HashMap<VertexId, Vec<(VertexId, f64)>> = HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            neigh.entry(vid).or_default();
-        }
-        for e in self.inner.collect_edges() {
-            match dir.as_str() {
-                "in" => neigh.entry(e.dst).or_default().push((e.src, e.attr)),
-                "out" => neigh.entry(e.src).or_default().push((e.dst, e.attr)),
-                _ => {
-                    neigh.entry(e.src).or_default().push((e.dst, e.attr));
-                    neigh.entry(e.dst).or_default().push((e.src, e.attr));
+    pub fn collect_neighbors(&self, direction: Option<String>) -> Result<serde_json::Value> {
+        Ok({
+            let dir = direction.unwrap_or_else(|| "either".to_string());
+            let mut neigh: HashMap<VertexId, Vec<(VertexId, f64)>> = HashMap::new();
+            for (vid, _) in self.verts()? {
+                neigh.entry(vid).or_default();
+            }
+            for e in self.edge_list()? {
+                match dir.as_str() {
+                    "in" => neigh.entry(e.dst).or_default().push((e.src, e.attr)),
+                    "out" => neigh.entry(e.src).or_default().push((e.dst, e.attr)),
+                    _ => {
+                        neigh.entry(e.src).or_default().push((e.dst, e.attr));
+                        neigh.entry(e.dst).or_default().push((e.src, e.attr));
+                    }
                 }
             }
-        }
-        let m: serde_json::Map<String, serde_json::Value> = neigh
-            .into_iter()
-            .map(|(k, v)| {
-                let pairs: Vec<serde_json::Value> = v
-                    .into_iter()
-                    .map(|(nid, attr)| serde_json::json!([nid, attr]))
-                    .collect();
-                (k.to_string(), serde_json::Value::Array(pairs))
-            })
-            .collect();
-        serde_json::Value::Object(m)
+            let m: serde_json::Map<String, serde_json::Value> = neigh
+                .into_iter()
+                .map(|(k, v)| {
+                    let pairs: Vec<serde_json::Value> = v
+                        .into_iter()
+                        .map(|(nid, attr)| serde_json::json!([nid, attr]))
+                        .collect();
+                    (k.to_string(), serde_json::Value::Array(pairs))
+                })
+                .collect();
+            serde_json::Value::Object(m)
+        })
     }
 
     /// PageRank until mean-diff < `tol` or `maxIter`.
@@ -673,10 +715,13 @@ impl JsGraph {
         tol: f64,
         reset_prob: f64,
         max_iter: u32,
-    ) -> serde_json::Value {
-        let result =
-            page_rank::run_until_convergence(&self.inner, tol, reset_prob, max_iter as usize);
-        i64map_f64_to_json(result)
+    ) -> Result<serde_json::Value> {
+        Ok({
+            let result =
+                page_rank::run_until_convergence(&self.inner, tol, reset_prob, max_iter as usize)
+                    .map_err(graph_err)?;
+            i64map_f64_to_json(result)
+        })
     }
 
     /// Personalized PageRank from source vertices.
@@ -686,10 +731,13 @@ impl JsGraph {
         sources: Vec<i64>,
         num_iter: u32,
         reset_prob: f64,
-    ) -> serde_json::Value {
-        let result =
-            page_rank::run_personalized(&self.inner, &sources, num_iter as usize, reset_prob);
-        i64map_f64_to_json(result)
+    ) -> Result<serde_json::Value> {
+        Ok({
+            let result =
+                page_rank::run_personalized(&self.inner, &sources, num_iter as usize, reset_prob)
+                    .map_err(graph_err)?;
+            i64map_f64_to_json(result)
+        })
     }
 }
 

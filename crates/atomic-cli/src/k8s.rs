@@ -4,14 +4,15 @@
 //! [`atomic_k8s::driver_job`] for the Job spec itself — no image build required).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use atomic_k8s::{DriverJobSpec, InitFetch, build_driver_job};
+use atomic_k8s::{DriverJobSpec, InitFetch, WorkerSecurity, build_driver_job};
 use aws_config::BehaviorVersion;
 use k8s_openapi::api::batch::v1::Job;
 use kube::api::PostParams;
 use kube::{Api, Client};
 
+use crate::ssh::sha256_hex;
 use crate::{Result, SubmitK8sArgs};
 
 /// Errors specific to `atomic submit-k8s`. Kept in one enum so the whole k8s-only group
@@ -53,9 +54,15 @@ pub(crate) enum K8sError {
     },
 }
 
-/// Fetch-and-exec image published by the project's own release process (not built
-/// per-job, not per-user — see `crates/atomic-bootstrap`).
-const DEFAULT_BOOTSTRAP_IMAGE: &str = "ghcr.io/atomic-rs/atomic-bootstrap:latest";
+/// Repository of the fetch-and-exec image published by the project's own release process
+/// (not built per-job, not per-user — see `crates/atomic-bootstrap`).
+const BOOTSTRAP_IMAGE_REPO: &str = "ghcr.io/atomic-rs/atomic-bootstrap";
+
+/// Bootstrap image used when `--bootstrap-image` is not given: pinned to this CLI's own
+/// version so a moving `:latest` tag never changes what runs in the cluster.
+fn default_bootstrap_image() -> String {
+    format!("{BOOTSTRAP_IMAGE_REPO}:{}", env!("CARGO_PKG_VERSION"))
+}
 
 pub(crate) async fn cmd_submit_k8s(args: SubmitK8sArgs) -> Result<()> {
     let name = format!("atomic-job-{}", short_id());
@@ -73,15 +80,19 @@ pub(crate) async fn cmd_submit_k8s(args: SubmitK8sArgs) -> Result<()> {
         Some(binary) => {
             let bucket = args.s3_bucket.clone().ok_or(K8sError::MissingS3Bucket)?;
             let key = stage_key(&args.s3_prefix, &name);
-            upload_to_s3(binary, &bucket, &key).await?;
+            let data = std::fs::read(binary)
+                .map_err(|e| K8sError::BinaryReadFailed(binary.to_path_buf(), e))?;
+            let sha256 = sha256_hex(&data);
+            upload_to_s3(data, &bucket, &key).await?;
             let url = format!("s3://{bucket}/{key}");
             println!("Staged {} to {url}", binary.display());
             Some(InitFetch {
                 bootstrap_image: args
                     .bootstrap_image
                     .clone()
-                    .unwrap_or_else(|| DEFAULT_BOOTSTRAP_IMAGE.to_string()),
+                    .unwrap_or_else(default_bootstrap_image),
                 url,
+                sha256,
             })
         }
     };
@@ -113,6 +124,7 @@ pub(crate) async fn cmd_submit_k8s(args: SubmitK8sArgs) -> Result<()> {
         resources: None,
         ttl_seconds_after_finished: args.ttl_seconds_after_finished,
         fetch,
+        security: worker_security(&args),
     };
     let job: Job = build_driver_job(&spec, &name);
 
@@ -136,6 +148,17 @@ pub(crate) async fn cmd_submit_k8s(args: SubmitK8sArgs) -> Result<()> {
     Ok(())
 }
 
+fn worker_security(args: &SubmitK8sArgs) -> WorkerSecurity {
+    let mut security = WorkerSecurity::default();
+    if let Some(secret) = &args.auth_secret {
+        security = security.with_auth_token(secret, &args.auth_secret_key);
+    }
+    if let Some(secret) = &args.tls_secret {
+        security = security.with_tls_secret(secret);
+    }
+    security
+}
+
 fn stage_key(prefix: &Option<String>, name: &str) -> String {
     match prefix.as_deref().map(|p| p.trim_matches('/')) {
         Some(p) if !p.is_empty() => format!("{p}/{name}/app"),
@@ -147,10 +170,7 @@ fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
 
-async fn upload_to_s3(path: &Path, bucket: &str, key: &str) -> Result<()> {
-    let data =
-        std::fs::read(path).map_err(|e| K8sError::BinaryReadFailed(path.to_path_buf(), e))?;
-
+async fn upload_to_s3(data: Vec<u8>, bucket: &str, key: &str) -> Result<()> {
     let cfg = aws_config::load_defaults(BehaviorVersion::latest()).await;
     let client = aws_sdk_s3::Client::new(&cfg);
     client
@@ -171,6 +191,16 @@ async fn upload_to_s3(path: &Path, bucket: &str, key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bootstrap_not_latest() {
+        let image = default_bootstrap_image();
+        assert!(!image.ends_with(":latest"), "{image}");
+        assert_eq!(
+            image,
+            format!("{BOOTSTRAP_IMAGE_REPO}:{}", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn stage_key_unprefixed() {

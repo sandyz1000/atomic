@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Integration tests: atomic-compute RDD → atomic-sql SQL queries.
 ///
 /// These tests verify that a `TypedRdd<RecordBatch>` registered via
@@ -137,4 +139,56 @@ async fn test_rdd_needs_context() {
         result.is_err(),
         "expected error when no compute context is set"
     );
+}
+
+#[tokio::test]
+async fn test_filter_over_rdd() {
+    let sc = local_context();
+    let batch1 = make_people_batch(&[1, 2, 3], &["Alice", "Bob", "Carol"], &[30, 25, 35]);
+    let batch2 = make_people_batch(&[4, 5, 6], &["Dave", "Erin", "Frank"], &[20, 41, 28]);
+    let rdd = sc.parallelize_typed(vec![batch1, batch2], 2);
+    let ctx = AtomicSqlContext::builder()
+        .compute(Arc::clone(&sc))
+        .build()
+        .expect("build");
+    ctx.register_rdd("people", rdd)
+        .expect("register_rdd failed");
+
+    let batches = ctx
+        .sql("SELECT id FROM people WHERE age > 28 AND name <> 'Carol' ORDER BY id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 5]);
+}
+
+#[tokio::test]
+async fn test_pushdown_unsupported() {
+    use datafusion::datasource::TableProvider;
+    use datafusion::logical_expr::{TableProviderFilterPushDown, col, lit};
+
+    let sc = local_context();
+    let batch = make_people_batch(&[1], &["Alice"], &[30]);
+    let schema = batch.schema();
+    let provider = atomic_sql::RddTableProvider::new(
+        schema,
+        sc.parallelize_typed(vec![batch], 1).into_rdd(),
+        Arc::clone(&sc),
+    );
+    let (a, b) = (col("age").gt(lit(1)), col("id").eq(lit(1)));
+    let support = provider.supports_filters_pushdown(&[&a, &b]).unwrap();
+    assert_eq!(support, vec![TableProviderFilterPushDown::Unsupported; 2]);
 }

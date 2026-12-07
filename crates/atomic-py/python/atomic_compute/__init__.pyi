@@ -1,4 +1,4 @@
-from typing import Callable, Generic, Iterable, Iterator, List, Optional, Tuple, TypeVar
+from typing import Callable, Dict, Generic, Iterable, Iterator, List, Optional, Tuple, TypedDict, TypeVar
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -53,6 +53,14 @@ class Rdd(Generic[T]):
 
     def group_by_key(self) -> "Rdd[Tuple[K, List[V]]]":
         """Group ``(key, value)`` pairs by key → ``(key, [values])`` pairs."""
+        ...
+
+    def group_by_key_n(self, num_partitions: int) -> "Rdd[Tuple[K, List[V]]]":
+        """Like ``group_by_key``, spread over exactly ``num_partitions`` partitions."""
+        ...
+
+    def sort_by_key_range(self, num_partitions: int, ascending: bool = True) -> "Rdd[Tuple[K, V]]":
+        """Sort by key into ``num_partitions`` partitions, each a contiguous key range."""
         ...
 
     def reduce_by_key(self, f: Callable[[V, V], V]) -> "Rdd[Tuple[K, V]]":
@@ -368,12 +376,147 @@ class DataFrame:
     def to_arrow(self) -> "pyarrow.Table": ...  # requires pyarrow installed
 
 
+class SqlStageStats(TypedDict):
+    """One entry of ``SqlDistributedResult["stages"]``."""
+
+    stage_id: int
+    task_count: int
+    dispatched: int
+    reruns: int
+    workers: Dict[str, int]
+    bytes_to_driver: int
+
+
+class SqlDistributedResult(TypedDict):
+    """What ``SqlContext.sql_distributed`` returns."""
+
+    rows: List[dict]
+    schema: List[Tuple[str, str]]
+    row_count: int
+    placement: str  # "workers" or "driver"
+    plan: str
+    stages: List[SqlStageStats]
+
+
+class SqlError(Exception):
+    """Base class of every error ``SqlContext.sql_distributed`` raises."""
+
+    kind: str
+
+
+class SqlMemoryLimitError(SqlError): ...  # kind == "memory_limit"
+class SqlRowLimitError(SqlError): ...  # kind == "row_limit"
+class SqlTimeoutError(SqlError): ...  # kind == "timeout"
+class SqlDriverOnlyError(SqlError): ...  # kind == "driver_only"
+class SqlUnsupportedError(SqlError): ...  # kind == "unsupported"
+class SqlNotAllowedError(SqlError): ...  # kind == "not_allowed"
+class SqlCancelledError(SqlError): ...  # kind == "cancelled"
+class SqlStageError(SqlError): ...  # kind == "stage"
+class SqlDistributedError(SqlError): ...  # kind == "distributed"
+
+
+class SqlScriptUdfError(SqlError):
+    """A script UDF was rejected or failed. ``kind == "script_udf"``."""
+
+    script_kind: Optional[str]
+    """The sandbox tag: ``syntax``, ``rejected``, ``source_too_large``, ``unsupported_type``,
+    ``invalid_spec``, ``unavailable``, ``runtime``, ``timeout``, ``memory_limit``,
+    ``output_too_large``, ``bad_value`` or ``bad_result``."""
+    line: Optional[int]
+    column: Optional[int]
+    row_index: Optional[int]
+    """0-based row within the batch the function was called on."""
+
+
+class SqlCodeShippingError(SqlError):
+    """A worker refused a plan with a script UDF because code shipping is not enabled on it.
+
+    ``kind == "code_shipping_disabled"``; ``script_kind`` is ``code_shipping_disabled`` or
+    ``code_shipping_no_token``."""
+
+    script_kind: Optional[str]
+
+
+class ScriptUdfSignature(TypedDict):
+    """What ``SqlContext.register_script_udf`` returns."""
+
+    name: str
+    language: str
+    arg_types: List[str]
+    return_type: str
+
+
 class SqlContext:
     """SQL execution context backed by DataFusion."""
 
-    def __init__(self) -> None: ...
+    def __init__(self, context: Optional["Context"] = None) -> None:
+        """``context`` lets ``sql_distributed`` run stages on that context's workers."""
+        ...
 
     def sql(self, query: str) -> DataFrame: ...
+
+    def sql_distributed(
+        self,
+        query: str,
+        *,
+        memory_bytes: Optional[int] = None,
+        max_rows: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+    ) -> SqlDistributedResult:
+        """Run a read-only query as stages of tasks on the workers of ``context``.
+
+        Without workers the staged plan runs in this process (``placement == "driver"``).
+        DDL, DML, COPY and session statements raise ``SqlNotAllowedError``. ``memory_bytes``
+        is the pool of each stage task; ``max_rows`` fails the query instead of truncating it;
+        ``timeout_ms`` bounds the whole query.
+        """
+        ...
+
+    def explain_stages(self, query: str) -> str:
+        """The stage plan of a read-only query as text. Nothing is executed."""
+        ...
+
+    def register_script_udf(
+        self,
+        name: str,
+        language: str,
+        source: str,
+        arg_types: List[str],
+        return_type: str,
+        *,
+        volatility: str = "immutable",
+        limits_json: Optional[str] = None,
+    ) -> ScriptUdfSignature:
+        """Register a scalar UDF written as Python (or JavaScript, in builds with V8) source.
+
+        The function receives the SQL arguments positionally (``lambda a, b: a + b`` or a
+        ``def fn(a, b)``) and runs once per Arrow batch in the engine's sandbox. Type names:
+        ``boolean``, ``int8``..``int64``, ``uint8``..``uint64``, ``float32``, ``float64``,
+        ``utf8``, ``large_utf8``, ``binary``/``large_binary`` (base64 strings), ``date32`` and
+        ``timestamp(us[, tz])`` (ISO-8601 strings), ``decimal(p, s)`` (decimal strings). SQL
+        ``NULL`` is ``None``. In ``sql_distributed`` a worker runs it only when
+        ``ATOMIC_ALLOW_CODE_SHIPPING=1`` and an auth token are set on it, else the query raises
+        ``SqlCodeShippingError``. ``limits_json`` is ``{"timeoutMs", "heapMb", "maxOutputBytes",
+        "maxSourceBytes"}`` (any subset) and can only lower the sandbox limits. Raises
+        ``SqlScriptUdfError``.
+        """
+        ...
+
+    def dry_run_script_udf(
+        self,
+        name: str,
+        language: str,
+        source: str,
+        arg_types: List[str],
+        return_type: str,
+        rows_json: str,
+        *,
+        volatility: str = "immutable",
+        limits_json: Optional[str] = None,
+    ) -> str:
+        """Run a declared script UDF on sample rows (a JSON array of argument arrays) and
+        return the JSON array it returned. Nothing is registered."""
+        ...
     def register_csv(self, name: str, path: str) -> None: ...
     def register_parquet(self, name: str, path: str) -> None: ...
     def register_json(self, name: str, path: str) -> None: ...
@@ -401,3 +544,38 @@ class SqlContext:
     ) -> None:
         """Register a Python callable as a SQL scalar UDF."""
         ...
+
+
+def sandbox_transform(
+    language: str,
+    op: str,
+    source: str,
+    rows_json: str,
+    limits_json: Optional[str] = None,
+) -> str:
+    """Run agent-written Python over rows in a hardened subprocess.
+
+    ``op`` is ``map``, ``filter``, ``flat_map``, ``reduce`` or ``key_by``. Returns a JSON
+    string: ``{"ok": true, "rows": [...], "rowsIn": N, "rowsOut": M, "durationMs": D}`` or
+    ``{"ok": false, "error": {"kind", "message", "line", "column", "rowIndex"}}``.
+    ``limits_json`` is an optional object ``{timeoutMs, heapMb, maxOutputBytes,
+    maxSourceBytes}``. The Python import allowlist is a speed bump, not the boundary.
+    """
+    ...
+
+
+def sandbox_dry_run(
+    language: str,
+    op: str,
+    source: str,
+    rows_json: str,
+    sample_rows: Optional[int] = None,
+    limits_json: Optional[str] = None,
+) -> str:
+    """Like ``sandbox_transform`` on the first ``sample_rows`` rows (default 100)."""
+    ...
+
+
+def sandbox_validate(language: str, source: str, limits_json: Optional[str] = None) -> str:
+    """Check size, syntax and the import allowlist. Returns ``{"ok": true}`` or an error."""
+    ...

@@ -1,6 +1,6 @@
 # @atomic-compute/js
 
-Spark-like distributed RDD API for **Node.js** and **TypeScript**, backed by the Atomic Rust
+Distributed RDD API for **Node.js** and **TypeScript**, backed by the Atomic Rust
 engine via [napi-rs](https://napi.rs).
 
 - **Full TypeScript support** — generic `RDD<T>` with end-to-end type inference
@@ -74,10 +74,9 @@ node job.js
 
 ---
 
-## Spark-like Job Submission (TypeScript)
+## Job Submission (TypeScript)
 
-Write a self-contained TypeScript file and run it with `tsx` — the same mental model as
-`spark-submit` for Python/Scala.
+Write a self-contained TypeScript file and run it with `tsx`.
 
 ```typescript
 // word_count.ts
@@ -111,8 +110,11 @@ RUST_LOG=info ./target/release/atomic-worker --worker --port 10001 &
 RUST_LOG=info ./target/release/atomic-worker --worker --port 10002 &
 
 # Submit the job
+# Workers are read from ~/hosts.conf:
+#   master = "127.0.0.1:10000"
+#   slaves = ["atomic@127.0.0.1:10001", "atomic@127.0.0.1:10002"]
 ATOMIC_DEPLOYMENT_MODE=distributed \
-ATOMIC_WORKERS=127.0.0.1:10001,127.0.0.1:10002 \
+ATOMIC_LOCAL_IP=127.0.0.1 \
 npx tsx word_count.ts
 ```
 
@@ -153,7 +155,7 @@ rdd.reduceByKey((a, b) => a + b)      // RDD<readonly [string, number]>
 |--------|---------|-------------|
 | `new Context(parallelism?)` | `Context` | Create a context. `parallelism` defaults to CPU count. |
 | `.parallelize(data, partitions?)` | `RDD<T>` | Distribute a JS/TS array as an RDD |
-| `.textFile(uri)` | `RDD<string>` | Read a local file or `s3://bucket/key` (requires `s3` feature) |
+| `.textFile(uri)` | `RDD<string>` | Read a local file or `s3://bucket/key` |
 | `.range(start, end, step?, partitions?)` | `RDD<number>` | Integer range `[start, end)` |
 | `.defaultParallelism()` | `number` | Default partition count |
 
@@ -243,7 +245,7 @@ they are staged and dispatched together when an action is called.
 | `.isEmtpy()` | `boolean` | `true` if the RDD is empty |
 | `.max(comparator?)` / `.min(comparator?)` | `T` | Max/min element |
 | `.top(n, comparator?)` / `.takeOrdered(n, comparator?)` | `T[]` | Top/bottom n |
-| `.saveAsTextFile(uri)` | `void` | Write elements to a local file or `s3://bucket/prefix/part-0` (requires `s3` feature) |
+| `.saveAsTextFile(uri)` | `void` | Write elements to a local file or `s3://bucket/prefix/part-0` |
 
 ### `RDD<T>` — Properties
 
@@ -363,7 +365,8 @@ npx tsx job.ts
 
 # Distributed mode
 export ATOMIC_DEPLOYMENT_MODE=distributed
-export ATOMIC_WORKERS=host1:10001,host2:10001   # comma-separated worker addresses
+export ATOMIC_LOCAL_IP=10.0.0.100               # this machine, as workers reach it
+# workers: ~/hosts.conf, slaves = ["atomic@host1:10001", "atomic@host2:10001"]
 npx tsx job.ts
 ```
 
@@ -416,6 +419,88 @@ atomic ship --workers user@host1,user@host2
 - **JSON wire format** — All element data is JSON-encoded. Elements must be JSON-serializable:
   numbers, strings, booleans, arrays, and plain objects. `Date`, `Map`, `Set`, `undefined`,
   `BigInt`, and functions cannot be stored in an RDD.
+- **Shuffle keys** — Keys must be strings, numbers or booleans. They keep their type, so `1` and
+  `"1"` are different keys; `1` and `1.0` are the same number. Arrays, objects and `null` are
+  rejected with an error naming the type.
+- **Worker policy** — Workers run shipped JavaScript or Python only when
+  `ATOMIC_ALLOW_CODE_SHIPPING=1` and a non-empty `ATOMIC_AUTH_TOKEN` are set; otherwise the step
+  fails with `code_shipping_disabled` or `code_shipping_no_token`. Each JavaScript step runs in a
+  fresh V8 isolate (no state carries over) with limits from `ATOMIC_CODE_TIMEOUT_SECS` (60),
+  `ATOMIC_CODE_HEAP_MB` (256), `ATOMIC_CODE_MAX_OUTPUT_MB` (64) and
+  `ATOMIC_CODE_MAX_SOURCE_BYTES` (65536). Executions are appended to the JSONL file named by
+  `ATOMIC_AUDIT_LOG`; row data is never logged.
+
+## Distributed SQL
+
+`new SqlContext(context?)` takes an optional `Context`. With one, `sqlDistributed` runs a
+read-only query as stages of tasks on the workers of that `Context` (`ATOMIC_DEPLOYMENT_MODE=
+distributed`), off the event loop. Without workers it runs the staged plan in this process.
+
+```typescript
+const sql = new SqlContext(new Context());
+sql.registerParquet("events", "/shared/events");
+const { rows, stages, plan, placement } = await sql.sqlDistributed(
+  "SELECT user_id, COUNT(*) AS n FROM events GROUP BY user_id",
+  { maxRows: 100_000, timeoutMs: 60_000, memoryBytes: 512 * 1024 * 1024 },
+);
+sql.explainStages("SELECT ..."); // the stage plan, nothing executed
+```
+
+DDL, DML, `COPY ... TO` and session statements reject (the same options as `queryReadOnly`).
+A rejection carries `error.kind` (`memory_limit`, `row_limit`, `timeout`, `driver_only`,
+`unsupported`, `not_allowed`, `cancelled`, `stage`, `distributed`, `script_udf`,
+`code_shipping_disabled`, `sql`, `other`) and `error.code` (`ATOMIC_SQL_` plus the upper-cased
+kind). `maxRows` fails the query; it never truncates. Every worker must open the same paths,
+and workers must be built from the same binary as this addon, so a stock install without such
+workers uses the in-process fallback. Tables from `registerRdd` are copied into driver memory
+and embedded in the stage plans. The addon registers no compiled UDFs for workers; script UDFs
+(below) travel in the plan instead.
+
+## SQL functions written as source
+
+`await sql.registerScriptUdf({ name, language, source, argTypes, returnType, volatility? },
+limitsJson?)` defines a scalar function in JavaScript or Python that `sql`, `queryReadOnly` and
+`sqlDistributed` can call by name. The function receives the SQL arguments positionally
+(`(a, b) => a + b`, or `lambda a, b: a + b` in Python) and runs once per Arrow batch in the
+sandbox described below, under the same limits and audit log. Types are `boolean`, `int8` to
+`int64`, `uint8` to `uint64`, `float32`, `float64`, `utf8`, `large_utf8`, `binary`,
+`large_binary` (base64 strings), `date32`, `timestamp(unit[, zone])` (ISO-8601 strings) and
+`decimal(p, s)` (decimal strings); SQL NULL is `null`. JavaScript cannot carry a 64-bit
+integer beyond 2^53 exactly, so those values fail with `scriptKind: "bad_value"`.
+`await sql.dryRunScriptUdf(declaration, rowsJson, limitsJson?)` runs a declaration on sample
+argument rows without registering it.
+
+```typescript
+await sql.registerScriptUdf({
+  name: "net_price", language: "js", source: "(price, discount) => price * (1 - discount)",
+  argTypes: ["float64", "float64"], returnType: "float64",
+});
+await sql.sqlDistributed("SELECT region, SUM(net_price(price, discount)) FROM sales GROUP BY 1");
+```
+
+A rejection carries `kind: "script_udf"`, `scriptKind` (`syntax`, `rejected`, `runtime`,
+`timeout`, `memory_limit`, `bad_value`, `unsupported_type`, `invalid_spec`, ...) and, where
+known, `line`, `column` and `rowIndex`. On a cluster a worker runs the function only when it was
+started with `ATOMIC_ALLOW_CODE_SHIPPING=1` and an auth token; otherwise the query rejects with
+`kind: "code_shipping_disabled"`. The mapping, limits and the gate are in the SQL guide.
+
+## Sandboxed agent code
+
+`sandboxTransform(language, op, source, rowsJson, limitsJson?)` runs one agent-written function
+(`language` is `"js"` or `"python"`; `op` is `map`, `filter`, `flat_map`, `reduce` or `key_by`)
+over a JSON array of rows, off the event loop and outside this process. It resolves with a JSON
+string: `{ok: true, rows, rowsIn, rowsOut, durationMs}` or
+`{ok: false, error: {kind, message, line, column, rowIndex}}`. Return values are checked against
+`op` and never coerced. `sandboxDryRun(..., sampleRows?, limitsJson?)` runs the first rows
+(default 100); `sandboxValidate(language, source, limitsJson?)` checks size and syntax.
+
+JavaScript runs in a fresh V8 isolate with no file, network, environment or process access.
+Python runs in a subprocess with a cleared environment, no inherited descriptors, a scratch
+working directory, resource limits and (Linux) a seccomp filter denying sockets and `exec`; on
+macOS there is no network or file-system deny. The Python import allowlist (`math`, `json`, `re`,
+`datetime`, `statistics`, `collections`, `itertools`, `functools`, `decimal`, `fractions`,
+`string`, `operator`) is a speed bump that gives readable errors, not the security boundary: for
+untrusted environments run workers in containers or VMs.
 
 ---
 
@@ -431,7 +516,8 @@ node demo/javascript/local_word_count.js
 node demo/javascript/map_reduce.js
 
 # Distributed word count (requires atomic-worker running)
+# workers: ~/hosts.conf, slaves = ["atomic@127.0.0.1:10001"]
 ATOMIC_DEPLOYMENT_MODE=distributed \
-ATOMIC_WORKERS=127.0.0.1:10001 \
+ATOMIC_LOCAL_IP=127.0.0.1 \
 node demo/javascript/distributed_word_count.js
 ```

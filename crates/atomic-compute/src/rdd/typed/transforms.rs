@@ -39,11 +39,17 @@ impl<T: Data> TypedRdd<T> {
         T: Clone,
     {
         let id = self.context.new_rdd_id();
+        let num_partitions = self.rdd.number_of_splits() + other.rdd.number_of_splits();
         let rdds = vec![self.rdd, other.rdd];
-        // Two non-empty RDDs are always passed; UnionRdd::new only errors on empty input.
-        let union_rdd =
-            UnionRdd::new(id, &rdds).expect("UnionRdd::new with two RDDs should never fail");
-        TypedRdd::new(Arc::new(union_rdd), self.context)
+        match UnionRdd::new(id, &rdds) {
+            Ok(union_rdd) => TypedRdd::new(Arc::new(union_rdd), self.context),
+            Err(e) => failed_rdd(
+                &self.context,
+                "union",
+                &DataError::Other(e.to_string()),
+                num_partitions,
+            ),
+        }
     }
 
     /// Cartesian product with another RDD - all pairs (a, b).
@@ -84,21 +90,102 @@ impl<T: Data> TypedRdd<T> {
 
     /// Return the globally-distinct elements.
     ///
-    /// Mirrors Spark's `distinct` (`map(x => (x, ())).reduce_by_key(keep).map(key)`): each
+    /// Implemented as `map(x => (x, ())).reduce_by_key(keep).map(key)`: each
     /// element is keyed by itself and shuffled, so every equal element lands in the same
     /// reduce partition and collapses to one — duplicates across *different* input
     /// partitions are removed, not just within a partition. Like any shuffle op, the
     /// element wire type must be registered once in the binary: `register_shuffle_map!(T, ())`.
+    /// That registration also lets workers pair each element with `()` and read the shuffle
+    /// back, so a `_task` pipeline or an earlier shuffle feeds `distinct` and a later stage
+    /// reads it without the rows passing through the driver.
     pub fn distinct(self) -> TypedRdd<T>
     where
         T: Eq + std::hash::Hash + Clone + WireSerde,
     {
+        use atomic_data::aggregator::Aggregator;
+
         let num_partitions = self.rdd.number_of_splits().max(1);
+        let (shuffled, context) = self.keyed_unit().shuffle_by(
+            Arc::new(Aggregator::<T, (), ()>::new(
+                Arc::new(|_v: ()| ()),
+                Arc::new(|_c: &mut (), _v: ()| ()),
+                Arc::new(|_c1: &mut (), _c2: ()| ()),
+            )),
+            Partitioner::hash::<T>(num_partitions),
+            None,
+        );
+        let stage = shuffled.worker_stage(KEYS_SUFFIX, ReduceKind::Keys);
+        let keys = TypedRdd::new(Arc::new(shuffled), context).keys();
+        match stage {
+            Some(stage) => keys.reduced_on_workers(stage),
+            None => keys,
+        }
+    }
+
+    /// Every element paired with `()`. Workers do the pairing when the binary registered the
+    /// `(T, ())` shuffle and a `_task` pipeline or an earlier shuffle feeds this RDD; the
+    /// driver otherwise.
+    fn keyed_unit(self) -> TypedRdd<(T, ())>
+    where
+        T: Eq + std::hash::Hash + Clone + WireSerde,
+    {
+        if let Some(step) = self.set_step(KEY_UNIT_SUFFIX) {
+            return self.stage(step);
+        }
         self.map_partitions_to_pair(|_idx, iter| {
             Box::new(iter.map(|x| (x, ()))) as Box<dyn Iterator<Item = (T, ())>>
         })
-        .combine_by_key(|_v| (), |_c, _v| (), |_c1, _c2| (), num_partitions)
-        .keys()
+    }
+
+    /// The whole-partition step registered for `(T, ())` under `suffix`, when this RDD is
+    /// distributed and a worker-side pipeline can carry it.
+    fn set_step(&self, suffix: &str) -> Option<Step>
+    where
+        T: Eq + std::hash::Hash + Clone + WireSerde,
+    {
+        if !self.context.is_distributed() {
+            return None;
+        }
+        Self::registered_set_step(suffix)
+    }
+
+    /// The whole-partition step the binary registered for `(T, ())` under `suffix`.
+    pub(super) fn registered_set_step(suffix: &str) -> Option<Step>
+    where
+        T: Eq + std::hash::Hash + Clone + WireSerde,
+    {
+        let key = crate::registry::SHUFFLE_KEY_REGISTRY.get(&std::any::TypeId::of::<(T, ())>())?;
+        let name = format!("{key}{suffix}");
+        TASK_REGISTRY.contains_key(name.as_str()).then(|| Step {
+            task_name: name,
+            kind: StepKind::Task(TaskAction::MapPartitions),
+            runtime: TaskRuntime::Native,
+            payload: Vec::new(),
+        })
+    }
+
+    /// `rows` of this RDD whose element a cogroup with `other` keeps or drops, computed on
+    /// workers: `kind` is [`JoinKind::SubtractKeys`] or [`JoinKind::IntersectKeys`].
+    /// `None` when the binary has not registered `register_shuffle_map!(T, ())`, which
+    /// registers the keying step and the join reduce this needs.
+    fn set_operation(self, other: TypedRdd<T>, kind: JoinKind) -> Option<TypedRdd<T>>
+    where
+        T: Eq + std::hash::Hash + Clone + WireSerde,
+    {
+        crate::registry::join_handler_registered(std::any::TypeId::of::<(T, (), ())>())?;
+        let n = self.rdd.number_of_splits().max(1);
+        let (grouped, join) = self.keyed_unit().cogroup_sides(other.keyed_unit(), n);
+        let keep_matching = kind == JoinKind::IntersectKeys;
+        Some(
+            grouped
+                .map_partitions(move |iter| {
+                    Box::new(
+                        iter.filter(move |(_, _, ws)| ws.is_empty() == !keep_matching)
+                            .flat_map(|(k, vs, _)| vs.into_iter().map(move |_| k.clone())),
+                    ) as Box<dyn Iterator<Item = T>>
+                })
+                .joined_on_workers(join, kind),
+        )
     }
 
     /// Return a new RDD containing elements only in this RDD but not in `other`.
@@ -118,6 +205,12 @@ impl<T: Data> TypedRdd<T> {
     where
         T: Eq + std::hash::Hash + Clone + WireSerde,
     {
+        if let Some(rows) = self
+            .clone()
+            .set_operation(other.clone(), JoinKind::SubtractKeys)
+        {
+            return Ok(rows);
+        }
         let other_set = self.materialize_other_set(&other)?;
         let filter_fn =
             move |_idx: usize, iter: Box<dyn Iterator<Item = T>>| -> Box<dyn Iterator<Item = T>> {
@@ -139,6 +232,12 @@ impl<T: Data> TypedRdd<T> {
     where
         T: Eq + std::hash::Hash + Clone + WireSerde,
     {
+        if let Some(rows) = self
+            .clone()
+            .set_operation(other.clone(), JoinKind::IntersectKeys)
+        {
+            return Ok(rows);
+        }
         let other_set = self.materialize_other_set(&other)?;
         let filter_fn =
             move |_idx: usize, iter: Box<dyn Iterator<Item = T>>| -> Box<dyn Iterator<Item = T>> {
@@ -200,8 +299,16 @@ impl<T: Data + Clone> TypedRdd<T> {
             fn num_partitions(&self) -> usize {
                 self.0
             }
-            fn get_partition_for_key(&self, key: &dyn std::any::Any) -> usize {
-                *key.downcast_ref::<usize>().unwrap_or(&0) % self.0
+            fn try_partition_for_key(
+                &self,
+                key: &dyn std::any::Any,
+            ) -> Result<usize, atomic_data::error::DataError> {
+                let bucket = key.downcast_ref::<usize>().ok_or_else(|| {
+                    atomic_data::error::DataError::DowncastFailure(
+                        "bucket partitioner expects a usize key".into(),
+                    )
+                })?;
+                Ok(bucket % self.0.max(1))
             }
         }
 
@@ -292,7 +399,7 @@ impl<T: Data + Clone> TypedRdd<T> {
     }
 
     /// Apply a partial function to each element, keeping only the elements it maps to `Some`.
-    /// Mirrors Spark's `collect(PartialFunction)` — a fused filter + map. The closure runs on the
+    /// A fused filter + map. The closure runs on the
     /// driver; for worker-side dispatch use `flat_map_task` with a `#[task]` returning `Vec<U>`.
     pub fn collect_with<U, F>(self, f: F) -> TypedRdd<U>
     where
@@ -546,7 +653,7 @@ impl<T: Data> TypedRdd<T> {
                         ));
                         describe(rdd_base.as_ref(), depth + 1, out);
                     }
-                    Dependency::CoalescedSplitDep { rdd: inner, .. } => {
+                    Dependency::CoalescedSplitDep { prev: inner, .. } => {
                         out.push_str(&format!("{indent}  +- [Coalesced]\n"));
                         describe(inner.as_ref(), depth + 1, out);
                     }
@@ -574,14 +681,32 @@ impl<T: Data + Clone + 'static> TypedRdd<T> {
     /// - `with_replacement = false` → Bernoulli sampling (each element included at most once)
     ///
     /// Works in both local and distributed mode — sampling runs per-partition.
+    ///
+    /// A `fraction` the sampler rejects (NaN, infinite, or outside `[0, 1]` without
+    /// replacement) gives an RDD whose actions return that error.
     pub fn sample(self, with_replacement: bool, fraction: f64) -> TypedRdd<T> {
         use atomic_utils::random::BernoulliSampler;
         use atomic_utils::random::PoissonSampler;
         let id = self.context.new_rdd_id();
-        let sampler: Arc<dyn atomic_utils::random::RandomSampler<T>> = if with_replacement {
-            Arc::new(PoissonSampler::new(fraction, true))
-        } else {
-            Arc::new(BernoulliSampler::new(fraction))
+        let sampler: Result<Arc<dyn atomic_utils::random::RandomSampler<T>>, _> =
+            if with_replacement {
+                PoissonSampler::try_new(fraction, true)
+                    .map(|s| Arc::new(s) as Arc<dyn atomic_utils::random::RandomSampler<T>>)
+            } else {
+                BernoulliSampler::try_new(fraction)
+                    .map(|s| Arc::new(s) as Arc<dyn atomic_utils::random::RandomSampler<T>>)
+            };
+        let sampler = match sampler {
+            Ok(sampler) => sampler,
+            Err(e) => {
+                let parts = self.rdd.number_of_splits();
+                return failed_rdd(
+                    &self.context,
+                    "sample",
+                    &DataError::Other(e.to_string()),
+                    parts,
+                );
+            }
         };
         let rdd = PartitionwiseSampledRdd::new(id, self.rdd, sampler, false);
         TypedRdd::new(Arc::new(rdd), self.context)

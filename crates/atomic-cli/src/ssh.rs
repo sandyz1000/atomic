@@ -144,6 +144,7 @@ pub(crate) async fn ship_to_host(
     host: &str,
     user: &str,
     key_path: Option<&Path>,
+    ssh_port: u16,
     binary_data: &[u8],
     expected_sha256: &str,
     remote_path: &str,
@@ -151,9 +152,9 @@ pub(crate) async fn ship_to_host(
     let config = Arc::new(client::Config::default());
     let checker = KnownHostsChecker {
         host: host.to_owned(),
-        port: 22,
+        port: ssh_port,
     };
-    let mut session = client::connect(config, (host, 22u16), checker).await?;
+    let mut session = client::connect(config, (host, ssh_port), checker).await?;
     authenticate(&mut session, user, key_path).await?;
 
     let remote_dir = Path::new(remote_path)

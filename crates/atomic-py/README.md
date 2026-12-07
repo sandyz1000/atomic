@@ -1,6 +1,6 @@
 # atomic-py
 
-Python bindings for the Atomic distributed compute engine — a Spark-like API for local and distributed data processing, SQL, graph analytics, and micro-batch streaming.
+Python bindings for the Atomic distributed compute engine — an RDD API for local and distributed data processing, SQL, graph analytics, and micro-batch streaming.
 
 ## Prerequisites
 
@@ -49,7 +49,7 @@ result = (ctx.parallelize([1, 2, 3, 4])
 | --- | --- |
 | `Context(default_parallelism=N)` | Create a context; N defaults to CPU count |
 | `parallelize(list, num_partitions=N)` | Distribute a Python list as an RDD |
-| `text_file(uri)` | Create an RDD of lines from a local path or `s3://bucket/key` (requires `s3` feature) |
+| `text_file(uri)` | Create an RDD of lines from a local path or `s3://bucket/key` |
 | `range(start, end, step=1, num_partitions=N)` | Integer range RDD |
 | `broadcast(value)` | Broadcast a read-only value to all tasks → `BroadcastVar` |
 | `accumulator(zero)` | Create a distributed counter/accumulator → `Accumulator` |
@@ -106,7 +106,7 @@ result = (ctx.parallelize([1, 2, 3, 4])
 | `max(key=None)` / `min(key=None)` | Maximum/minimum element |
 | `top(n, key=None)` | Top `n` elements (largest first) |
 | `take_ordered(n, key=None)` | Bottom `n` elements (smallest first) |
-| `save_as_text_file(uri)` | Write each element as a line to a local file or `s3://bucket/prefix/part-0` (requires `s3` feature) |
+| `save_as_text_file(uri)` | Write each element as a line to a local file or `s3://bucket/prefix/part-0` |
 
 ---
 
@@ -158,6 +158,18 @@ df.show()
 | `register_rdd(name, rdd, schema)` | Register a Python RDD as a table; schema is `{col: type_str}` |
 | `register_udf(name, func, input_types, return_type)` | Register a Python callable as a SQL scalar UDF |
 | `deregister_table(name)` | Remove a registered table |
+| `sql_distributed(query, *, memory_bytes=None, max_rows=None, timeout_ms=None)` | Run a read-only query as stages on the workers of the `Context` passed to `SqlContext(context)`; returns a dict with `rows`, `schema`, `row_count`, `placement`, `plan`, `stages` |
+| `explain_stages(query)` | The stage plan of a read-only query as text; nothing is executed |
+
+`sql_distributed` runs on the workers when the `SqlContext` was built with a `Context` for a
+cluster (`ATOMIC_DEPLOYMENT_MODE=distributed`); without workers it runs the staged plan in the
+process. DDL, DML, `COPY ... TO` and session statements raise `SqlNotAllowedError`. Failures
+are subclasses of `SqlError` with a `kind` attribute: `SqlMemoryLimitError`, `SqlRowLimitError`
+(`max_rows` fails the query, it never truncates), `SqlTimeoutError`, `SqlDriverOnlyError`,
+`SqlUnsupportedError`, `SqlNotAllowedError`, `SqlCancelledError`, `SqlStageError`,
+`SqlDistributedError`. Workers must open the same paths and be built from the same binary as
+this module. Tables from `register_rdd` are copied into driver memory and embedded in the stage
+plans, and Python UDFs from `register_udf` do not run on workers.
 
 **`DataFrame` methods:** `collect()`, `show()`, `show_limit(n)`, `count()`, `filter(expr)`, `select(cols)`, `limit(n)`, `sort(col, ascending=True)`, `schema()`, `write_parquet(path)`, `write_csv(path)`, `to_arrow()` (→ PyArrow Table)
 
@@ -272,7 +284,7 @@ ssc.run_one_batch()    # synchronous tick (for tests / single-step use)
 ## Runtime Notes
 
 - **task serialization preflight** — Every task dispatched to a worker is serialized with
-  `cloudpickle` (falling back to `pickle`) and then round-tripped through `loads` on the driver
+  `cloudpickle` (there is no fallback to `pickle`) and then round-tripped through `loads` on the driver
   before the job is sent. A function that pickles but fails to load back — typically because it
   captures an open file, a lock, or a C-extension handle — is rejected at the staging call with a
   clear error, instead of failing later with an opaque traceback on the worker. The cost is one

@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use atomic_compute::task;
 
+use crate::error::GraphResult;
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::topology::{Edge, EdgeTriplet, VertexId, VertexMap};
+use atomic_data::distributed::WireSerde;
 
 /// Sorted neighbor id list carried as a vertex attribute.
 type Neighbors = Vec<VertexId>;
@@ -50,16 +51,16 @@ fn tc_merge(a: usize, b: usize) -> usize {
 /// Count the triangles each vertex participates in.
 ///
 /// Returns a [`VertexMap`] from vertex id to triangle count.
-pub fn run<VD, ED>(graph: &Graph<VD, ED>) -> VertexMap<usize>
+pub fn run<VD, ED>(graph: &Graph<VD, ED>) -> GraphResult<VertexMap<usize>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
 {
-    let raw_edges = graph.collect_edges();
+    let raw_edges = graph.collect_edges()?;
 
     // Undirected neighbor sets.
     let mut nbr: BTreeMap<VertexId, BTreeSet<VertexId>> = BTreeMap::new();
-    for (vid, _) in graph.collect_vertices() {
+    for (vid, _) in graph.collect_vertices()? {
         nbr.entry(vid).or_default();
     }
     for e in &raw_edges {
@@ -87,25 +88,24 @@ where
         Graph::from_vertices_edges(graph.context().clone(), verts.clone(), edges);
     let raw: HashMap<VertexId, usize> = g
         .aggregate_messages::<usize, _, _>(TcSend, TcMerge)
-        .collect()
-        .unwrap_or_default()
+        .collect()?
         .into_iter()
         .collect();
 
     // Each triangle is counted twice per vertex (once per direction of the shared edge).
-    verts
+    Ok(verts
         .into_iter()
         .map(|(vid, _)| (vid, raw.get(&vid).copied().unwrap_or(0) / 2))
-        .collect()
+        .collect())
 }
 
 /// Count the total number of triangles in the graph (each triangle counted once).
-pub fn total<VD, ED>(graph: &Graph<VD, ED>) -> usize
+pub fn total<VD, ED>(graph: &Graph<VD, ED>) -> GraphResult<usize>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
 {
-    run(graph).values().sum::<usize>() / 3
+    Ok(run(graph)?.values().sum::<usize>() / 3)
 }
 
 #[cfg(test)]
@@ -137,8 +137,8 @@ mod tests {
     fn k4_triangle_counts() {
         let ctx = Context::local().unwrap();
         let g = k4(ctx);
-        assert_eq!(total(&g), 4, "K4 has 4 triangles");
-        for (_, c) in run(&g) {
+        assert_eq!(total(&g).unwrap(), 4, "K4 has 4 triangles");
+        for (_, c) in run(&g).unwrap() {
             assert_eq!(c, 3, "each K4 vertex is in 3 triangles");
         }
     }
@@ -147,13 +147,13 @@ mod tests {
     fn single_triangle() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 2), edge(2, 0)], ());
-        assert_eq!(total(&g), 1);
+        assert_eq!(total(&g).unwrap(), 1);
     }
 
     #[test]
     fn path_no_triangle() {
         let ctx = Context::local().unwrap();
         let g: Graph<(), ()> = Graph::from_edges(ctx, vec![edge(0, 1), edge(1, 2)], ());
-        assert_eq!(total(&g), 0);
+        assert_eq!(total(&g).unwrap(), 0);
     }
 }

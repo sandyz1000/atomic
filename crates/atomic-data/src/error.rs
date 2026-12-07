@@ -17,6 +17,14 @@ pub enum DataError {
         server_uri: String,
     },
 
+    /// A transport frame declared or carried more payload bytes than the configured cap.
+    #[error("frame payload of {len} bytes exceeds the {limit} byte limit")]
+    FrameTooLarge { len: usize, limit: usize },
+
+    /// A wire envelope carries a schema version this build does not understand.
+    #[error("unsupported wire schema version {found}; this build speaks version {supported}")]
+    UnsupportedWireVersion { found: u16, supported: u16 },
+
     /// Rkyv serialization/deserialization error (wire encoding).
     #[error("wire encoding error: {0}")]
     WireError(#[from] rkyv::rancor::Error),

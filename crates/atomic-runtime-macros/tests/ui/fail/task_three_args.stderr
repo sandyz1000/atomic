@@ -1,0 +1,5 @@
+error: a #[task] takes one argument (`fn(T) -> U`) or two of the same type (`fn(T, T) -> T`)
+ --> tests/ui/fail/task_three_args.rs:4:8
+  |
+4 | fn sum3(a: i32, b: i32, c: i32) -> i32 {
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^

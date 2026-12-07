@@ -47,8 +47,11 @@ pub fn bound(confidence: f64, sum: f64, p: f64) -> BoundedDouble {
     // p of the data. This suggests data is counted at a rate of sum / p across the whole data
     // set. The total expected count from the rest is distributed as
     // (1-p) Poisson(sum / p) = Poisson(sum*(1-p)/p)
-    let dist = Poisson::new(sum * (1.0f64 - p) / p)
-        .expect("invariant: lambda = sum*(1-p)/p > 0 for sum > 0 and 0 < p < 1");
+    let lambda = sum * (1.0f64 - p) / p;
+    // A zero sum observed so far predicts nothing more, so there is no distribution to bound.
+    let Ok(dist) = Poisson::new(lambda) else {
+        return BoundedDouble::from((sum, confidence, sum, sum));
+    };
 
     // Not quite symmetric; calculate interval straight from the discrete distribution.
     // The remaining (unobserved) count lies within [low_interval, high_interval] with
@@ -58,9 +61,29 @@ pub fn bound(confidence: f64, sum: f64, p: f64) -> BoundedDouble {
 
     // Add 'sum' to each because distribution is just of remaining count, not observed
     BoundedDouble::from((
-        sum + dist.mean().unwrap(),
+        sum + dist.mean().unwrap_or(lambda),
         confidence,
         sum + low_interval,
         sum + high_interval,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bound_zero_sum() {
+        let b = bound(0.9, 0.0, 0.5);
+        assert_eq!(b.mean, 0.0);
+        assert_eq!(b.low, 0.0);
+        assert_eq!(b.high, 0.0);
+    }
+
+    #[test]
+    fn test_bound_interval() {
+        let b = bound(0.9, 100.0, 0.5);
+        assert!(b.low <= b.mean && b.mean <= b.high);
+        assert!(b.mean > 100.0);
+    }
 }

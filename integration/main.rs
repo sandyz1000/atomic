@@ -9,6 +9,7 @@
 //!
 //! Run as driver:
 //!   ./integration shuffle_wordcount --driver --workers 127.0.0.1:19201
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::{Context, start_worker};
 use atomic_compute::env::Config;
@@ -64,7 +65,7 @@ fn main() {
              integration <scenario> --driver --workers host:port[,...]\n\n\
              scenarios: map_fold, shuffle_wordcount, multi_stage, fault_tolerance, \
              cache_locality, named_partitioner, sort_by_task, unstaged_shuffle, \
-             staged_shuffle_terminal_action, distributed_state"
+             staged_shuffle_terminal_action, distributed_state, staged_compose, pipeline_diff, sql_cluster, unpaced_load, chain_traffic, chain_kill, chain_mixed"
         );
         std::process::exit(1);
     }

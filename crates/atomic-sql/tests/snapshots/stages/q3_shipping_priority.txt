@@ -1,0 +1,29 @@
+Stage 1: tasks=4, inputs=[], output=hash([c_custkey@0], 4)
+  StageWriterExec: stage=1, output=hash([c_custkey@0], 4)
+    FilterExec: c_mktsegment@1 = BUILDING, projection=[c_custkey@0]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 2: tasks=4, inputs=[], output=hash([o_custkey@1], 4)
+  StageWriterExec: stage=2, output=hash([o_custkey@1], 4)
+    FilterExec: o_orderdate@2 < 1995-03-15
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 3: tasks=4, inputs=[1, 2], output=hash([o_orderkey@0], 4)
+  StageWriterExec: stage=3, output=hash([o_orderkey@0], 4)
+    HashJoinExec: mode=Partitioned, join_type=Inner, on=[(c_custkey@0, o_custkey@1)], projection=[o_orderkey@1, o_orderdate@3, o_shippriority@4]
+      StageReaderExec: stage=1, partitioning=Hash([c_custkey@0], 4)
+      StageReaderExec: stage=2, partitioning=Hash([o_custkey@1], 4)
+Stage 4: tasks=4, inputs=[], output=hash([l_orderkey@0], 4)
+  StageWriterExec: stage=4, output=hash([l_orderkey@0], 4)
+    FilterExec: l_shipdate@3 > 1995-03-15, projection=[l_orderkey@0, l_extendedprice@1, l_discount@2]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 5: tasks=4, inputs=[3, 4], output=passthrough(4)
+  StageWriterExec: stage=5, output=passthrough(4)
+    SortExec: TopK(fetch=10), expr=[revenue@1 DESC, o_orderdate@2 ASC NULLS LAST, l_orderkey@0 ASC NULLS LAST], preserve_partitioning=[true]
+      ProjectionExec: expr=[l_orderkey@0 as l_orderkey, sum(lineitem.l_extendedprice * Int64(1) - lineitem.l_discount)@3 as revenue, o_orderdate@1 as o_orderdate, o_shippriority@2 as o_shippriority]
+        AggregateExec: mode=SinglePartitioned, gby=[l_orderkey@2 as l_orderkey, o_orderdate@0 as o_orderdate, o_shippriority@1 as o_shippriority], aggr=[sum(lineitem.l_extendedprice * 1 - lineitem.l_discount) as sum(lineitem.l_extendedprice * Int64(1) - lineitem.l_discount)]
+          HashJoinExec: mode=Partitioned, join_type=Inner, on=[(o_orderkey@0, l_orderkey@0)], projection=[o_orderdate@1, o_shippriority@2, l_orderkey@3, l_extendedprice@4, l_discount@5]
+            StageReaderExec: stage=3, partitioning=Hash([o_orderkey@0], 4)
+            StageReaderExec: stage=4, partitioning=Hash([l_orderkey@0], 4)
+Stage 6: tasks=1, inputs=[5], output=result
+  StageWriterExec: stage=6, output=result
+    SortPreservingMergeExec: [revenue@1 DESC, o_orderdate@2 ASC NULLS LAST, l_orderkey@0 ASC NULLS LAST], fetch=10
+      StageReaderExec: stage=5, partitioning=UnknownPartitioning(4)

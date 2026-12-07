@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::shuffle::cache::ShuffleCache;
 use crate::shuffle::config::ShuffleConfig;
 use crate::shuffle::error::{NetworkError, ShuffleError};
+use crate::tls::TlsContext;
 use atomic_utils::get_dynamic_port;
 use crossbeam::channel as cb_channel;
 use http_body_util::Full;
@@ -52,7 +53,7 @@ impl ShuffleManager {
 
         let (server_uri, server_port) =
             Self::start_server(config.local_ip, config.shuffle_port, cache.clone(), &config)?;
-        let (send_main, rcv_main) = Self::init_status_checker(&server_uri)?;
+        let (send_main, rcv_main) = Self::init_status_checker(&server_uri, config.tls.clone())?;
 
         let manager = ShuffleManager {
             config,
@@ -100,18 +101,18 @@ impl ShuffleManager {
         cache: Arc<dyn ShuffleCache>,
         shuffle_config: &ShuffleConfig,
     ) -> LibResult<(String, u16)> {
-        let tls_acceptor = Self::tls_acceptor(shuffle_config)?;
+        let tls = shuffle_config.tls.clone();
 
         let bind_port = if let Some(p) = port {
             let conn = TcpListener::bind(SocketAddr::from((bind_ip, p))).map_err(|_| {
                 let err: ShuffleError = NetworkError::FreePortNotFound(p, 0).into();
                 err
             })?;
-            Self::launch_async_server(conn, cache, tls_acceptor)?;
+            Self::launch_async_server(conn, cache, tls.clone())?;
             p
         } else {
             let (conn, p) = get_free_connection(bind_ip)?;
-            Self::launch_async_server(conn, cache, tls_acceptor)?;
+            Self::launch_async_server(conn, cache, tls.clone())?;
             p
         };
 
@@ -125,63 +126,11 @@ impl ShuffleManager {
         Ok((server_uri, bind_port))
     }
 
-    fn tls_acceptor(config: &ShuffleConfig) -> LibResult<Option<tokio_rustls::TlsAcceptor>> {
-        if config.tls_enabled() {
-            Ok(Some(Self::make_tls_acceptor(config)?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn make_tls_acceptor(config: &ShuffleConfig) -> LibResult<tokio_rustls::TlsAcceptor> {
-        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::{RootCertStore, ServerConfig};
-        use rustls_pemfile::{certs, pkcs8_private_keys};
-        use std::io::BufReader;
-        use std::sync::Arc as StdArc;
-
-        let cert_path = config.tls_cert.as_ref().ok_or(ShuffleError::Other)?;
-        let key_path = config.tls_key.as_ref().ok_or(ShuffleError::Other)?;
-        let ca_path = config.tls_ca.as_ref().ok_or(ShuffleError::Other)?;
-
-        let chain: Vec<CertificateDer<'static>> = {
-            let f = fs::File::open(cert_path).map_err(|_| ShuffleError::Other)?;
-            certs(&mut BufReader::new(f))
-                .collect::<Result<_, _>>()
-                .map_err(|_| ShuffleError::Other)?
-        };
-        let private_key: PrivateKeyDer<'static> = {
-            let f = fs::File::open(key_path).map_err(|_| ShuffleError::Other)?;
-            pkcs8_private_keys(&mut BufReader::new(f))
-                .next()
-                .ok_or(ShuffleError::Other)?
-                .map(PrivateKeyDer::Pkcs8)
-                .map_err(|_| ShuffleError::Other)?
-        };
-        let ca_store = {
-            let f = fs::File::open(ca_path).map_err(|_| ShuffleError::Other)?;
-            let mut store = RootCertStore::empty();
-            for cert in certs(&mut BufReader::new(f)).flatten() {
-                store.add(cert).map_err(|_| ShuffleError::Other)?;
-            }
-            store
-        };
-        let client_auth = rustls::server::WebPkiClientVerifier::builder(StdArc::new(ca_store))
-            .build()
-            .map_err(|_| ShuffleError::Other)?;
-        let cfg = ServerConfig::builder()
-            .with_client_cert_verifier(client_auth)
-            .with_single_cert(chain, private_key)
-            .map_err(|_| ShuffleError::Other)?;
-        Ok(tokio_rustls::TlsAcceptor::from(StdArc::new(cfg)))
-    }
-
     fn launch_async_server(
         conn: TcpListener,
         cache: Arc<dyn ShuffleCache>,
-        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+        tls: Option<Arc<TlsContext>>,
     ) -> LibResult<()> {
-        use hyper::server::conn::http1;
         let (s, r) = cb_channel::bounded::<LibResult<()>>(1);
 
         tokio::spawn(async move {
@@ -195,38 +144,19 @@ impl ShuffleManager {
                 tokio::net::TcpListener::from_std(conn).map_err(|_| ShuffleError::FailedToStart)?;
 
             loop {
-                let (stream, _) = listener
+                let (stream, peer) = listener
                     .accept()
                     .await
                     .map_err(|_| ShuffleError::FailedToStart)?;
-                let cache_clone = cache.clone();
-
-                if let Some(ref acceptor) = tls_acceptor {
-                    let acceptor = acceptor.clone();
-                    tokio::spawn(async move {
-                        match acceptor.accept(stream).await {
-                            Ok(tls_stream) => {
-                                let io = TokioIo::new(tls_stream);
-                                if let Err(e) = http1::Builder::new()
-                                    .serve_connection(io, ShuffleService::new(cache_clone))
-                                    .await
-                                {
-                                    log::error!("TLS shuffle connection error: {e}");
-                                }
-                            }
-                            Err(e) => log::warn!("TLS handshake failed on shuffle server: {e}"),
-                        }
-                    });
-                    continue;
-                }
-
+                let cache = cache.clone();
+                let tls = tls.clone();
                 tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    if let Err(err) = http1::Builder::new()
-                        .serve_connection(io, ShuffleService::new(cache_clone))
-                        .await
-                    {
-                        log::error!("Error serving connection: {:?}", err);
+                    match tls {
+                        Some(tls) => match tls.accept(&peer.to_string(), stream).await {
+                            Ok(tls_stream) => Self::serve(tls_stream, cache).await,
+                            Err(e) => e.log_refused("shuffle server"),
+                        },
+                        None => Self::serve(stream, cache).await,
                     }
                 });
             }
@@ -242,8 +172,22 @@ impl ShuffleManager {
         Ok(())
     }
 
+    async fn serve<IO>(stream: IO, cache: Arc<dyn ShuffleCache>)
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(stream);
+        if let Err(err) = hyper::server::conn::http1::Builder::new()
+            .serve_connection(io, ShuffleService::new(cache))
+            .await
+        {
+            log::error!("Error serving shuffle connection: {err:?}");
+        }
+    }
+
     fn init_status_checker(
         server_uri: &str,
+        tls: Option<Arc<TlsContext>>,
     ) -> LibResult<(
         cb_channel::Sender<()>,
         cb_channel::Receiver<LibResult<StatusCode>>,
@@ -257,64 +201,69 @@ impl ShuffleManager {
         tokio::spawn(async move {
             loop {
                 if let Ok(()) = rcv_child.try_recv() {
-                    // Create a new connection for each request
-                    match status_uri.authority() {
-                        Some(authority) => {
-                            let host = authority.host();
-                            let port = authority.port_u16().unwrap_or(80);
-
-                            match tokio::net::TcpStream::connect((host, port)).await {
-                                Ok(stream) => {
-                                    let io = TokioIo::new(stream);
-                                    let handshake = hyper::client::conn::http1::handshake(io).await;
-                                    let (mut sender, conn) = match handshake {
-                                        Ok(pair) => pair,
-                                        Err(e) => {
-                                            log::error!("Status-check handshake failed: {:?}", e);
-                                            let _ =
-                                                send_child.send(Err(ShuffleError::InternalError));
-                                            tokio::time::sleep(Duration::from_millis(25)).await;
-                                            continue;
-                                        }
-                                    };
-
-                                    tokio::spawn(async move {
-                                        if let Err(err) = conn.await {
-                                            log::error!("Connection failed: {:?}", err);
-                                        }
-                                    });
-
-                                    let request = Request::builder()
-                                        .uri(status_uri.clone())
-                                        .body(Body::default())
-                                        .expect("invariant: status-check request is well-formed");
-
-                                    match sender.send_request(request).await {
-                                        Ok(res) => {
-                                            let _ = send_child.send(Ok(res.status()));
-                                        }
-                                        Err(e) => {
-                                            log::error!("Status check failed: {:?}", e);
-                                            let _ =
-                                                send_child.send(Err(ShuffleError::InternalError));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("Connection failed: {:?}", e);
-                                    let _ = send_child.send(Err(ShuffleError::InternalError));
-                                }
-                            }
-                        }
-                        None => {
-                            let _ = send_child.send(Err(ShuffleError::InternalError));
-                        }
-                    }
+                    let status = Self::request_status(&status_uri, tls.as_deref()).await;
+                    let _ = send_child.send(status);
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         });
         Ok((send_main, rcv_main))
+    }
+
+    /// One `GET /status` over a fresh connection, using TLS and the bearer token exactly
+    /// as a remote fetcher would.
+    async fn request_status(uri: &Uri, tls: Option<&TlsContext>) -> LibResult<StatusCode> {
+        let authority = uri.authority().ok_or(ShuffleError::InternalError)?;
+        let host = authority.host();
+        let port = authority.port_u16().unwrap_or(80);
+        let stream = tokio::net::TcpStream::connect((host, port))
+            .await
+            .map_err(|e| {
+                log::error!("Status-check connection failed: {e:?}");
+                ShuffleError::InternalError
+            })?;
+
+        let mut builder = Request::builder().uri(uri.clone());
+        if let Some(token) = crate::env::get_auth_token() {
+            builder = builder.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let request = builder.body(Body::default()).map_err(|e| {
+            log::error!("Status-check request could not be built: {e}");
+            ShuffleError::InternalError
+        })?;
+
+        match tls {
+            Some(tls) => {
+                let tls_stream = tls.connect(host, stream).await.map_err(|e| {
+                    log::error!("Status-check TLS handshake failed: {e}");
+                    ShuffleError::InternalError
+                })?;
+                Self::send_status_request(TokioIo::new(tls_stream), request).await
+            }
+            None => Self::send_status_request(TokioIo::new(stream), request).await,
+        }
+    }
+
+    async fn send_status_request<IO>(io: IO, request: Request<Body>) -> LibResult<StatusCode>
+    where
+        IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| {
+                log::error!("Status-check handshake failed: {e:?}");
+                ShuffleError::InternalError
+            })?;
+        tokio::spawn(async move {
+            if let Err(err) = conn.await {
+                log::error!("Connection failed: {err:?}");
+            }
+        });
+        let response = sender.send_request(request).await.map_err(|e| {
+            log::error!("Status check failed: {e:?}");
+            ShuffleError::InternalError
+        })?;
+        Ok(response.status())
     }
 
     fn get_shuffle_data_dir(local_dir_root: &std::path::Path) -> LibResult<PathBuf> {
@@ -351,41 +300,35 @@ impl ShuffleService {
             [_, endpoint] if *endpoint == "status" => Ok(ShuffleResponse::Status(StatusCode::OK)),
             // Lightweight liveness probe used by the driver's heartbeat loop.
             [_, endpoint] if *endpoint == "health" => Ok(ShuffleResponse::Status(StatusCode::OK)),
-            [_, endpoint, shuffle_id, input_id, reduce_id] if *endpoint == "shuffle" => Ok(
-                ShuffleResponse::CachedData(
-                    self.get_cached_data(uri, &[*shuffle_id, *input_id, *reduce_id])?,
-                ),
-            ),
+            [_, endpoint, shuffle_id, input_id, reduce_id] if *endpoint == "shuffle" => {
+                Ok(ShuffleResponse::CachedData(
+                    self.get_cached_data(uri, [shuffle_id, input_id, reduce_id])?,
+                ))
+            }
             _ => Err(ShuffleError::UnexpectedUri(uri.path().to_string())),
         }
     }
 
-    fn get_cached_data(&self, uri: &Uri, parts: &[&str]) -> LibResult<Vec<u8>> {
+    fn get_cached_data(&self, uri: &Uri, parts: [&str; 3]) -> LibResult<Vec<u8>> {
         // the path is: .../{shuffleid}/{inputid}/{reduceid}
-        let parts: Vec<_> = match parts
-            .iter()
-            .map(|part| ShuffleService::parse_path_part(part))
-            .collect::<LibResult<_>>()
-        {
-            Err(_err) => {
-                return Err(ShuffleError::UnexpectedUri(format!("{}", uri)));
-            }
-            Ok(parts) => parts,
+        let [shuffle_id, input_id, reduce_id] = match parts.map(ShuffleService::parse_path_part) {
+            [Ok(shuffle_id), Ok(input_id), Ok(reduce_id)] => [shuffle_id, input_id, reduce_id],
+            _ => return Err(ShuffleError::UnexpectedUri(format!("{}", uri))),
         };
         // Resolve the reduce partition's bytes from either the consolidated (sort-shuffle)
         // layout or the legacy per-bucket layout — transparent to the reduce client.
         if let Some(cached_data) = crate::shuffle::cache::get_consolidated_or_bucket(
             self.cache.as_ref(),
-            parts[0],
-            parts[1],
-            parts[2],
+            shuffle_id,
+            input_id,
+            reduce_id,
         ) {
             log::debug!(
                 "got a request @ `{}`, params: {:?}, returning data",
                 uri,
-                (parts[0], parts[1], parts[2])
+                (shuffle_id, input_id, reduce_id)
             );
-            Ok(Vec::from(&cached_data[..]))
+            Ok(cached_data)
         } else {
             Err(ShuffleError::RequestedCacheNotFound)
         }
@@ -442,5 +385,47 @@ impl Service<Request<Incoming>> for ShuffleService {
                 Err(err) => Ok(err.into()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shuffle::cache::DashMapShuffleCache;
+
+    fn service() -> ShuffleService {
+        let cache = Arc::new(DashMapShuffleCache::default());
+        cache.insert((1, 2, 3), vec![9, 9]);
+        ShuffleService::new(cache)
+    }
+
+    fn fetch(path: &str) -> LibResult<ShuffleResponse> {
+        service().response_type(&path.parse::<Uri>().unwrap())
+    }
+
+    #[test]
+    fn test_hostile_paths() {
+        assert!(matches!(
+            fetch("/shuffle/1/2/3"),
+            Ok(ShuffleResponse::CachedData(data)) if data == vec![9, 9]
+        ));
+        for path in [
+            "/shuffle/1/2/18446744073709551615",
+            "/shuffle/18446744073709551615/2/3",
+            "/shuffle/1/2/4",
+        ] {
+            assert!(
+                matches!(fetch(path), Err(ShuffleError::RequestedCacheNotFound)),
+                "{path}"
+            );
+        }
+        for path in ["/shuffle/a/2/3", "/shuffle/1/2/-1", "/shuffle/1/2", "/nope"] {
+            assert!(
+                matches!(fetch(path), Err(ShuffleError::UnexpectedUri(_))),
+                "{path}"
+            );
+        }
+        // The service keeps answering after the hostile requests.
+        assert!(fetch("/shuffle/1/2/3").is_ok());
     }
 }

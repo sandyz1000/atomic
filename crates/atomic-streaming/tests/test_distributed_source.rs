@@ -4,6 +4,7 @@
 //! (no Kafka broker, no real worker processes).  The `DistributedInputDStream`
 //! uses `Context::dispatch_pipeline` which runs in-process via `NativeBackend`
 //! when the context is local.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write as _;
 use std::sync::Arc;

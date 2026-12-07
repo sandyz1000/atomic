@@ -6,6 +6,7 @@
 //! the in-process store, so these tests exercise the full route — sharding,
 //! dispatch, per-shard merge/emit, and output reassembly — and must match the
 //! driver-local windowed result.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

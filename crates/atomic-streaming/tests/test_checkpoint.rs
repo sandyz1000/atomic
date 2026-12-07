@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use atomic_streaming::checkpoint::Checkpoint;
 use std::time::Duration;
 
@@ -101,4 +103,11 @@ fn test_batch_loop_checkpoint() {
         result.is_some(),
         "batch loop should write checkpoints when dir is set"
     );
+}
+
+#[test]
+fn test_timing_only() {
+    // Operator state (update_state_by_key, windows) is not checkpointed; the limitation is
+    // part of the type's contract, so a change to it must come with a test change.
+    const { assert!(!Checkpoint::PERSISTS_OPERATOR_STATE) };
 }

@@ -7,6 +7,7 @@ use atomic_graph::{
         connected_component, label_propagation, page_rank, shortest_path,
         strongly_connected_component, triangle_count,
     },
+    error::GraphError,
     graph::Graph,
     topology::Edge,
 };
@@ -34,9 +35,30 @@ pub struct PyGraph {
     inner: Graph<f64, f64>,
 }
 
+/// Map a failed graph job to a Python `RuntimeError`.
+fn graph_err(e: GraphError) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
+}
+
 impl PyGraph {
     fn rebuild(ctx: Arc<Context>, inner: Graph<f64, f64>) -> Self {
         PyGraph { ctx, inner }
+    }
+
+    fn verts(&self) -> PyResult<Vec<(VId, f64)>> {
+        self.inner.collect_vertices().map_err(graph_err)
+    }
+
+    fn edge_list(&self) -> PyResult<Vec<Edge<f64>>> {
+        self.inner.collect_edges().map_err(graph_err)
+    }
+
+    fn vertex_count(&self) -> PyResult<u64> {
+        self.inner.num_vertices().map_err(graph_err)
+    }
+
+    fn edge_count(&self) -> PyResult<u64> {
+        self.inner.num_edges().map_err(graph_err)
     }
 }
 
@@ -51,8 +73,10 @@ impl PyGraph {
     pub fn new(vertices: Vec<(VId, f64)>, edges: Vec<(VId, VId, f64)>) -> PyResult<Self> {
         let ctx = Context::local()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let known: std::collections::HashSet<VId> = vertices.iter().map(|(v, _)| *v).collect();
         let edge_list: Vec<Edge<f64>> = edges
             .into_iter()
+            .filter(|(s, d, _)| known.contains(s) && known.contains(d))
             .map(|(s, d, w)| Edge {
                 src: s,
                 dst: d,
@@ -64,27 +88,28 @@ impl PyGraph {
     }
 
     /// Number of vertices in the graph.
-    pub fn num_vertices(&self) -> usize {
-        self.inner.num_vertices() as usize
+    pub fn num_vertices(&self) -> PyResult<usize> {
+        Ok({ self.vertex_count()? as usize })
     }
 
     /// Number of edges in the graph.
-    pub fn num_edges(&self) -> usize {
-        self.inner.num_edges() as usize
+    pub fn num_edges(&self) -> PyResult<usize> {
+        Ok({ self.edge_count()? as usize })
     }
 
     /// Return vertices as a list of `(vertex_id, weight)` tuples.
-    pub fn vertices(&self) -> Vec<(VId, f64)> {
-        self.inner.collect_vertices()
+    pub fn vertices(&self) -> PyResult<Vec<(VId, f64)>> {
+        Ok({ self.verts()? })
     }
 
     /// Return edges as a list of `(src_id, dst_id, weight)` tuples.
-    pub fn edges(&self) -> Vec<(VId, VId, f64)> {
-        self.inner
-            .collect_edges()
-            .into_iter()
-            .map(|e| (e.src, e.dst, e.attr))
-            .collect()
+    pub fn edges(&self) -> PyResult<Vec<(VId, VId, f64)>> {
+        Ok({
+            self.edge_list()?
+                .into_iter()
+                .map(|e| (e.src, e.dst, e.attr))
+                .collect()
+        })
     }
 
     /// Compute PageRank.
@@ -94,23 +119,23 @@ impl PyGraph {
     /// * `num_iter`   — number of fixed iterations (default: 20).
     /// * `reset_prob` — teleportation probability (default: `0.15`).
     #[pyo3(signature = (num_iter=20, reset_prob=0.15))]
-    pub fn page_rank(&self, num_iter: usize, reset_prob: f64) -> HashMap<VId, f64> {
-        page_rank::run(&self.inner, num_iter, reset_prob)
+    pub fn page_rank(&self, num_iter: usize, reset_prob: f64) -> PyResult<HashMap<VId, f64>> {
+        Ok({ page_rank::run(&self.inner, num_iter, reset_prob).map_err(graph_err)? })
     }
 
     /// Weakly connected components.
     ///
     /// Returns `dict[int, int]` mapping each vertex to the minimum vertex ID
     /// in its component (the component representative).
-    pub fn connected_components(&self) -> HashMap<VId, VId> {
-        connected_component::run(&self.inner, usize::MAX)
+    pub fn connected_components(&self) -> PyResult<HashMap<VId, VId>> {
+        Ok({ connected_component::run(&self.inner, usize::MAX).map_err(graph_err)? })
     }
 
     /// Strongly connected components (distributed color propagation).
     ///
     /// Returns `dict[int, int]` mapping each vertex to the representative of its SCC.
-    pub fn strongly_connected_components(&self) -> HashMap<VId, VId> {
-        strongly_connected_component::run(&self.inner, 0)
+    pub fn strongly_connected_components(&self) -> PyResult<HashMap<VId, VId>> {
+        Ok({ strongly_connected_component::run(&self.inner, 0).map_err(graph_err)? })
     }
 
     /// Label propagation community detection.
@@ -120,35 +145,34 @@ impl PyGraph {
     ///
     /// * `max_iter` — number of supersteps (default: 10).
     #[pyo3(signature = (max_iter=10))]
-    pub fn label_propagation(&self, max_iter: usize) -> HashMap<VId, VId> {
-        label_propagation::run(&self.inner, max_iter)
+    pub fn label_propagation(&self, max_iter: usize) -> PyResult<HashMap<VId, VId>> {
+        Ok({ label_propagation::run(&self.inner, max_iter).map_err(graph_err)? })
     }
 
     /// Triangle count per vertex.
     ///
     /// Returns `dict[int, int]` mapping each vertex to the number of triangles
     /// it participates in.
-    pub fn triangle_count(&self) -> HashMap<VId, usize> {
-        triangle_count::run(&self.inner)
+    pub fn triangle_count(&self) -> PyResult<HashMap<VId, usize>> {
+        Ok({ triangle_count::run(&self.inner).map_err(graph_err)? })
     }
 
-    /// Shortest paths from the given landmark vertices (edge weights are distances).
+    /// Shortest paths from every vertex to the given landmark vertices, following edges in
+    /// their direction (edge weights are distances).
     ///
     /// Returns `dict[int, dict[int, float]]` — for each vertex, a map from landmark
-    /// ID to the shortest distance. Unreachable landmarks are absent.
+    /// ID to the shortest distance. Landmarks the vertex cannot reach are absent.
     ///
-    /// * `landmarks` — list of source vertex IDs to compute distances from.
-    pub fn shortest_path(&self, landmarks: Vec<VId>) -> HashMap<VId, HashMap<VId, f64>> {
-        // shortest_path::run expects Graph<(), f64>; strip vertex attributes.
-        let verts: Vec<(VId, ())> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(id, _)| (id, ()))
-            .collect();
-        let edges: Vec<Edge<f64>> = self.inner.collect_edges();
-        let unit_graph: Graph<(), f64> = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
-        shortest_path::run(&unit_graph, &landmarks)
+    /// * `landmarks` — list of target vertex IDs to compute distances to.
+    pub fn shortest_path(&self, landmarks: Vec<VId>) -> PyResult<HashMap<VId, HashMap<VId, f64>>> {
+        Ok({
+            // shortest_path::run expects Graph<(), f64>; strip vertex attributes.
+            let verts: Vec<(VId, ())> = self.verts()?.into_iter().map(|(id, _)| (id, ())).collect();
+            let edges: Vec<Edge<f64>> = self.edge_list()?;
+            let unit_graph: Graph<(), f64> =
+                Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
+            shortest_path::run(&unit_graph, &landmarks).map_err(graph_err)?
+        })
     }
 
     /// Run a custom Pregel vertex-centric computation.
@@ -175,8 +199,8 @@ impl PyGraph {
         send_msg: Py<PyAny>,
         merge_msg: Py<PyAny>,
     ) -> PyResult<PyGraph> {
-        let vertices = self.inner.collect_vertices();
-        let edges = self.inner.collect_edges();
+        let vertices = self.verts()?;
+        let edges = self.edge_list()?;
 
         // Superstep 0: apply vprog with initial_msg to every vertex.
         let mut vdata: HashMap<VId, f64> = vertices
@@ -230,37 +254,35 @@ impl PyGraph {
     }
 
     /// Return a randomly chosen vertex id, or `None` if the graph is empty.
-    pub fn pick_random_vertex(&self) -> Option<VId> {
-        self.inner.pick_random_vertex()
+    pub fn pick_random_vertex(&self) -> PyResult<Option<VId>> {
+        Ok({ self.inner.pick_random_vertex().map_err(graph_err)? })
     }
 
     /// Return the edge attribute for `(src, dst)` if the edge exists.
-    pub fn find(&self, src: VId, dst: VId) -> Option<f64> {
-        self.inner.find(src, dst)
+    pub fn find(&self, src: VId, dst: VId) -> PyResult<Option<f64>> {
+        Ok({ self.inner.find(src, dst).map_err(graph_err)? })
     }
 
     /// Replace every vertex attribute via `f(vertex_id, current_attr) -> new_attr`.
     pub fn map_vertices(&self, py: Python<'_>, f: Py<PyAny>) -> PyResult<PyGraph> {
         let verts: Vec<(VId, f64)> = self
-            .inner
-            .collect_vertices()
+            .verts()?
             .into_iter()
             .map(|(vid, vd)| {
                 let new_vd: f64 = f.call1(py, (vid, vd))?.extract(py)?;
                 Ok((vid, new_vd))
             })
             .collect::<PyResult<_>>()?;
-        let edges = self.inner.collect_edges();
+        let edges = self.edge_list()?;
         let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
         Ok(PyGraph::rebuild(self.ctx.clone(), inner))
     }
 
     /// Replace every edge attribute via `f(src_id, dst_id, current_attr) -> new_attr`.
     pub fn map_edges(&self, py: Python<'_>, f: Py<PyAny>) -> PyResult<PyGraph> {
-        let verts = self.inner.collect_vertices();
+        let verts = self.verts()?;
         let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
+            .edge_list()?
             .into_iter()
             .map(|e| {
                 let new_attr: f64 = f.call1(py, (e.src, e.dst, e.attr))?.extract(py)?;
@@ -285,14 +307,14 @@ impl PyGraph {
     ) -> PyResult<PyGraph> {
         let mut kept_verts: Vec<(VId, f64)> = Vec::new();
         let mut live: std::collections::HashSet<VId> = std::collections::HashSet::new();
-        for (vid, vd) in self.inner.collect_vertices() {
+        for (vid, vd) in self.verts()? {
             if vpred.call1(py, (vid, vd))?.is_truthy(py)? {
                 kept_verts.push((vid, vd));
                 live.insert(vid);
             }
         }
         let mut kept_edges: Vec<Edge<f64>> = Vec::new();
-        for e in self.inner.collect_edges() {
+        for e in self.edge_list()? {
             if live.contains(&e.src)
                 && live.contains(&e.dst)
                 && epred.call1(py, (e.src, e.dst, e.attr))?.is_truthy(py)?
@@ -306,44 +328,37 @@ impl PyGraph {
 
     /// Restrict this graph to the vertices and edges present in `other` (attributes kept from
     /// self). A vertex survives if its id is in `other`; an edge survives if its `(src, dst)` is.
-    pub fn mask(&self, other: &PyGraph) -> PyGraph {
-        let other_v: std::collections::HashSet<VId> = other
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(v, _)| v)
-            .collect();
-        let other_e: std::collections::HashSet<(VId, VId)> = other
-            .inner
-            .collect_edges()
-            .into_iter()
-            .map(|e| (e.src, e.dst))
-            .collect();
-        let verts: Vec<(VId, f64)> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .filter(|(v, _)| other_v.contains(v))
-            .collect();
-        let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
-            .into_iter()
-            .filter(|e| other_e.contains(&(e.src, e.dst)))
-            .collect();
-        let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
-        PyGraph::rebuild(self.ctx.clone(), inner)
+    pub fn mask(&self, other: &PyGraph) -> PyResult<PyGraph> {
+        Ok({
+            let other_v: std::collections::HashSet<VId> =
+                other.verts()?.into_iter().map(|(v, _)| v).collect();
+            let other_e: std::collections::HashSet<(VId, VId)> = other
+                .edge_list()?
+                .into_iter()
+                .map(|e| (e.src, e.dst))
+                .collect();
+            let verts: Vec<(VId, f64)> = self
+                .verts()?
+                .into_iter()
+                .filter(|(v, _)| other_v.contains(v))
+                .collect();
+            let edges: Vec<Edge<f64>> = self
+                .edge_list()?
+                .into_iter()
+                .filter(|e| other_e.contains(&(e.src, e.dst)))
+                .collect();
+            let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
+            PyGraph::rebuild(self.ctx.clone(), inner)
+        })
     }
 
     /// Map each edge's attribute using the full triplet: `f(src, src_weight, dst, dst_weight,
     /// attr) -> new_attr`. Mirrors `mapTriplets`.
     pub fn map_triplets(&self, py: Python<'_>, f: Py<PyAny>) -> PyResult<PyGraph> {
-        let vattr: std::collections::HashMap<VId, f64> =
-            self.inner.collect_vertices().into_iter().collect();
-        let verts = self.inner.collect_vertices();
+        let vattr: std::collections::HashMap<VId, f64> = self.verts()?.into_iter().collect();
+        let verts = self.verts()?;
         let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
+            .edge_list()?
             .into_iter()
             .map(|e| {
                 let sv = vattr.get(&e.src).copied().unwrap_or(0.0);
@@ -363,11 +378,11 @@ impl PyGraph {
     /// Merge parallel edges (same `(src, dst)`) with `f(attr1, attr2) -> attr`. Mirrors
     /// `groupEdges`.
     pub fn group_edges(&self, py: Python<'_>, f: Py<PyAny>) -> PyResult<PyGraph> {
-        let verts = self.inner.collect_vertices();
+        let verts = self.verts()?;
         let mut merged: std::collections::HashMap<(VId, VId), f64> =
             std::collections::HashMap::new();
         let mut order: Vec<(VId, VId)> = Vec::new();
-        for e in self.inner.collect_edges() {
+        for e in self.edge_list()? {
             match merged.get(&(e.src, e.dst)) {
                 Some(acc) => {
                     let m: f64 = f.call1(py, (*acc, e.attr))?.extract(py)?;
@@ -405,8 +420,7 @@ impl PyGraph {
             .map(|(vid, v)| (vid, v.clone_ref(py)))
             .collect();
         let verts: Vec<(VId, f64)> = self
-            .inner
-            .collect_vertices()
+            .verts()?
             .into_iter()
             .map(|(vid, vd)| {
                 let value = match map.get(&vid) {
@@ -417,7 +431,7 @@ impl PyGraph {
                 Ok((vid, new_vd))
             })
             .collect::<PyResult<_>>()?;
-        let edges = self.inner.collect_edges();
+        let edges = self.edge_list()?;
         let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
         Ok(PyGraph::rebuild(self.ctx.clone(), inner))
     }
@@ -435,8 +449,7 @@ impl PyGraph {
             .map(|(vid, v)| (vid, v.clone_ref(py)))
             .collect();
         let verts: Vec<(VId, f64)> = self
-            .inner
-            .collect_vertices()
+            .verts()?
             .into_iter()
             .map(|(vid, vd)| match map.get(&vid) {
                 Some(v) => {
@@ -446,56 +459,61 @@ impl PyGraph {
                 None => Ok((vid, vd)),
             })
             .collect::<PyResult<_>>()?;
-        let edges = self.inner.collect_edges();
+        let edges = self.edge_list()?;
         let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
         Ok(PyGraph::rebuild(self.ctx.clone(), inner))
     }
 
     /// Return a new graph with all edges reversed.
-    pub fn reverse(&self) -> PyGraph {
-        let verts = self.inner.collect_vertices();
-        let edges: Vec<Edge<f64>> = self
-            .inner
-            .collect_edges()
-            .into_iter()
-            .map(|e| Edge {
-                src: e.dst,
-                dst: e.src,
-                attr: e.attr,
-            })
-            .collect();
-        let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
-        PyGraph::rebuild(self.ctx.clone(), inner)
+    pub fn reverse(&self) -> PyResult<PyGraph> {
+        Ok({
+            let verts = self.verts()?;
+            let edges: Vec<Edge<f64>> = self
+                .edge_list()?
+                .into_iter()
+                .map(|e| Edge {
+                    src: e.dst,
+                    dst: e.src,
+                    attr: e.attr,
+                })
+                .collect();
+            let inner = Graph::from_vertices_edges(self.ctx.clone(), verts, edges);
+            PyGraph::rebuild(self.ctx.clone(), inner)
+        })
     }
 
     /// Return `(in_degree, out_degree)` for each vertex as a dict `{vid: (in, out)}`.
-    pub fn degrees(&self) -> std::collections::HashMap<VId, (usize, usize)> {
-        let mut deg: std::collections::HashMap<VId, (usize, usize)> =
-            std::collections::HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            deg.entry(vid).or_insert((0, 0));
-        }
-        for e in self.inner.collect_edges() {
-            deg.entry(e.src).or_insert((0, 0)).1 += 1;
-            deg.entry(e.dst).or_insert((0, 0)).0 += 1;
-        }
-        deg
+    pub fn degrees(&self) -> PyResult<std::collections::HashMap<VId, (usize, usize)>> {
+        Ok({
+            let mut deg: std::collections::HashMap<VId, (usize, usize)> =
+                std::collections::HashMap::new();
+            for (vid, _) in self.verts()? {
+                deg.entry(vid).or_insert((0, 0));
+            }
+            for e in self.edge_list()? {
+                deg.entry(e.src).or_insert((0, 0)).1 += 1;
+                deg.entry(e.dst).or_insert((0, 0)).0 += 1;
+            }
+            deg
+        })
     }
 
     /// In-degree for each vertex.
-    pub fn in_degrees(&self) -> std::collections::HashMap<VId, usize> {
-        self.degrees()
+    pub fn in_degrees(&self) -> PyResult<std::collections::HashMap<VId, usize>> {
+        Ok(self
+            .degrees()?
             .into_iter()
             .map(|(vid, (ir, _))| (vid, ir))
-            .collect()
+            .collect())
     }
 
     /// Out-degree for each vertex.
-    pub fn out_degrees(&self) -> std::collections::HashMap<VId, usize> {
-        self.degrees()
+    pub fn out_degrees(&self) -> PyResult<std::collections::HashMap<VId, usize>> {
+        Ok(self
+            .degrees()?
             .into_iter()
             .map(|(vid, (_, out))| (vid, out))
-            .collect()
+            .collect())
     }
 
     /// Collect neighbor IDs for each vertex. `direction` = "in", "out", or "either".
@@ -503,22 +521,25 @@ impl PyGraph {
     pub fn collect_neighbor_ids(
         &self,
         direction: &str,
-    ) -> std::collections::HashMap<VId, Vec<VId>> {
-        let mut neigh: std::collections::HashMap<VId, Vec<VId>> = std::collections::HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            neigh.entry(vid).or_default();
-        }
-        for e in self.inner.collect_edges() {
-            match direction {
-                "in" => neigh.entry(e.dst).or_default().push(e.src),
-                "out" => neigh.entry(e.src).or_default().push(e.dst),
-                _ => {
-                    neigh.entry(e.src).or_default().push(e.dst);
-                    neigh.entry(e.dst).or_default().push(e.src);
+    ) -> PyResult<std::collections::HashMap<VId, Vec<VId>>> {
+        Ok({
+            let mut neigh: std::collections::HashMap<VId, Vec<VId>> =
+                std::collections::HashMap::new();
+            for (vid, _) in self.verts()? {
+                neigh.entry(vid).or_default();
+            }
+            for e in self.edge_list()? {
+                match direction {
+                    "in" => neigh.entry(e.dst).or_default().push(e.src),
+                    "out" => neigh.entry(e.src).or_default().push(e.dst),
+                    _ => {
+                        neigh.entry(e.src).or_default().push(e.dst);
+                        neigh.entry(e.dst).or_default().push(e.src);
+                    }
                 }
             }
-        }
-        neigh
+            neigh
+        })
     }
 
     /// Collect neighbor `(neighbor_id, edge_attr)` pairs for each vertex.
@@ -526,23 +547,25 @@ impl PyGraph {
     pub fn collect_neighbors(
         &self,
         direction: &str,
-    ) -> std::collections::HashMap<VId, Vec<(VId, f64)>> {
-        let mut neigh: std::collections::HashMap<VId, Vec<(VId, f64)>> =
-            std::collections::HashMap::new();
-        for (vid, _) in self.inner.collect_vertices() {
-            neigh.entry(vid).or_default();
-        }
-        for e in self.inner.collect_edges() {
-            match direction {
-                "in" => neigh.entry(e.dst).or_default().push((e.src, e.attr)),
-                "out" => neigh.entry(e.src).or_default().push((e.dst, e.attr)),
-                _ => {
-                    neigh.entry(e.src).or_default().push((e.dst, e.attr));
-                    neigh.entry(e.dst).or_default().push((e.src, e.attr));
+    ) -> PyResult<std::collections::HashMap<VId, Vec<(VId, f64)>>> {
+        Ok({
+            let mut neigh: std::collections::HashMap<VId, Vec<(VId, f64)>> =
+                std::collections::HashMap::new();
+            for (vid, _) in self.verts()? {
+                neigh.entry(vid).or_default();
+            }
+            for e in self.edge_list()? {
+                match direction {
+                    "in" => neigh.entry(e.dst).or_default().push((e.src, e.attr)),
+                    "out" => neigh.entry(e.src).or_default().push((e.dst, e.attr)),
+                    _ => {
+                        neigh.entry(e.src).or_default().push((e.dst, e.attr));
+                        neigh.entry(e.dst).or_default().push((e.src, e.attr));
+                    }
                 }
             }
-        }
-        neigh
+            neigh
+        })
     }
 
     /// PageRank run until convergence (max mean-diff < `tol`) or `max_iter`.
@@ -552,53 +575,55 @@ impl PyGraph {
         tol: f64,
         reset_prob: f64,
         max_iter: usize,
-    ) -> std::collections::HashMap<VId, f64> {
-        // Initialise all vertices to 1.0 / N
-        let n = self.inner.num_vertices() as f64;
-        let mut ranks: std::collections::HashMap<VId, f64> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(vid, _)| (vid, 1.0 / n))
-            .collect();
-        let edges = self.inner.collect_edges();
-        // Build reverse adjacency: in-neighbor → (src, edge_weight)
-        let mut in_edges: std::collections::HashMap<VId, Vec<(VId, f64)>> =
-            std::collections::HashMap::new();
-        let mut out_deg: std::collections::HashMap<VId, usize> = std::collections::HashMap::new();
-        for e in &edges {
-            in_edges.entry(e.dst).or_default().push((e.src, e.attr));
-            *out_deg.entry(e.src).or_insert(0) += 1;
-        }
-        for _iter in 0..max_iter {
-            let mut new_ranks: std::collections::HashMap<VId, f64> =
+    ) -> PyResult<std::collections::HashMap<VId, f64>> {
+        Ok({
+            // Initialise all vertices to 1.0 / N
+            let n = self.vertex_count()? as f64;
+            let mut ranks: std::collections::HashMap<VId, f64> = self
+                .verts()?
+                .into_iter()
+                .map(|(vid, _)| (vid, 1.0 / n))
+                .collect();
+            let edges = self.edge_list()?;
+            // Build reverse adjacency: in-neighbor → (src, edge_weight)
+            let mut in_edges: std::collections::HashMap<VId, Vec<(VId, f64)>> =
                 std::collections::HashMap::new();
-            let mut max_diff = 0.0f64;
-            for &vid in ranks.keys() {
-                let sum: f64 = in_edges
-                    .get(&vid)
-                    .map(|ins| {
-                        ins.iter()
-                            .map(|(src, _w)| {
-                                let d = *out_deg.get(src).unwrap_or(&1) as f64;
-                                ranks.get(src).copied().unwrap_or(0.0) / d
-                            })
-                            .sum()
-                    })
-                    .unwrap_or(0.0);
-                let new_rank = reset_prob / n + (1.0 - reset_prob) * sum;
-                let diff = (new_rank - ranks[&vid]).abs();
-                if diff > max_diff {
-                    max_diff = diff;
+            let mut out_deg: std::collections::HashMap<VId, usize> =
+                std::collections::HashMap::new();
+            for e in &edges {
+                in_edges.entry(e.dst).or_default().push((e.src, e.attr));
+                *out_deg.entry(e.src).or_insert(0) += 1;
+            }
+            for _iter in 0..max_iter {
+                let mut new_ranks: std::collections::HashMap<VId, f64> =
+                    std::collections::HashMap::new();
+                let mut max_diff = 0.0f64;
+                for &vid in ranks.keys() {
+                    let sum: f64 = in_edges
+                        .get(&vid)
+                        .map(|ins| {
+                            ins.iter()
+                                .map(|(src, _w)| {
+                                    let d = *out_deg.get(src).unwrap_or(&1) as f64;
+                                    ranks.get(src).copied().unwrap_or(0.0) / d
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0.0);
+                    let new_rank = reset_prob / n + (1.0 - reset_prob) * sum;
+                    let diff = (new_rank - ranks[&vid]).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                    new_ranks.insert(vid, new_rank);
                 }
-                new_ranks.insert(vid, new_rank);
+                ranks = new_ranks;
+                if max_diff < tol {
+                    break;
+                }
             }
-            ranks = new_ranks;
-            if max_diff < tol {
-                break;
-            }
-        }
-        ranks
+            ranks
+        })
     }
 
     /// Personalized PageRank from the given source vertices.
@@ -608,61 +633,65 @@ impl PyGraph {
         sources: Vec<VId>,
         num_iter: usize,
         reset_prob: f64,
-    ) -> std::collections::HashMap<VId, f64> {
-        let _n = self.inner.num_vertices() as f64;
-        let source_set: std::collections::HashSet<VId> = sources.into_iter().collect();
-        let mut ranks: std::collections::HashMap<VId, f64> = self
-            .inner
-            .collect_vertices()
-            .into_iter()
-            .map(|(vid, _)| {
-                if source_set.contains(&vid) {
-                    (vid, 1.0 / source_set.len() as f64)
-                } else {
-                    (vid, 0.0)
-                }
-            })
-            .collect();
-        let edges = self.inner.collect_edges();
-        let mut in_edges: std::collections::HashMap<VId, Vec<(VId, f64)>> =
-            std::collections::HashMap::new();
-        let mut out_deg: std::collections::HashMap<VId, usize> = std::collections::HashMap::new();
-        for e in &edges {
-            in_edges.entry(e.dst).or_default().push((e.src, e.attr));
-            *out_deg.entry(e.src).or_insert(0) += 1;
-        }
-        for _ in 0..num_iter {
-            let mut new_ranks: std::collections::HashMap<VId, f64> =
+    ) -> PyResult<std::collections::HashMap<VId, f64>> {
+        Ok({
+            let _n = self.vertex_count()? as f64;
+            let source_set: std::collections::HashSet<VId> = sources.into_iter().collect();
+            let mut ranks: std::collections::HashMap<VId, f64> = self
+                .verts()?
+                .into_iter()
+                .map(|(vid, _)| {
+                    if source_set.contains(&vid) {
+                        (vid, 1.0 / source_set.len() as f64)
+                    } else {
+                        (vid, 0.0)
+                    }
+                })
+                .collect();
+            let edges = self.edge_list()?;
+            let mut in_edges: std::collections::HashMap<VId, Vec<(VId, f64)>> =
                 std::collections::HashMap::new();
-            for &vid in ranks.keys() {
-                let sum: f64 = in_edges
-                    .get(&vid)
-                    .map(|ins| {
-                        ins.iter()
-                            .map(|(src, _w)| {
-                                let d = *out_deg.get(src).unwrap_or(&1) as f64;
-                                ranks.get(src).copied().unwrap_or(0.0) / d
-                            })
-                            .sum()
-                    })
-                    .unwrap_or(0.0);
-                let teleport: f64 = if source_set.contains(&vid) {
-                    reset_prob / source_set.len() as f64
-                } else {
-                    0.0
-                };
-                new_ranks.insert(vid, teleport + (1.0 - reset_prob) * sum);
+            let mut out_deg: std::collections::HashMap<VId, usize> =
+                std::collections::HashMap::new();
+            for e in &edges {
+                in_edges.entry(e.dst).or_default().push((e.src, e.attr));
+                *out_deg.entry(e.src).or_insert(0) += 1;
             }
-            ranks = new_ranks;
-        }
-        ranks
+            for _ in 0..num_iter {
+                let mut new_ranks: std::collections::HashMap<VId, f64> =
+                    std::collections::HashMap::new();
+                for &vid in ranks.keys() {
+                    let sum: f64 = in_edges
+                        .get(&vid)
+                        .map(|ins| {
+                            ins.iter()
+                                .map(|(src, _w)| {
+                                    let d = *out_deg.get(src).unwrap_or(&1) as f64;
+                                    ranks.get(src).copied().unwrap_or(0.0) / d
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0.0);
+                    let teleport: f64 = if source_set.contains(&vid) {
+                        reset_prob / source_set.len() as f64
+                    } else {
+                        0.0
+                    };
+                    new_ranks.insert(vid, teleport + (1.0 - reset_prob) * sum);
+                }
+                ranks = new_ranks;
+            }
+            ranks
+        })
     }
 
-    pub fn __repr__(&self) -> String {
-        format!(
-            "Graph(vertices={}, edges={})",
-            self.inner.num_vertices(),
-            self.inner.num_edges()
-        )
+    pub fn __repr__(&self) -> PyResult<String> {
+        Ok({
+            format!(
+                "Graph(vertices={}, edges={})",
+                self.vertex_count()?,
+                self.edge_count()?
+            )
+        })
     }
 }

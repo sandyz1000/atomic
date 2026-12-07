@@ -1,6 +1,6 @@
 # Python Examples
 
-Spark-like jobs written in Python using the `atomic` extension module
+Distributed jobs written in Python using the `atomic` extension module
 (built from `crates/atomic-py` via PyO3).
 
 ## Prerequisites

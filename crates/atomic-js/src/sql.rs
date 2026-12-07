@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::context::JsContext;
 use crate::rdd::JsRdd;
 
 use datafusion::arrow::array::{
@@ -14,11 +15,13 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::dataframe::DataFrame as DFDataFrame;
 use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::col as df_col;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
 use atomic_sql::context::AtomicSqlContext;
+use atomic_sql::read_only_options;
 
 /// Convert any DataFusion/Arrow error into the napi `Error` this module returns
 /// almost everywhere — the one piece of near-identical boilerplate repeated across
@@ -29,16 +32,16 @@ pub(crate) fn to_js_err<E: std::fmt::Display>(e: E) -> Error {
     Error::from_reason(e.to_string())
 }
 
-pub(crate) fn run_sql_async<F, T>(fut: F) -> T
+pub(crate) fn run_sql_async<F, T, E>(fut: F) -> std::result::Result<T, E>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+    E: From<std::io::Error>,
 {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("failed to build tokio runtime for SQL")
+            .build()?
             .block_on(fut),
     }
 }
@@ -571,10 +574,10 @@ impl JsDataFrame {
             .collect()
     }
 
-    /// Intersect with another DataFrame (same schema), deduplicated (Spark `intersect`).
+    /// Intersect with another DataFrame (same schema), deduplicated.
     #[napi]
     pub fn intersect(&self, other: &JsDataFrame) -> Result<JsDataFrame> {
-        // DataFusion's `intersect` keeps duplicates (INTERSECT ALL); Spark's is distinct.
+        // DataFusion's `intersect` keeps duplicates (INTERSECT ALL); this method returns distinct rows.
         let df = self
             .inner
             .clone()
@@ -586,10 +589,10 @@ impl JsDataFrame {
         })
     }
 
-    /// Set difference — distinct rows in self not in other (Spark `except`).
+    /// Set difference — distinct rows in self not in other.
     #[napi]
     pub fn except(&self, other: &JsDataFrame) -> Result<JsDataFrame> {
-        // DataFusion's `except` keeps duplicates (EXCEPT ALL); Spark's is distinct.
+        // DataFusion's `except` keeps duplicates (EXCEPT ALL); this method returns distinct rows.
         let df = self
             .inner
             .clone()
@@ -802,6 +805,86 @@ impl JsDataFrame {
     }
 }
 
+/// Result of `SqlContext.queryReadOnly`.
+#[napi(object)]
+pub struct ReadOnlyQueryResult {
+    /// `[column_name, dtype_string]` pairs, in result order.
+    pub schema: Vec<Vec<String>>,
+    /// At most `maxRows` rows, each an object keyed by column name.
+    pub rows: Vec<serde_json::Value>,
+    /// `true` when the query produced more than `maxRows` rows.
+    pub truncated: bool,
+}
+
+/// Runs one read-only query on the libuv thread pool so it never blocks the JS event loop.
+pub struct ReadOnlyQuery {
+    session: Arc<SessionContext>,
+    query: String,
+    max_rows: usize,
+    timeout: std::time::Duration,
+}
+
+impl ReadOnlyQuery {
+    async fn run(&self) -> datafusion::error::Result<ReadOnlyQueryResult> {
+        let df = self
+            .session
+            .sql_with_options(&self.query, read_only_options())
+            .await?;
+        let schema = df
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| vec![f.name().clone(), f.data_type().to_string()])
+            .collect();
+        // One row past the cap tells us whether the result was cut, and the limit lets
+        // DataFusion stop early instead of materializing everything.
+        // `EXPLAIN` must stay the root of its plan, so it cannot take a limit; its output is small.
+        let plan_is_explain = matches!(
+            df.logical_plan(),
+            LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)
+        );
+        let bounded = if plan_is_explain {
+            df
+        } else {
+            df.limit(0, Some(self.max_rows.saturating_add(1)))?
+        };
+        let batches = bounded.collect().await?;
+        let mut rows = batches_to_json_rows(&batches);
+        let truncated = rows.len() > self.max_rows;
+        rows.truncate(self.max_rows);
+        Ok(ReadOnlyQueryResult {
+            schema,
+            rows,
+            truncated,
+        })
+    }
+}
+
+impl Task for ReadOnlyQuery {
+    type Output = ReadOnlyQueryResult;
+    type JsValue = ReadOnlyQueryResult;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let timeout = self.timeout;
+        let outcome = run_sql_async(async {
+            Ok::<_, std::io::Error>(tokio::time::timeout(timeout, self.run()).await)
+        })
+        .map_err(to_js_err)?;
+        match outcome {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(e)) => Err(to_js_err(e)),
+            Err(_) => Err(Error::from_reason(format!(
+                "query timed out after {} ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
 /// SQL execution context backed by DataFusion.
 ///
 /// Register data sources (CSV, Parquet, JSON) and execute SQL queries.
@@ -817,16 +900,23 @@ impl JsDataFrame {
 /// ```
 #[napi(js_name = "SqlContext")]
 pub struct JsSqlContext {
-    inner: Arc<AtomicSqlContext>,
+    pub(crate) inner: Arc<AtomicSqlContext>,
     session: Arc<SessionContext>,
 }
 
 #[napi]
 impl JsSqlContext {
     /// Create an SQL context.
+    ///
+    /// @param context - Optional compute `Context`. Pass one built for a cluster
+    ///   (`ATOMIC_DEPLOYMENT_MODE=distributed`) to let `sqlDistributed` run stages on its
+    ///   workers; without it, or with a local context, `sqlDistributed` runs in this process.
     #[napi(constructor)]
-    pub fn new() -> Result<Self> {
-        let inner = Arc::new(AtomicSqlContext::new());
+    pub fn new(context: Option<&JsContext>) -> Result<Self> {
+        let inner = Arc::new(match context {
+            Some(context) => AtomicSqlContext::with_compute(Arc::clone(&context.inner)),
+            None => AtomicSqlContext::new(),
+        });
         let session = Arc::new(inner.inner().clone());
         Ok(Self { inner, session })
     }
@@ -843,6 +933,52 @@ impl JsSqlContext {
         Ok(JsDataFrame {
             inner: df,
             session: self.session.clone(),
+        })
+    }
+
+    /// Plan a query under read-only options. Returns a lazy `DataFrame`.
+    ///
+    /// Unlike `sql`, anything that is not a plain query is rejected: DDL (`CREATE EXTERNAL
+    /// TABLE`, `DROP`), DML (`INSERT`, `COPY ... TO`) and session statements (`SET`).
+    /// `SELECT`, `WITH`, `EXPLAIN` and `DESCRIBE` still work. Use this for SQL that comes
+    /// from an untrusted caller.
+    ///
+    /// @param query - SQL query string.
+    #[napi]
+    pub fn sql_read_only(&self, query: String) -> Result<JsDataFrame> {
+        let session = self.session.clone();
+        let df =
+            run_sql_async(
+                async move { session.sql_with_options(&query, read_only_options()).await },
+            )
+            .map_err(to_js_err)?;
+        Ok(JsDataFrame {
+            inner: df,
+            session: self.session.clone(),
+        })
+    }
+
+    /// Run a query under read-only options without blocking the event loop.
+    ///
+    /// The statement is checked as in `sqlReadOnly`, then executed on a background thread.
+    /// The result is cut to `maxRows` rows (`truncated` reports whether it was), and the
+    /// query is cancelled and rejected once `timeoutMs` elapses.
+    ///
+    /// @param query - SQL query string.
+    /// @param maxRows - Maximum number of rows to return.
+    /// @param timeoutMs - Wall-clock budget for planning and execution.
+    #[napi(ts_return_type = "Promise<ReadOnlyQueryResult>")]
+    pub fn query_read_only(
+        &self,
+        query: String,
+        max_rows: u32,
+        timeout_ms: u32,
+    ) -> AsyncTask<ReadOnlyQuery> {
+        AsyncTask::new(ReadOnlyQuery {
+            session: self.session.clone(),
+            query,
+            max_rows: max_rows as usize,
+            timeout: std::time::Duration::from_millis(u64::from(timeout_ms)),
         })
     }
 

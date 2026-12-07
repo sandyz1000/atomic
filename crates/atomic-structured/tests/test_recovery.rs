@@ -1,4 +1,5 @@
 //! 4c — Complete output mode and crash-recovery without double-emission.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,13 +98,12 @@ fn complete_emits_all() {
 
 #[test]
 fn no_double_emit() {
-    // A FileSink uses deterministic part-{epoch} names. After a restart that
-    // restores state, re-processing the same epoch overwrites its part file
-    // rather than producing a duplicate — so the output dir has one part per epoch.
+    // The checkpoint records the source position with the state. A restart over the same
+    // one-batch stream must not re-read the batch: the restored state is re-emitted
+    // unchanged (cnt=2), never merged a second time (cnt=4).
     let state_dir = tempfile::tempdir().unwrap();
-    let out_dir = tempfile::tempdir().unwrap();
 
-    let run = |out: &std::path::Path| {
+    let run = |sink: Arc<MemorySink>| {
         let source = Arc::new(QueueSource::from_batches(
             schema(),
             vec![vec![batch(&[100, 200], &["a", "a"], &[1, 1])]],
@@ -117,22 +117,56 @@ fn no_double_emit() {
             .output_mode(OutputMode::Complete)
             .trigger(Trigger::Once)
             .checkpoint(state_dir.path())
-            .format(Arc::new(FileSink::new(out)))
+            .format(sink)
             .start(&ssc)
             .unwrap();
     };
 
-    run(out_dir.path()); // first run
-    run(out_dir.path()); // restart: restores state, re-emits epoch 0 (overwrites part-0)
+    run(Arc::new(MemorySink::new())); // first run
+    let restarted = Arc::new(MemorySink::new());
+    run(restarted.clone()); // restart: restores state and source position
 
-    let parts: Vec<_> = std::fs::read_dir(out_dir.path())
+    let last = restarted
+        .batches()
+        .into_iter()
+        .next_back()
+        .expect("no emission");
+    let cnt = last
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(cnt.value(0), 2, "batch was applied twice after restart");
+}
+
+#[test]
+fn rerun_keeps_parts() {
+    // Without a checkpoint each run is a new query id, so a rerun writes its own part
+    // files instead of overwriting the previous run's batch 0.
+    let out_dir = tempfile::tempdir().unwrap();
+    let run = || {
+        let source = Arc::new(QueueSource::from_batches(
+            schema(),
+            vec![vec![batch(&[100, 200], &["a", "a"], &[1, 1])]],
+        ));
+        let ssc = streaming_ctx();
+        StreamingDataFrame::read_stream(source)
+            .window("ts", Duration::from_millis(1000))
+            .group_by(&["user"])
+            .aggregate(aggs())
+            .write_stream()
+            .output_mode(OutputMode::Complete)
+            .trigger(Trigger::Once)
+            .format(Arc::new(FileSink::new(out_dir.path())))
+            .start(&ssc)
+            .unwrap();
+    };
+    run();
+    run();
+    let parts = std::fs::read_dir(out_dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with("part-"))
-        .collect();
-    assert_eq!(
-        parts.len(),
-        1,
-        "expected a single part file (no double-emit)"
-    );
+        .count();
+    assert_eq!(parts, 2, "second run overwrote the first run's output");
 }

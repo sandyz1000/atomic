@@ -26,7 +26,16 @@ impl<T: Data, U: Data> CartesianRdd<T, U> {
         rdd1: Arc<dyn Rdd<Item = T>>,
         rdd2: Arc<dyn Rdd<Item = U>>,
     ) -> CartesianRdd<T, U> {
-        let vals = Arc::new(RddVals::new(id));
+        // Both parents are narrow dependencies: without them the planner and
+        // `reduce_side_shuffles` cannot see a shuffle (or a staged plan) behind either side.
+        let mut vals = RddVals::new(id);
+        vals.dependencies.push(Dependency::OneToOne {
+            rdd_base: rdd1.get_rdd_base(),
+        });
+        vals.dependencies.push(Dependency::OneToOne {
+            rdd_base: rdd2.get_rdd_base(),
+        });
+        let vals = Arc::new(vals);
         let num_partitions_in_rdd2 = rdd2.number_of_splits();
         CartesianRdd {
             vals,

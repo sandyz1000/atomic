@@ -1,5 +1,6 @@
 // Return-typed `task_fn!` closures need block bodies; clippy's unused_braces is a false positive.
 #![allow(unused_braces)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 /// Simplest `#[task]` example — double, filter, and sum a dataset.
 ///

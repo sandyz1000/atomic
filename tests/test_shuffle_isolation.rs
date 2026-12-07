@@ -19,6 +19,7 @@
 // `.await` to run shuffle scenarios one at a time; the lock is never contended
 // on the async path here.
 #![allow(clippy::await_holding_lock)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 // Register the shuffle handler for (String, i32) pairs.
 // This must appear at binary-level scope — once per KV type used with shuffle.

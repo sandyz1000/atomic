@@ -1,3 +1,4 @@
+use crate::scalars::IntoPyInfallible;
 use std::sync::Arc;
 
 use atomic_data::distributed::{PythonTaskPayload, Step, StepKind, TaskAction, TaskRuntime};
@@ -27,8 +28,7 @@ impl PyRdd {
             return Self::collect_distributed(py, result_bytes);
         }
         Ok(
-            PyList::new(py, self.elements.iter().map(|e| e.bind(py).clone()))
-                .unwrap()
+            PyList::new(py, self.elements.iter().map(|e| e.bind(py).clone()))?
                 .into_any()
                 .unbind(),
         )
@@ -52,11 +52,12 @@ impl PyRdd {
     }
 
     /// Return the first `n` elements as a Python list.
-    pub fn take(&self, py: Python, n: usize) -> Py<PyAny> {
-        PyList::new(py, self.elements.iter().take(n).map(|e| e.bind(py).clone()))
-            .unwrap()
-            .into_any()
-            .unbind()
+    pub fn take(&self, py: Python, n: usize) -> PyResult<Py<PyAny>> {
+        Ok(
+            PyList::new(py, self.elements.iter().take(n).map(|e| e.bind(py).clone()))?
+                .into_any()
+                .unbind(),
+        )
     }
 
     /// Aggregate all elements using `f(acc, element) -> acc`.
@@ -82,7 +83,7 @@ impl PyRdd {
             };
             self.push_op(py, op)?;
 
-            let staged = self.staged.as_ref().unwrap();
+            let staged = self.staged_pipeline()?;
             let result_bytes = self
                 .context
                 .dispatch_pipeline(
@@ -148,7 +149,7 @@ impl PyRdd {
             };
             self.push_op(py, op)?;
 
-            let staged = self.staged.as_ref().unwrap();
+            let staged = self.staged_pipeline()?;
             let result_bytes = self
                 .context
                 .dispatch_pipeline(
@@ -479,7 +480,7 @@ impl PyRdd {
         let elements = self.materialized_elements(py)?;
         let dict = PyDict::new(py);
         if elements.is_empty() {
-            let nan = f64::NAN.into_pyobject(py).unwrap().into_any().unbind();
+            let nan = f64::NAN.into_py_infallible(py);
             for key in &["count", "mean", "sum", "min", "max", "variance", "stdev"] {
                 dict.set_item(*key, &nan)?;
             }
@@ -497,13 +498,13 @@ impl PyRdd {
         let m2: f64 = nums.iter().map(|x| (x - mean) * (x - mean)).sum();
         let variance = m2 / count as f64;
         let stdev = variance.sqrt();
-        dict.set_item("count", count.into_pyobject(py).unwrap())?;
-        dict.set_item("mean", mean.into_pyobject(py).unwrap())?;
-        dict.set_item("sum", sum.into_pyobject(py).unwrap())?;
-        dict.set_item("min", min.into_pyobject(py).unwrap())?;
-        dict.set_item("max", max.into_pyobject(py).unwrap())?;
-        dict.set_item("variance", variance.into_pyobject(py).unwrap())?;
-        dict.set_item("stdev", stdev.into_pyobject(py).unwrap())?;
+        dict.set_item("count", count)?;
+        dict.set_item("mean", mean)?;
+        dict.set_item("sum", sum)?;
+        dict.set_item("min", min)?;
+        dict.set_item("max", max)?;
+        dict.set_item("variance", variance)?;
+        dict.set_item("stdev", stdev)?;
         Ok(dict.into_any().unbind())
     }
 
@@ -662,20 +663,34 @@ impl PyRdd {
                 let idx: usize = rng
                     .call_method1("randint", (&zero, &n_minus))?
                     .extract::<i64>()? as usize;
-                result.push(source[idx].clone_ref(py));
+                let element = source.get(idx).ok_or_else(|| {
+                    pyo3::exceptions::PyIndexError::new_err(format!(
+                        "random index {idx} is outside the {n} elements"
+                    ))
+                })?;
+                result.push(element.clone_ref(py));
             }
             Ok(PyList::new(py, result.iter().map(|e| e.bind(py).clone()))?
                 .into_any()
                 .unbind())
         } else {
             let take = num.min(source.len());
-            let range_list =
-                PyList::new(py, (0..source.len()).map(|i| i.into_pyobject(py).unwrap()))?;
+            let range_list = PyList::new(py, 0..source.len())?;
             let take_obj = take.into_pyobject(py)?;
             let indices: Vec<usize> = rng
                 .call_method1("sample", (&range_list, &take_obj))?
                 .extract()?;
-            let result: Vec<Py<PyAny>> = indices.iter().map(|&i| source[i].clone_ref(py)).collect();
+            let result = indices
+                .iter()
+                .map(|&i| {
+                    source.get(i).map(|e| e.clone_ref(py)).ok_or_else(|| {
+                        pyo3::exceptions::PyIndexError::new_err(format!(
+                            "sampled index {i} is outside the {} elements",
+                            source.len()
+                        ))
+                    })
+                })
+                .collect::<PyResult<Vec<Py<PyAny>>>>()?;
             Ok(PyList::new(py, result.iter().map(|e| e.bind(py).clone()))?
                 .into_any()
                 .unbind())

@@ -8,9 +8,10 @@
 
 use atomic_compute::__macro_support::{BinaryTask, UnaryTask};
 
+use crate::error::{GraphError, GraphResult};
 use crate::graph::Graph;
-use atomic_data::distributed::WireSerde;
 use crate::topology::{EdgeTriplet, VertexId};
+use atomic_data::distributed::WireSerde;
 
 type VertexVal<VD, A> = (VD, Option<A>);
 type VertexPair<VD, A> = (VertexId, VertexVal<VD, A>);
@@ -32,6 +33,10 @@ type Converged<'a, VD> = &'a dyn Fn(&[(VertexId, VD)], &[(VertexId, VD)]) -> boo
 /// The loop stops early when a superstep produces no messages. Vertex and message
 /// sets are materialized each superstep to bound lineage growth.
 ///
+/// # Errors
+/// A failed job stops the loop with [`GraphError::Superstep`]; it is never read as
+/// "no messages, converged".
+///
 /// `send` and `vprog` are registered `#[task]`s (`Copy` zero-sized markers); `merge`
 /// is a commutative-associative combiner.
 pub fn run<VD, ED, A, SendT, MergeF, VProgT>(
@@ -40,7 +45,7 @@ pub fn run<VD, ED, A, SendT, MergeF, VProgT>(
     send: SendT,
     merge: MergeF,
     vprog: VProgT,
-) -> Graph<VD, ED>
+) -> GraphResult<Graph<VD, ED>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -66,7 +71,7 @@ pub fn run_until_convergence<VD, ED, A, SendT, MergeF, VProgT>(
     merge: MergeF,
     vprog: VProgT,
     converged: Converged<'_, VD>,
-) -> Graph<VD, ED>
+) -> GraphResult<Graph<VD, ED>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -95,7 +100,7 @@ fn run_loop<VD, ED, A, SendT, MergeF, VProgT>(
     merge: MergeF,
     vprog: VProgT,
     converged: Option<Converged<'_, VD>>,
-) -> Graph<VD, ED>
+) -> GraphResult<Graph<VD, ED>>
 where
     VD: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
     ED: Clone + std::fmt::Debug + Send + Sync + 'static + WireSerde,
@@ -108,19 +113,20 @@ where
     let ctx = graph.context().clone();
     // Cap fan-out at the vertex count so small graphs don't over-shuffle.
     let n = (ctx.default_parallelism() as u64)
-        .min(graph.num_vertices())
+        .min(graph.num_vertices()?)
         .max(1) as usize;
     let edges = graph.edges.clone();
     let mut vertices = graph.vertices.clone();
     // The prior superstep's vertex set, kept only when a convergence test is active.
     let mut prev: Option<Vec<(VertexId, VD)>> = None;
 
-    for _ in 0..max_iterations {
+    for superstep in 0..max_iterations {
+        let job_failed = |source| GraphError::Superstep { superstep, source };
         let g = Graph::from_rdds(ctx.clone(), vertices.clone(), edges.clone());
         let msgs = g.aggregate_messages::<A, SendT, MergeF>(send, merge);
 
         // Materialize messages: detect convergence and bound lineage.
-        let msg_vec = msgs.collect().unwrap_or_default();
+        let msg_vec = msgs.collect().map_err(job_failed)?;
         if msg_vec.is_empty() {
             break;
         }
@@ -131,7 +137,7 @@ where
         let vv = joined
             .map_task::<(VertexId, VD), VProgT>(vprog)
             .collect()
-            .unwrap_or_default();
+            .map_err(job_failed)?;
 
         let stop = match (converged, &prev) {
             (Some(test), Some(before)) => test(before, &vv),
@@ -151,5 +157,5 @@ where
         }
     }
 
-    Graph::from_rdds(ctx, vertices, edges)
+    Ok(Graph::from_rdds(ctx, vertices, edges))
 }

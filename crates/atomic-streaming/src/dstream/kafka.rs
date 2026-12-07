@@ -87,7 +87,7 @@ impl DStreamBase for KafkaInputDStream {
         let buffer = self.buffer.clone();
         let stop = self.stop_flag.clone();
 
-        let handle = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name(format!("kafka-receiver-{}", self.state.stream_id))
             .spawn(move || {
                 let consumer: BaseConsumer = match ClientConfig::new()
@@ -121,9 +121,12 @@ impl DStreamBase for KafkaInputDStream {
                     }
                 }
             })
-            .expect("failed to spawn kafka receiver thread");
+            ;
 
-        *self.consumer_handle.lock() = Some(handle);
+        match spawned {
+            Ok(handle) => *self.consumer_handle.lock() = Some(handle),
+            Err(e) => log::error!("KafkaInputDStream: failed to spawn the receiver thread: {e}"),
+        }
     }
 
     fn stop(&self) {

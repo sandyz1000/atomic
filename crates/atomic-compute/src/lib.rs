@@ -39,6 +39,7 @@
 //! - **Distributed** (`Config::distributed(workers)`) — partitions are dispatched as
 //!   [`TaskEnvelope`](atomic_data::distributed::TaskEnvelope)s over TCP to remote workers.
 //!   Workers run the same binary with `--worker --port N`.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 // `atomic-runtime-macros`' proc-macros generate hardcoded `::atomic_compute::...` paths (see
 // `__macro_support` below). `builtin_tasks/*.rs` calls those macros from inside this crate
@@ -56,8 +57,10 @@ pub mod io;
 pub mod rdd;
 pub mod registry;
 pub mod runtimes;
+pub mod sandbox;
+pub mod task_cancel;
 pub mod task_traits;
-pub mod tls;
+pub use atomic_data::tls;
 
 // Feature-gate macros (`cfg_x!`/`cfg_not_x!`, item positions only — see that crate's
 // `lib.rs` and the `atomic-rust-standards` skill for the convention and why there's no
@@ -74,19 +77,23 @@ pub use atomic_data::{
 /// mechanism); this module is what makes that path resolve.
 pub mod __macro_support {
     pub use crate::registry::{
-        CombineKeyEntry, PartitionerEntry, ShuffleKeyEntry, StateMergeEntry, TaskEntry,
-        combine_handler, combine_lift_handler, shuffle_map_handler, sort_shuffle_map_handler,
+        CombineKeyEntry, JoinKeyEntry, PartitionerEntry, ShuffleKeyEntry, StateMergeEntry,
+        TaskEntry, combine_handler, combine_lift_handler, count_keys_handler, key_unit_handler,
+        reduce_group_handler, reduce_join_handler, reduce_keys_handler, reduce_merge_handler,
+        reduce_passthrough_handler, reduce_sort_handler, shuffle_map_handler, sort_sample_handler,
+        sort_shuffle_map_handler,
     };
     pub use crate::task_traits::{AggregateTask, BinaryTask, PartitionTask, UnaryTask};
     pub use atomic_data::distributed::{TaskAction, WireDecode, WireEncode};
+    pub use atomic_data::error::DataResult;
     pub use atomic_data::partitioner::{NamedPartitioner, Partitioner, TypedPartitioner};
     pub use inventory;
 }
 
 pub use atomic_runtime_macros::{
     register_aggregate_task, register_binary_task, register_combine, register_combine_lift,
-    register_partition_task, register_partitioner, register_shuffle_map, register_sort_shuffle_map,
-    register_state_merge, task, task_fn,
+    register_join, register_partition_task, register_partitioner, register_shuffle_map,
+    register_sort_shuffle_map, register_state_merge, task, task_fn,
 };
 
 pub use atomic_scheduler::{ResourceProfile, WorkerAllocator};

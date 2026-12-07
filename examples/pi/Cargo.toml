@@ -2,6 +2,8 @@
 name = "pi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "pi"
@@ -10,3 +12,6 @@ path = "src/main.rs"
 [dependencies]
 atomic-compute.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

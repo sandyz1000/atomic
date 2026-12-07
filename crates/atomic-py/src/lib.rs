@@ -1,9 +1,15 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
 mod context;
 mod distributed_vars;
 mod graph;
 pub(crate) mod parallel;
 mod rdd;
+mod sandbox;
+mod scalars;
 mod sql;
+mod sql_distributed;
+mod sql_script_udf;
 mod streaming;
 mod structured;
 
@@ -14,6 +20,7 @@ use distributed_vars::{PyAccumulator, PyBroadcastVar};
 use graph::PyGraph;
 use parallel::run_partition;
 use rdd::{PyRdd, verify_picklable};
+use sandbox::{sandbox_dry_run, sandbox_transform, sandbox_validate};
 use sql::{PyDataFrame, PySqlContext};
 use streaming::{PyBatchQueue, PyDStream, PyStreamingContext};
 use structured::{
@@ -77,7 +84,12 @@ fn atomic(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStreamingQuery>()?;
     m.add_class::<PyAgg>()?;
     m.add_class::<PySink>()?;
+    sql_distributed::add_exceptions(m)?;
+    sql_script_udf::add_exceptions(m)?;
     m.add_function(wrap_pyfunction!(verify_picklable, m)?)?;
     m.add_function(wrap_pyfunction!(run_partition, m)?)?;
+    m.add_function(wrap_pyfunction!(sandbox_transform, m)?)?;
+    m.add_function(wrap_pyfunction!(sandbox_dry_run, m)?)?;
+    m.add_function(wrap_pyfunction!(sandbox_validate, m)?)?;
     Ok(())
 }

@@ -4,6 +4,13 @@ use std::io;
 use std::path::Path;
 
 /// Serializable checkpoint state for a streaming application.
+///
+/// A checkpoint records **batch timing only**: when it was taken, the batch duration and
+/// the last batch whose jobs all completed. It does not persist DStream operator state
+/// such as `update_state_by_key` / `map_with_state` values or windowed batch history, whose
+/// state types and update closures are arbitrary and cannot be serialized. After a restart
+/// those operators begin empty; keep durable aggregates in the structured-streaming
+/// engine, whose checkpoints carry state, source offsets and the watermark.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Checkpoint {
     /// The batch time at which this checkpoint was taken (ms since UNIX epoch).
@@ -12,13 +19,14 @@ pub struct Checkpoint {
     pub batch_duration_ms: u64,
     /// Path to the checkpoint directory.
     pub checkpoint_dir: String,
-    /// Batch times that were in progress when the checkpoint was written.
-    pub pending_batch_times: Vec<u64>,
     /// The last batch time for which all jobs completed successfully.
     pub last_completed_batch_time_ms: Option<u64>,
 }
 
 impl Checkpoint {
+    /// Whether a checkpoint carries DStream operator state. It does not: see the type docs.
+    pub const PERSISTS_OPERATOR_STATE: bool = false;
+
     pub fn new(
         checkpoint_time_ms: u64,
         batch_duration_ms: u64,
@@ -29,14 +37,8 @@ impl Checkpoint {
             checkpoint_time_ms,
             batch_duration_ms,
             checkpoint_dir: checkpoint_dir.into(),
-            pending_batch_times: Vec::new(),
             last_completed_batch_time_ms,
         }
-    }
-
-    pub fn resume_from_batch_ms(&self) -> Option<u64> {
-        self.last_completed_batch_time_ms
-            .map(|t| t + self.batch_duration_ms)
     }
 
     pub fn write(&self, dir: &Path) -> io::Result<()> {

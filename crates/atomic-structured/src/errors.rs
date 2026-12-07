@@ -18,6 +18,11 @@ pub enum StructuredError {
     Unsupported(String),
     /// Checkpoint read/write failure.
     Checkpoint(String),
+    /// A checkpoint directory was configured for a query whose engine cannot persist its
+    /// state, so a restart would silently lose it. The payload names the engine.
+    CheckpointUnsupported(String),
+    /// A crash deliberately injected by a [`CrashInjector`](crate::crash_point::CrashInjector).
+    InjectedCrash(crate::crash_point::CrashPoint),
 }
 
 impl fmt::Display for StructuredError {
@@ -28,6 +33,10 @@ impl fmt::Display for StructuredError {
             StructuredError::Source(m) => write!(f, "source error: {m}"),
             StructuredError::Unsupported(m) => write!(f, "unsupported: {m}"),
             StructuredError::Checkpoint(m) => write!(f, "checkpoint error: {m}"),
+            StructuredError::CheckpointUnsupported(m) => {
+                write!(f, "checkpointing is not supported by the {m} engine")
+            }
+            StructuredError::InjectedCrash(p) => write!(f, "injected crash at {p:?}"),
         }
     }
 }

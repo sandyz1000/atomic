@@ -70,11 +70,16 @@ pub fn make_server_config(
     let key = load_private_key(key_path)?;
     let ca_store = load_ca(ca_path)?;
 
-    let client_auth = rustls::server::WebPkiClientVerifier::builder(Arc::new(ca_store))
-        .build()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let client_auth = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(ca_store),
+        atomic_data::tls::crypto_provider(),
+    )
+    .build()
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    let cfg = ServerConfig::builder()
+    let cfg = ServerConfig::builder_with_provider(atomic_data::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         .with_client_cert_verifier(client_auth)
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -97,7 +102,9 @@ pub fn make_client_config(
     let key = load_private_key(key_path)?;
     let ca_store = load_ca(ca_path)?;
 
-    let cfg = ClientConfig::builder()
+    let cfg = ClientConfig::builder_with_provider(atomic_data::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
         .with_root_certificates(ca_store)
         .with_client_auth_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;

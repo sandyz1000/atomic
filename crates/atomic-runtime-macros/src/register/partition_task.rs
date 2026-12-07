@@ -18,7 +18,7 @@ impl Parse for PartitionTaskInput {
     }
 }
 
-/// Register a [`PartitionTask`](atomic_compute::task_traits::PartitionTask) as a
+/// Register a `PartitionTask` as a
 /// dispatchable builtin, keyed by its `NAME`. Handles the `Map` / `Collect` actions by
 /// decoding the partition into a `Vec`, running `PartitionTask::transform` (which reads
 /// the op `payload`), and re-encoding. Use this for whole-partition reductions with no

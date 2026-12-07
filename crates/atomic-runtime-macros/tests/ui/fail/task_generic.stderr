@@ -1,0 +1,5 @@
+error: #[task] functions cannot be generic; register one task per concrete type
+ --> tests/ui/fail/task_generic.rs:4:12
+  |
+4 | fn identity<T>(x: T) -> T {
+  |            ^^^

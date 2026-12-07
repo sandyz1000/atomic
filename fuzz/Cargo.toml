@@ -1,0 +1,65 @@
+[package]
+name = "atomic-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+atomic-data = { path = "../crates/atomic-data" }
+tokio = { version = "1", features = ["rt", "io-util"] }
+
+# Not part of the root workspace: fuzz builds use nightly and sanitizer flags.
+[workspace]
+
+[[bin]]
+name = "parse_transport_header"
+path = "fuzz_targets/parse_transport_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "read_transport_frame"
+path = "fuzz_targets/read_transport_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_envelope"
+path = "fuzz_targets/task_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_result_envelope"
+path = "fuzz_targets/task_result_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "worker_capabilities"
+path = "fuzz_targets/worker_capabilities.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shuffle_reduce_payload"
+path = "fuzz_targets/shuffle_reduce_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_stage_payload"
+path = "fuzz_targets/sql_stage_payload.rs"
+test = false
+doc = false
+bench = false

@@ -51,10 +51,11 @@ pub trait ShuffleCache: Send + Sync + Debug {
                 if let Some(idx_bytes) = self.get(&(shuffle_id, map_id, SHUFFLE_INDEX_KEY)) {
                     // Consolidated layout: size is the span between adjacent offsets.
                     match Vec::<u64>::decode_wire(&idx_bytes) {
-                        Ok(index) if reduce_id + 1 < index.len() => {
-                            index[reduce_id + 1] - index[reduce_id]
-                        }
-                        _ => 0,
+                        Ok(index) => match (index.get(reduce_id), index.get(reduce_id + 1)) {
+                            (Some(start), Some(end)) => end.saturating_sub(*start),
+                            _ => 0,
+                        },
+                        Err(_) => 0,
                     }
                 } else {
                     // Legacy per-bucket layout.
@@ -109,12 +110,12 @@ pub fn get_consolidated_or_bucket(
 ) -> Option<Vec<u8>> {
     if let Some(idx_bytes) = cache.get(&(shuffle_id, map_id, SHUFFLE_INDEX_KEY)) {
         let index: Vec<u64> = Vec::<u64>::decode_wire(&idx_bytes).ok()?;
-        if reduce_id + 1 >= index.len() {
-            return None;
-        }
-        let start = index[reduce_id] as usize;
-        let end = index[reduce_id + 1] as usize;
-        return cache.get_slice(&(shuffle_id, map_id, SHUFFLE_DATA_KEY), start, end - start);
+        // `reduce_id` comes straight from a fetch request.
+        let next = reduce_id.checked_add(1)?;
+        let start = usize::try_from(*index.get(reduce_id)?).ok()?;
+        let end = usize::try_from(*index.get(next)?).ok()?;
+        let len = end.checked_sub(start)?;
+        return cache.get_slice(&(shuffle_id, map_id, SHUFFLE_DATA_KEY), start, len);
     }
     cache.get(&(shuffle_id, map_id, reduce_id))
 }
@@ -358,6 +359,31 @@ mod tests {
             cache.bytes_for_reduce_partition(0, 1, 2),
             enc(&[(2, 20), (3, 30)]).len() as u64
         );
+    }
+
+    #[test]
+    fn test_hostile_reduce_id() {
+        use crate::distributed::WireEncode;
+        let cache = DashMapShuffleCache::default();
+        cache.insert((0, 0, SHUFFLE_DATA_KEY), vec![1, 2, 3, 4]);
+        cache.insert(
+            (0, 0, SHUFFLE_INDEX_KEY),
+            vec![0u64, 2, 4].encode_wire().unwrap(),
+        );
+        assert_eq!(
+            get_consolidated_or_bucket(&cache, 0, 0, 1),
+            Some(vec![3, 4])
+        );
+        // A reduce id from the network can be anything, including usize::MAX.
+        assert_eq!(get_consolidated_or_bucket(&cache, 0, 0, 2), None);
+        assert_eq!(get_consolidated_or_bucket(&cache, 0, 0, usize::MAX), None);
+        // An index that runs backwards must not underflow.
+        cache.insert((0, 1, SHUFFLE_DATA_KEY), vec![1, 2, 3, 4]);
+        cache.insert(
+            (0, 1, SHUFFLE_INDEX_KEY),
+            vec![0u64, 3, 1].encode_wire().unwrap(),
+        );
+        assert_eq!(get_consolidated_or_bucket(&cache, 0, 1, 1), None);
     }
 
     #[test]

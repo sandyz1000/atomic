@@ -8,6 +8,7 @@
 //!
 //! It lives in its own test binary so clearing the global store cannot race with
 //! the other distributed-state tests (separate process = separate store).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,17 +58,24 @@ fn cells(sink: &MemorySink) -> Vec<(i64, String, i64)> {
 fn distributed_recovers_state() {
     let ckpt = tempfile::tempdir().unwrap();
 
-    let run = |events: &[i64]| -> Arc<MemorySink> {
-        let users: Vec<&str> = events.iter().map(|_| "a").collect();
-        let batch = RecordBatch::try_new(
+    // One logical stream of two batches. Each run is a fresh process over the same stream:
+    // the checkpointed source position makes run 2 read only the second batch.
+    let run = || -> Arc<MemorySink> {
+        let batch = |events: &[i64]| {
+            let users: Vec<&str> = events.iter().map(|_| "a").collect();
+            RecordBatch::try_new(
+                schema(),
+                vec![
+                    Arc::new(Int64Array::from(events.to_vec())),
+                    Arc::new(StringArray::from(users)),
+                ],
+            )
+            .unwrap()
+        };
+        let source = Arc::new(QueueSource::from_batches(
             schema(),
-            vec![
-                Arc::new(Int64Array::from(events.to_vec())),
-                Arc::new(StringArray::from(users)),
-            ],
-        )
-        .unwrap();
-        let source = Arc::new(QueueSource::from_batches(schema(), vec![vec![batch]]));
+            vec![vec![batch(&[100, 200])], vec![batch(&[300])]],
+        ));
         let sink = Arc::new(MemorySink::new());
         let ssc = StreamingContext::new(Context::local().unwrap(), Duration::from_millis(50));
         StreamingDataFrame::read_stream(source)
@@ -86,7 +94,7 @@ fn distributed_recovers_state() {
     };
 
     // First run: two events land in window 0 for user "a".
-    let s1 = run(&[100, 200]);
+    let s1 = run();
     assert_eq!(cells(&s1), vec![(0, "a".to_string(), 2)]);
 
     // Simulate a worker restart: the in-memory shard state is gone, but the
@@ -95,6 +103,6 @@ fn distributed_recovers_state() {
 
     // Second run with the same checkpoint dir: cold shards reload from disk, so the
     // new event accumulates onto the recovered count (2 + 1 = 3).
-    let s2 = run(&[300]);
+    let s2 = run();
     assert_eq!(cells(&s2), vec![(0, "a".to_string(), 3)]);
 }

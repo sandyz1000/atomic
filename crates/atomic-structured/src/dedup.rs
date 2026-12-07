@@ -1,9 +1,9 @@
 //! Deduplication within a watermark: drop repeated rows keyed by a column set, keeping the
 //! first occurrence, and evict per-key state once the event-time watermark passes it.
 //!
-//! Mirrors Spark's `dropDuplicatesWithinWatermark`. State stays bounded because a key whose
+//! State stays bounded because a key whose
 //! last-seen event time falls below the watermark is forgotten; a later duplicate past the
-//! watermark is treated as new (the same bound-vs-exactness trade-off Spark makes).
+//! watermark is treated as new (a deliberate bound-versus-exactness trade-off).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -92,7 +92,11 @@ impl DedupEngine {
 }
 
 impl BatchEngine for DedupEngine {
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn kind(&self) -> &'static str {
+        "deduplication"
+    }
+
+    fn process(&self, epoch: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let batches = self.source.next_batch(epoch);
         let mut out = Vec::new();
         let mut seen = self.seen.lock();

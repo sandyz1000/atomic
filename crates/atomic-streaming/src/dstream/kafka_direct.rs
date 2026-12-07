@@ -6,8 +6,9 @@
 //! controls exactly which offsets each batch reads.
 //!
 //! Advantages over the receiver model:
-//! - Replayable: offsets are checkpointed; on restart or worker loss the same range
-//!   is re-consumed (at-least-once delivery).
+//! - Replayable: the driver tracks the committed offsets; after a worker loss the same range
+//!   is re-consumed (at-least-once delivery). A DStream checkpoint holds timing only, so the
+//!   offsets are not restored after a driver restart.
 //! - Consistent hashing pins each Kafka partition to a preferred worker so the
 //!   rdkafka metadata cache stays warm across batches.
 //! - No block manager — consume is an ordinary `TaskEnvelope` pipeline.
@@ -300,6 +301,7 @@ impl InputStreamBase for DirectKafkaInputDStream {}
 /// In distributed mode, `extract_staged_pipeline()` returns the pre-built
 /// `KafkaConsume` op chain so `Context::collect_rdd` dispatches it to workers.
 /// In local mode, `compute(part)` fetches directly from Kafka.
+#[derive(Clone)]
 pub struct DirectKafkaBatchRdd {
     id: usize,
     brokers: String,
@@ -359,11 +361,11 @@ impl Rdd for DirectKafkaBatchRdd {
     type Item = String;
 
     fn get_rdd(&self) -> Arc<dyn Rdd<Item = Self::Item>> {
-        unimplemented!("DirectKafkaBatchRdd is not cloneable as Arc; use collect_rdd")
+        Arc::new(self.clone())
     }
 
     fn get_rdd_base(&self) -> Arc<dyn RddBase> {
-        unimplemented!("DirectKafkaBatchRdd: use get_rdd_id directly")
+        Arc::new(self.clone())
     }
 
     fn compute(

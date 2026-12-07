@@ -18,6 +18,7 @@
 //! kubectl get pods -l atomic.dev/role=worker
 //! ```
 #![cfg(feature = "k8s")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::Ipv4Addr;
 

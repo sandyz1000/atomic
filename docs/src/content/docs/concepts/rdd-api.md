@@ -42,7 +42,8 @@ let result = ctx
 ## Actions
 
 Actions run the DAG and return to the driver. In distributed mode they dispatch
-the staged pipeline and aggregate the results.
+the staged pipeline and aggregate the results on the driver. Source data is produced
+and encoded on the driver. See the [Execution Matrix](/architecture/execution-matrix/).
 
 | Action | Returns |
 |---|---|
@@ -67,7 +68,13 @@ RDDs of `(K, V)` pairs support keyed operations. The keyed reductions and joins
 are shuffle-based: they redistribute data by key across two stages rather than
 collecting the full dataset to the driver. The reductions take a registered task,
 like the narrow transforms — there is no closure form, so a job runs identically
-in local and distributed mode.
+in local and distributed mode. In distributed mode both sides of a shuffle run on
+workers when its reduce is a registered task: reduce tasks read their buckets from the
+other workers and continue into the next `_task` steps and the next shuffle, so a chain of
+shuffles never routes its rows through the driver. A closure reducer (`combine_by_key`, an
+unnamed `partition_by`) reduces on the driver. Joins need `register_join!(K, V, W)` and
+sorts `register_sort_shuffle_map!(K, V)`. See the
+[Execution Matrix](/architecture/execution-matrix/) and [Shuffle](/architecture/shuffle/).
 
 | Method | Trait | Description |
 |---|---|---|
@@ -122,7 +129,13 @@ For shuffle operations, register the key-value handler once in your binary:
 atomic_compute::register_shuffle_map!(String, u32);
 // For Ord keys used with sort_by_key:
 atomic_compute::register_sort_shuffle_map!(i64, f64);
+// For a join of (K, V) with (K, W), next to the two registrations above:
+atomic_compute::register_join!(String, u32, f64);
+// For distinct, subtract and intersection over elements of type T:
+atomic_compute::register_shuffle_map!(String, ());
 ```
+
+Without `register_join!` a join still runs, with its two shuffles reduced on the driver.
 
 ## Persist and cache
 

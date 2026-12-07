@@ -8,15 +8,17 @@
 //! Rust requires every `#[proc_macro]` / `#[proc_macro_attribute]` function to live
 //! at the crate root (empirically confirmed — the compiler rejects any other
 //! placement), so each module below exposes a plain `expand` function holding the
-//! actual codegen and this file re-exports it through a one-line tagged wrapper —
-//! the same shape `thiserror-impl`/`syn`'s derive macros use, not a `_impl`-suffixed
-//! double of the same name. The 6 `register_*!` macros' `expand` fns live under
+//! actual codegen and this file re-exports it through a one-line tagged wrapper, the
+//! same shape `thiserror-impl` and `syn`'s derive macros use. The 9 `register_*!` macros' `expand` fns live under
 //! `register/` (grouped by their shared prefix); `task`/`task_fn` stay at the top
 //! level since they don't share that prefix with anything else.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 use proc_macro::TokenStream;
 
 mod body_hash;
+#[cfg(test)]
+mod expansion_tests;
 mod register;
 mod shape;
 mod task;
@@ -40,6 +42,11 @@ pub fn register_shuffle_map(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn register_sort_shuffle_map(input: TokenStream) -> TokenStream {
     register::shuffle_map::expand_sort(input)
+}
+
+#[proc_macro]
+pub fn register_join(input: TokenStream) -> TokenStream {
+    register::join::expand(input)
 }
 
 #[proc_macro]

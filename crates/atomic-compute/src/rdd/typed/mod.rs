@@ -1,17 +1,25 @@
 use crate::rdd::cached::CachedRdd;
 use crate::rdd::cartesian::CartesianRdd;
 use crate::rdd::coalesced::CoalescedRdd;
+use crate::rdd::failed::FailedRdd;
 use crate::rdd::flatmapper::FlatMapperRdd;
 use crate::rdd::map_partitions::{MapPartitionsPairRdd, MapPartitionsRdd};
 use crate::rdd::mapper::MapperRdd;
-use crate::rdd::parallel_collection::ParallelCollection;
 use crate::rdd::partitionwise_sampled::PartitionwiseSampledRdd;
+use crate::rdd::staged::{ShuffleSource, StagedPlan, StagedRdd};
+use crate::rdd::worker_reduced::WorkerReducedRdd;
+use crate::registry::{
+    COUNT_KEYS_SUFFIX, KEY_UNIT_SUFFIX, KEYS_SUFFIX, PASSTHROUGH_SUFFIX, SAMPLE_SUFFIX,
+    SORT_SUFFIX, TASK_REGISTRY,
+};
+use atomic_data::rdd::{ShuffleReduceInput, ShuffleReduceStage};
 
 use crate::task_traits::{AggregateTask, BinaryTask, UnaryTask};
 use atomic_data::cache::StorageLevel;
 use atomic_data::dependency::Dependency;
 use atomic_data::distributed::{
-    EngineAction, Step, StepKind, TaskAction, TaskRuntime, WireDecode, WireEncode, WireSerde,
+    EngineAction, JoinKind, ReduceKind, Step, StepKind, TaskAction, TaskRuntime, WireDecode,
+    WireEncode, WireSerde,
 };
 use atomic_data::error::DataError;
 use atomic_data::partitioner::Partitioner;
@@ -33,15 +41,6 @@ mod sort;
 mod task_api;
 mod transforms;
 
-/// Accumulated steps waiting to be dispatched to workers as a single pipeline.
-///
-/// `source_partitions[i]` holds the rkyv-encoded `Vec<T>` for partition `i`.
-/// `steps` is the ordered list of operations to apply on each partition.
-struct StagedPipeline {
-    source_partitions: Vec<Vec<u8>>,
-    steps: Vec<Step>,
-}
-
 pub type RddRef<T> = Arc<dyn Rdd<Item = T>>;
 
 /// Typed RDD wrapper that provides transformation and action methods.
@@ -50,8 +49,10 @@ pub type RddRef<T> = Arc<dyn Rdd<Item = T>>;
 /// TypedRdd provides methods that can be chained naturally without type erasure issues.
 ///
 /// In distributed mode, `_task` transformations accumulate steps lazily into a
-/// `StagedPipeline` and only dispatch them when an action (`collect`, `fold_task`, …)
-/// is called — sending the full chain as a single `TaskEnvelope` per partition.
+/// [`StagedPlan`] and only dispatch them when an action (`collect`, `fold_task`, …)
+/// is called — sending the full chain as a single `TaskEnvelope` per partition. The plan is
+/// also a real RDD node ([`StagedRdd`]), so every other transform composes on it: the first
+/// transform that cannot run on workers makes the driver run the plan and read the result.
 ///
 /// # Example
 /// ```ignore
@@ -64,9 +65,9 @@ pub type RddRef<T> = Arc<dyn Rdd<Item = T>>;
 pub struct TypedRdd<T> {
     rdd: RddRef<T>,
     context: Arc<Context>,
-    /// Lazily accumulated pipeline of steps (distributed mode only).
-    /// `None` means no pipeline has been started yet; the `rdd` field is authoritative.
-    staged: Option<StagedPipeline>,
+    /// Pipeline of `_task` steps (distributed mode only), dispatched as one job by actions.
+    /// When `Some`, `rdd` is the [`StagedRdd`] for the same plan.
+    staged: Option<StagedPlan>,
     _marker: PhantomData<T>,
 }
 
@@ -113,12 +114,40 @@ impl<T: Clone> TypedRdd<T> {
     }
 }
 
+impl<T: Data + Clone> TypedRdd<T> {
+    /// This RDD with `stage` as the reduce a distributed action runs on workers in place of
+    /// computing its rows on the driver. The caller guarantees both yield the same rows.
+    pub(crate) fn reduced_on_workers(self, stage: ShuffleReduceStage) -> Self {
+        Self {
+            rdd: Arc::new(WorkerReducedRdd::new(self.rdd, stage)),
+            context: self.context,
+            staged: None,
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// An RDD of `num_partitions` partitions whose first action fails with `error`, for
+/// transforms that run a job while they are built but return an RDD, not a `Result`.
+pub(crate) fn failed_rdd<U: Data + Clone>(
+    context: &Arc<Context>,
+    what: &str,
+    error: &DataError,
+    num_partitions: usize,
+) -> TypedRdd<U> {
+    let id = context.new_rdd_id();
+    TypedRdd::new(
+        Arc::new(FailedRdd::<U>::new(id, what, error, num_partitions)),
+        context.clone(),
+    )
+}
+
 impl<T> Clone for TypedRdd<T> {
     fn clone(&self) -> Self {
         TypedRdd {
             rdd: self.rdd.clone(),
             context: self.context.clone(),
-            staged: None, // staged pipelines are one-shot; clone starts fresh
+            staged: self.staged.clone(),
             _marker: PhantomData,
         }
     }

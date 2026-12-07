@@ -1,3 +1,4 @@
+pub mod code_policy;
 pub mod native;
 
 crate::cfg_python! {

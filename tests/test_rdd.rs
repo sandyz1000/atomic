@@ -1,6 +1,7 @@
 // `task_fn!(|x| -> T { .. })` requires block bodies (return-typed closures);
 // clippy's unused_braces is a false positive on these macro inputs.
 #![allow(unused_braces)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::{context::Context, task, task_fn};
 use std::sync::Arc;
@@ -40,7 +41,7 @@ async fn test_slice_uneven() {
 }
 
 /// More partitions than elements: the requested count is honored with empty partitions,
-/// matching Spark's `parallelize`. `[4,5]` over 5 slices → `[[],[],[4],[],[5]]`.
+/// matching the contiguous-slice layout of `parallelize`. `[4,5]` over 5 slices → `[[],[],[4],[],[5]]`.
 #[tokio::test]
 async fn test_slice_sparse_partitions() {
     let ctx = ctx();

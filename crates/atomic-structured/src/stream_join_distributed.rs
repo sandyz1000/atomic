@@ -109,16 +109,20 @@ impl DistributedJoinEngine {
 }
 
 impl BatchEngine for DistributedJoinEngine {
+    fn kind(&self) -> &'static str {
+        "distributed stream-stream join"
+    }
+
     fn post_commit(&self, epoch: u64) {
         self.inner.post_commit(epoch);
     }
 
-    fn process(&self, epoch: u64) -> StructuredResult<Vec<RecordBatch>> {
+    fn process(&self, epoch: u64, _batch_id: u64) -> StructuredResult<Vec<RecordBatch>> {
         let n = self.num_shards as usize;
         let time_bound_ms = self.inner.spec.time_bound_ms;
         let join_type = self.inner.spec.join_type;
         let left_ncols = self.inner.spec.left_schema.fields().len() as u32;
-        let r = self.inner.compute_rows(epoch);
+        let r = self.inner.compute_rows(epoch)?;
 
         // Route both sides by join key; the same key lands in the same shard.
         let mut left_by_shard: Vec<KeyedRows> = vec![Vec::new(); n];

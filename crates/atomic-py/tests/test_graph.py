@@ -181,7 +181,7 @@ def test_shortest_path_disconnected():
 
     `shortest_path` returns dict[vertex_id, dict[landmark_id, distance]] — the
     distance from each vertex *to* the landmark, following directed edges
-    forward (matches GraphX's `ShortestPaths.run`).
+    forward.
     """
     g = atomic_compute.Graph(
         [(1, 1.0), (2, 1.0), (3, 1.0)],

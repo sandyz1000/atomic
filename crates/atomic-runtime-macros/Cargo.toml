@@ -1,7 +1,9 @@
 [package]
 name = "atomic-runtime-macros"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [lib]
 proc-macro = true
@@ -10,5 +12,11 @@ proc-macro = true
 syn = { workspace = true, features = ["full"] }
 quote = { workspace = true }
 proc-macro2 = { workspace = true }
-inventory = { workspace = true }
 heck = "0.5"
+
+[dev-dependencies]
+trybuild = "1.0"
+atomic-compute = { workspace = true }
+
+[lints]
+workspace = true

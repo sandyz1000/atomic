@@ -2,6 +2,8 @@
 name = "task_double"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "task_double"
@@ -12,3 +14,6 @@ atomic-compute.workspace = true
 tokio.workspace = true
 env_logger.workspace = true
 log.workspace = true
+
+[lints]
+workspace = true

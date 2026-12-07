@@ -16,6 +16,7 @@
 //!
 //! Note: these tests call `NativeBackend` and `TaskEnvelope` via the public API
 //! (`atomic_compute::backend::NativeBackend`, `atomic_data::distributed::*`).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use atomic_compute::context::Context;
 use atomic_compute::env::Config;

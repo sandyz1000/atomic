@@ -1,0 +1,12 @@
+Stage 1: tasks=4, inputs=[], output=passthrough(4)
+  StageWriterExec: stage=1, output=passthrough(4)
+    AggregateExec: mode=Partial, gby=[], aggr=[avg(orders.o_totalprice)]
+      DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 2: tasks=4, inputs=[1], output=result
+  StageWriterExec: stage=2, output=result
+    ScalarSubqueryExec: subqueries=1
+      FilterExec: o_totalprice@1 > scalar_subquery(<pending>), projection=[o_orderkey@0]
+        DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+      AggregateExec: mode=Final, gby=[], aggr=[avg(orders.o_totalprice)]
+        CoalescePartitionsExec
+          StageReaderExec: stage=1, partitioning=UnknownPartitioning(4)

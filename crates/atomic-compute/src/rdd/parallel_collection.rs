@@ -41,8 +41,7 @@ impl<T: Data> ParallelCollection<T> {
         }
     }
 
-    /// Split `data` into exactly `num_slices` partitions, mirroring Spark's
-    /// `ParallelCollectionRDD.slice`: partition `i` holds the half-open index range
+    /// Split `data` into exactly `num_slices` partitions: partition `i` holds the half-open index range
     /// `[i * len / num_slices, (i + 1) * len / num_slices)`. Sizes differ by at most one,
     /// and when `num_slices > len` the surplus partitions are empty — the requested
     /// partition count is always honored (it drives task parallelism, e.g. Monte-Carlo
@@ -140,12 +139,11 @@ impl<T: Data + Clone> Rdd for ParallelCollection<T> {
         &self,
         split: Box<dyn Split>,
     ) -> Result<Box<dyn Iterator<Item = Self::Item>>, DataError> {
-        if let Some(s) = split.as_any().downcast_ref::<ParallelCollectionSplit<T>>() {
-            Ok(s.iterator())
-        } else {
-            panic!(
-                "Got split object from different concrete type other than ParallelCollectionSplit"
-            )
+        match split.as_any().downcast_ref::<ParallelCollectionSplit<T>>() {
+            Some(s) => Ok(s.iterator()),
+            None => Err(DataError::DowncastFailure(
+                "got a split of a different concrete type than ParallelCollectionSplit".into(),
+            )),
         }
     }
 }

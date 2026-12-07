@@ -1,0 +1,11 @@
+Stage 1: tasks=4, inputs=[], output=hash([o_custkey@1], 4)
+  StageWriterExec: stage=1, output=hash([o_custkey@1], 4)
+    DataSourceExec: partitions=4, partition_sizes=[1, 1, 1, 1]
+Stage 2: tasks=4, inputs=[1], output=result
+  StageWriterExec: stage=2, output=result
+    ProjectionExec: expr=[o_custkey@1 as o_custkey, o_orderkey@0 as o_orderkey, row_number() PARTITION BY [orders.o_custkey] ORDER BY [orders.o_totalprice DESC NULLS FIRST, orders.o_orderkey ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as rn]
+      FilterExec: row_number() PARTITION BY [orders.o_custkey] ORDER BY [orders.o_totalprice DESC NULLS FIRST, orders.o_orderkey ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 <= 2
+        ProjectionExec: expr=[o_orderkey@0 as o_orderkey, o_custkey@1 as o_custkey, row_number() PARTITION BY [orders.o_custkey] ORDER BY [orders.o_totalprice DESC NULLS FIRST, orders.o_orderkey ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@3 as row_number() PARTITION BY [orders.o_custkey] ORDER BY [orders.o_totalprice DESC NULLS FIRST, orders.o_orderkey ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]
+          BoundedWindowAggExec: wdw=[row_number() PARTITION BY [orders.o_custkey] ORDER BY [orders.o_totalprice DESC NULLS FIRST, orders.o_orderkey ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "row_number() PARTITION BY [orders.o_custkey] ORDER BY [orders.o_totalprice DESC NULLS FIRST, orders.o_orderkey ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": UInt64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted]
+            SortExec: expr=[o_custkey@1 ASC NULLS LAST, o_totalprice@2 DESC, o_orderkey@0 ASC NULLS LAST], preserve_partitioning=[true]
+              StageReaderExec: stage=1, partitioning=Hash([o_custkey@1], 4)

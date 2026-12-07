@@ -12,8 +12,16 @@ use std::sync::OnceLock;
 static METRICS: OnceLock<SchedulerMetrics> = OnceLock::new();
 
 /// Initialize the global `SchedulerMetrics` once. Idempotent.
-pub fn init_metrics() -> &'static SchedulerMetrics {
-    METRICS.get_or_init(SchedulerMetrics::new)
+///
+/// # Errors
+///
+/// Fails if a metric cannot be created.
+pub fn init_metrics() -> prometheus::Result<&'static SchedulerMetrics> {
+    if let Some(metrics) = METRICS.get() {
+        return Ok(metrics);
+    }
+    let metrics = SchedulerMetrics::new()?;
+    Ok(METRICS.get_or_init(|| metrics))
 }
 
 /// Access the global metrics. Returns `None` if `init_metrics()` was never called.
@@ -42,50 +50,42 @@ pub struct SchedulerMetrics {
 }
 
 impl SchedulerMetrics {
-    fn new() -> Self {
+    fn new() -> prometheus::Result<Self> {
         let task_buckets = vec![0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0];
-        SchedulerMetrics {
+        Ok(SchedulerMetrics {
             tasks_total: CounterVec::new(
                 Opts::new("atomic_tasks_total", "Total tasks dispatched"),
                 &["status"],
-            )
-            .unwrap(),
+            )?,
             task_duration_seconds: Histogram::with_opts(
                 HistogramOpts::new("atomic_task_duration_seconds", "Task execution duration")
                     .buckets(task_buckets.clone()),
-            )
-            .unwrap(),
+            )?,
             jobs_total: CounterVec::new(
                 Opts::new("atomic_jobs_total", "Total jobs submitted"),
                 &["status"],
-            )
-            .unwrap(),
+            )?,
             stage_duration_seconds: Histogram::with_opts(
                 HistogramOpts::new("atomic_stage_duration_seconds", "Stage execution duration")
                     .buckets(task_buckets),
-            )
-            .unwrap(),
+            )?,
             shuffle_bytes_written_total: Counter::new(
                 "atomic_shuffle_bytes_written_total",
                 "Total bytes written by shuffle map tasks",
-            )
-            .unwrap(),
+            )?,
             shuffle_bytes_read_total: Counter::new(
                 "atomic_shuffle_bytes_read_total",
                 "Total bytes read by shuffle reduce tasks",
-            )
-            .unwrap(),
+            )?,
             partition_cache_entries: Gauge::new(
                 "atomic_partition_cache_entries",
                 "Current number of cached partitions in PartitionStore",
-            )
-            .unwrap(),
+            )?,
             broadcast_bytes_total: Gauge::new(
                 "atomic_broadcast_bytes_total",
                 "Total broadcast variable bytes held on driver",
-            )
-            .unwrap(),
-        }
+            )?,
+        })
     }
 
     /// Register all metrics with the default Prometheus registry.
@@ -159,23 +159,26 @@ pub fn start_metrics_server(port: u16) {
                     .serve_connection(
                         io,
                         service_fn(|req: Request<hyper::body::Incoming>| async move {
-                            let resp =
-                                if req.method() == Method::GET && req.uri().path() == "/metrics" {
-                                    let encoder = TextEncoder::new();
-                                    let families = prometheus::gather();
-                                    let mut buf = Vec::new();
-                                    let _ = encoder.encode(&families, &mut buf);
-                                    Response::builder()
-                                        .status(StatusCode::OK)
-                                        .header("Content-Type", encoder.format_type())
-                                        .body(Full::new(Bytes::from(buf)))
-                                        .unwrap()
-                                } else {
-                                    Response::builder()
-                                        .status(StatusCode::NOT_FOUND)
-                                        .body(Full::new(Bytes::from("not found")))
-                                        .unwrap()
-                                };
+                            let resp = if req.method() == Method::GET
+                                && req.uri().path() == "/metrics"
+                            {
+                                let encoder = TextEncoder::new();
+                                let families = prometheus::gather();
+                                let mut buf = Vec::new();
+                                let _ = encoder.encode(&families, &mut buf);
+                                let mut resp = Response::new(Full::new(Bytes::from(buf)));
+                                if let Ok(content_type) =
+                                    hyper::header::HeaderValue::from_str(encoder.format_type())
+                                {
+                                    resp.headers_mut()
+                                        .insert(hyper::header::CONTENT_TYPE, content_type);
+                                }
+                                resp
+                            } else {
+                                let mut resp = Response::new(Full::new(Bytes::from("not found")));
+                                *resp.status_mut() = StatusCode::NOT_FOUND;
+                                resp
+                            };
                             Ok::<_, std::convert::Infallible>(resp)
                         }),
                     )
@@ -196,7 +199,7 @@ mod tests {
 
     #[test]
     fn metrics_record() {
-        let m = init_metrics();
+        let m = init_metrics().unwrap();
         m.register_all();
         m.record_task_success(0.5);
         m.record_task_failure();
@@ -222,7 +225,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let port = get_dynamic_port();
-        let m = init_metrics();
+        let m = init_metrics().unwrap();
         m.register_all();
         start_metrics_server(port);
         // Give the server a moment to bind

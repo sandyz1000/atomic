@@ -11,7 +11,7 @@ mod pair_ops;
 mod sort;
 mod transforms;
 
-/// Spark-compatible partition boundaries: exactly `np` half-open ranges
+/// Contiguous partition boundaries: exactly `np` half-open ranges
 /// `[i * total / np, (i + 1) * total / np)`. Surplus ranges are empty when `np > total`,
 /// so the requested partition count is always honored (it drives task parallelism).
 pub(crate) fn slice_positions(total: usize, np: usize) -> impl Iterator<Item = (usize, usize)> {
@@ -82,13 +82,18 @@ impl PyRdd {
         }
     }
 
-    /// Pickle a callable using cloudpickle (if available) or stdlib pickle, then
+    /// Pickle a callable with cloudpickle, then
     /// verify it round-trips through `loads` before returning.  A task fn that pickles
     /// but refuses to load (captures an open file, a C-extension handle, a thread
     /// lock, …) is caught here at staging time rather than failing on every worker.
     fn pickle_fn(py: Python, f: &Py<PyAny>) -> PyResult<Vec<u8>> {
-        let pickle =
-            PyModule::import(py, "cloudpickle").or_else(|_| PyModule::import(py, "pickle"))?;
+        // No fallback to stdlib `pickle`: it cannot ship lambdas or closures, and a worker
+        // must never unpickle with a weaker loader than the one the driver promised.
+        let pickle = PyModule::import(py, "cloudpickle").map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "cloudpickle is required to ship Python functions (pip install cloudpickle): {e}"
+            ))
+        })?;
         let bytes: Vec<u8> = pickle.call_method1("dumps", (f.bind(py),))?.extract()?;
         pickle
             .call_method1("loads", (PyBytes::new(py, &bytes),))
@@ -147,6 +152,13 @@ impl PyRdd {
             partitions.push(json_str.into_bytes());
         }
         Ok(partitions)
+    }
+
+    /// The pipeline `push_op` has just staged.
+    fn staged_pipeline(&self) -> PyResult<&StagedPyPipeline> {
+        self.staged.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("no staged pipeline: no op was pushed")
+        })
     }
 
     fn push_op(&mut self, py: Python, op: Step) -> PyResult<()> {

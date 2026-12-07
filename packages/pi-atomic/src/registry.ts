@@ -1,4 +1,4 @@
-import { Context } from "@atomic-compute/js";
+import type { Context } from "@atomic-compute/js";
 import type { z } from "zod";
 
 export interface TaskSpec {
@@ -11,6 +11,8 @@ export interface TaskSpec {
    * The dispatcher swaps each handle for its stored rows before calling the task.
    */
   handleArgs?: string[];
+  /** The task returns an array of rows that a later tool may consume, so it always gets a handle. */
+  returnsRows?: boolean;
 }
 
 export type TaskFn = (ctx: Context, args: any) => any;

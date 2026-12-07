@@ -41,7 +41,7 @@ impl DistributedScheduler {
         let locs: Vec<SocketAddrV4> = (0..num_partitions)
             .map(|p| entry.get(p).and_then(|v| v.first().copied()))
             .collect::<Option<Vec<_>>>()
-            .map_or(Vec::new(), |v| v);
+            .unwrap_or_default();
         if locs.len() != num_partitions {
             return CacheDispatch::Recompute;
         }
@@ -75,6 +75,7 @@ impl DistributedScheduler {
                 locs.retain(|a| *a != endpoint);
             }
         }
+        self.invalidate_worker_tables(endpoint);
     }
 
     /// Forget all cache locations for `rdd_id` (used by `unpersist`); the next job

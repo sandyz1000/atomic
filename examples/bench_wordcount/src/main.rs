@@ -1,10 +1,12 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 /// Word count via distributed shuffle (`reduce_by_key`) — benchmark counterpart
 /// to `examples/wordcount` (which aggregates on the driver instead).
 ///
 /// Generates a synthetic corpus in memory, runs
 /// `flat_map_task(Tokenize) -> map_task(PairOne) -> reduce_by_key -> collect`,
-/// and reports wall-clock time. See `benchmarks/spark/wordcount_benchmark.py`
-/// for the Spark side and `benchmarks/README.md` for methodology.
+/// and reports wall-clock time. See `benchmarks/README.md` for the comparison
+/// scripts and methodology.
 ///
 /// ```bash
 /// cargo run --release -p bench_wordcount
@@ -36,7 +38,7 @@ fn add_u64(a: u64, b: u64) -> u64 {
     a + b
 }
 
-/// Same synthetic-corpus layout used by `benchmarks/spark/wordcount_benchmark.py`:
+/// Same synthetic-corpus layout used by the comparison script in `benchmarks/`:
 /// `num_lines = TOTAL_WORDS / WORDS_PER_LINE` lines, each word a cyclic index
 /// into a `VOCAB_SIZE`-word vocabulary.
 fn generate_corpus() -> Vec<String> {

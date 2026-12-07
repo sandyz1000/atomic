@@ -29,24 +29,23 @@
 //!
 //! # Partitioning strategy vs. wire ABI
 //!
-//! [`HashShuffleWriter`] and [`SortShuffleWriter`] implement [`ShuffleWriter`]
-//! (`task_traits`) — the same "trait + one method" shape as `BinaryTask`/`PartitionTask` —
-//! and own *only* the bucketing decision. [`shuffle_map_handler`]/[`sort_shuffle_map_handler`]
+//! [`HashShuffleWriter`] and [`SortShuffleWriter`] each expose one fallible `try_partition`
+//! method and own *only* the bucketing decision; a wrong key type or undecodable range bounds
+//! is an error that fails the task, never a silently misrouted bucket. [`shuffle_map_handler`]/[`sort_shuffle_map_handler`]
 //! are the `TaskHandlerFn`s wrapping them, registered under the `"K::V"`/`"K::V::sorted"` keys.
 //! [`write_buckets`] is the shared, non-generic encode-and-cache tail both wrappers call into.
 
 use std::any::TypeId;
-use std::hash::Hasher;
 
-use atomic_data::distributed::{TaskAction, WireDecode, WireEncode, WireSerde};
+use atomic_data::distributed::{TaskAction, WireDecode, WireEncode, WireSerde, WireUsize};
+use atomic_data::error::{DataError, DataResult};
 use atomic_data::partitioner::PartitionerSchema;
 use once_cell::sync::Lazy;
-use rustc_hash::FxHasher;
 use std::collections::HashMap;
 
 use crate::error::{ComputeError, ComputeResult};
 use crate::registry::{TASK_REGISTRY, TaskEntry};
-use crate::task_traits::{OrdShuffleKey, ShuffleKey, ShuffleValue, ShuffleWriter};
+use crate::task_traits::{OrdShuffleKey, ShuffleKey, ShuffleValue};
 
 /// Per-invocation shuffle-write coordinates, decoded from the `payload` a registered
 /// shuffle-map `TaskEntry` receives. `map_partition_id` travels here rather than as a
@@ -56,8 +55,11 @@ use crate::task_traits::{OrdShuffleKey, ShuffleKey, ShuffleValue, ShuffleWriter}
 /// in scope from its own `dispatch(&self, op, partition_id, data)` parameter.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShuffleWriteCtx {
+    #[rkyv(with = WireUsize)]
     pub shuffle_id: usize,
+    #[rkyv(with = WireUsize)]
     pub map_partition_id: usize,
+    #[rkyv(with = WireUsize)]
     pub num_reduce_partitions: usize,
     pub partitioner_spec: PartitionerSchema,
 }
@@ -100,28 +102,51 @@ inventory::collect!(ShuffleKeyEntry);
 ///
 /// The driver calls `SHUFFLE_KEY_REGISTRY.get(&TypeId::of::<(K, V)>())` to obtain
 /// the key to embed in a `ShuffleMap` pipeline op payload.
+///
+/// A binary may register one `(K, V)` pair from several modules (a plain scenario and a sort
+/// scenario that share a type). The entry that also has a sorted handler wins, so a range
+/// shuffle never resolves to a key that can only hash-partition; among equals the smallest
+/// key stays, which keeps the choice independent of link order.
 pub static SHUFFLE_KEY_REGISTRY: Lazy<HashMap<TypeId, &'static str>> = Lazy::new(|| {
-    inventory::iter::<ShuffleKeyEntry>
-        .into_iter()
-        .map(|entry| ((entry.type_id)(), entry.key))
-        .collect()
+    let mut keys: HashMap<TypeId, &'static str> = HashMap::new();
+    let mut entries: Vec<&'static ShuffleKeyEntry> =
+        inventory::iter::<ShuffleKeyEntry>.into_iter().collect();
+    entries.sort_by_key(|entry| entry.key);
+    for entry in entries {
+        let type_id = (entry.type_id)();
+        let sorted = TASK_REGISTRY.contains_key(sorted_key(entry.key).as_str());
+        match keys.get(&type_id) {
+            Some(kept) if TASK_REGISTRY.contains_key(sorted_key(kept).as_str()) || !sorted => {}
+            _ => {
+                keys.insert(type_id, entry.key);
+            }
+        }
+    }
+    keys
 });
 
 /// Allocate `num_reduce_partitions` empty buckets and distribute `pairs` into them by
 /// `index_of(&k)`. Shared by both writer strategies below — they differ only in how the
 /// bucket index is computed, and, for [`SortShuffleWriter`], an extra post-bucketing sort
-/// pass that stays in its own `partition` body since [`HashShuffleWriter`] has no equivalent.
+/// pass that stays in its own `try_partition` body since [`HashShuffleWriter`] has no equivalent.
 fn bucket_pairs<K, V>(
     pairs: Vec<(K, V)>,
     num_reduce_partitions: usize,
-    mut index_of: impl FnMut(&K) -> usize,
-) -> Vec<Vec<(K, V)>> {
+    mut index_of: impl FnMut(&K) -> DataResult<usize>,
+) -> DataResult<Vec<Vec<(K, V)>>> {
     let mut buckets: Vec<Vec<(K, V)>> = (0..num_reduce_partitions).map(|_| vec![]).collect();
     for (k, v) in pairs {
-        let bucket = index_of(&k);
-        buckets[bucket].push((k, v));
+        let bucket = index_of(&k)?;
+        buckets
+            .get_mut(bucket)
+            .ok_or_else(|| {
+                DataError::Other(format!(
+                    "bucket {bucket} is out of range for {num_reduce_partitions} reduce partitions"
+                ))
+            })?
+            .push((k, v));
     }
-    buckets
+    Ok(buckets)
 }
 
 /// Hash-partitioned shuffle-write strategy — the default for any `(K, V)` pair.
@@ -132,29 +157,30 @@ fn bucket_pairs<K, V>(
 #[derive(Default)]
 pub struct HashShuffleWriter;
 
-impl<K, V> ShuffleWriter<K, V> for HashShuffleWriter
-where
-    K: ShuffleKey,
-{
-    fn partition(
+impl HashShuffleWriter {
+    /// Buckets `pairs` into `num_reduce_partitions` buckets per `spec`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a named partitioner rejects a key of the wrong type.
+    pub fn try_partition<K, V>(
         &self,
         pairs: Vec<(K, V)>,
         num_reduce_partitions: usize,
         spec: &PartitionerSchema,
-    ) -> Vec<Vec<(K, V)>> {
+    ) -> DataResult<Vec<Vec<(K, V)>>>
+    where
+        K: ShuffleKey,
+    {
         let custom = spec
             .custom_name()
             .and_then(|name| super::partitioner::lookup_partitioner(name, num_reduce_partitions));
 
         bucket_pairs(pairs, num_reduce_partitions, |k| match &custom {
-            Some(p) => p
-                .get_partition(k as &dyn std::any::Any)
-                .min(num_reduce_partitions.saturating_sub(1)),
-            None => {
-                let mut hasher = FxHasher::default();
-                k.hash(&mut hasher);
-                (hasher.finish() as usize) % num_reduce_partitions
-            }
+            Some(p) => Ok(p
+                .try_get_partition(k as &dyn std::any::Any)?
+                .min(num_reduce_partitions.saturating_sub(1))),
+            None => atomic_data::partitioner::hash_partition(k, num_reduce_partitions),
         })
     }
 }
@@ -167,17 +193,22 @@ where
 #[derive(Default)]
 pub struct SortShuffleWriter;
 
-impl<K, V> ShuffleWriter<K, V> for SortShuffleWriter
-where
-    K: OrdShuffleKey,
-{
-    fn partition(
+impl SortShuffleWriter {
+    /// Buckets `pairs` per `spec` and sorts each bucket.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the shipped range bounds do not decode, or a key has the wrong type.
+    pub fn try_partition<K, V>(
         &self,
         pairs: Vec<(K, V)>,
         num_reduce_partitions: usize,
         spec: &PartitionerSchema,
-    ) -> Vec<Vec<(K, V)>> {
-        let partitioner = spec.into_partitioner::<K>();
+    ) -> DataResult<Vec<Vec<(K, V)>>>
+    where
+        K: OrdShuffleKey,
+    {
+        let partitioner = spec.into_partitioner::<K>()?;
         let descending = matches!(
             spec,
             PartitionerSchema::Range {
@@ -187,10 +218,10 @@ where
         );
 
         let mut buckets = bucket_pairs(pairs, num_reduce_partitions, |k| {
-            partitioner
-                .get_partition(k as &dyn std::any::Any)
-                .min(num_reduce_partitions.saturating_sub(1))
-        });
+            Ok(partitioner
+                .try_get_partition(k as &dyn std::any::Any)?
+                .min(num_reduce_partitions.saturating_sub(1)))
+        })?;
 
         for bucket in &mut buckets {
             if descending {
@@ -199,7 +230,7 @@ where
                 bucket.sort_by(|a, b| a.0.cmp(&b.0));
             }
         }
-        buckets
+        Ok(buckets)
     }
 }
 
@@ -263,8 +294,9 @@ where
     let ctx: ShuffleWriteCtx = decode_ctx(payload)?;
     let pairs: Vec<(K, V)> = Vec::<(K, V)>::decode_wire(data)
         .map_err(|e| format!("shuffle_map_handler: decode input: {e}"))?;
-    let buckets =
-        HashShuffleWriter.partition(pairs, ctx.num_reduce_partitions, &ctx.partitioner_spec);
+    let buckets = HashShuffleWriter
+        .try_partition(pairs, ctx.num_reduce_partitions, &ctx.partitioner_spec)
+        .map_err(|e| format!("shuffle_map_handler: partition: {e}"))?;
     write_buckets(&ctx, buckets).map_err(|e| e.to_string())?;
     Ok(data.to_vec())
 }
@@ -284,8 +316,9 @@ where
     let ctx: ShuffleWriteCtx = decode_ctx(payload)?;
     let pairs: Vec<(K, V)> = Vec::<(K, V)>::decode_wire(data)
         .map_err(|e| format!("sort_shuffle_map_handler: decode input: {e}"))?;
-    let buckets =
-        SortShuffleWriter.partition(pairs, ctx.num_reduce_partitions, &ctx.partitioner_spec);
+    let buckets = SortShuffleWriter
+        .try_partition(pairs, ctx.num_reduce_partitions, &ctx.partitioner_spec)
+        .map_err(|e| format!("sort_shuffle_map_handler: partition: {e}"))?;
     write_buckets(&ctx, buckets).map_err(|e| e.to_string())?;
     Ok(data.to_vec())
 }
@@ -294,4 +327,31 @@ where
 /// shared by both handlers above.
 fn decode_ctx(payload: &[u8]) -> Result<ShuffleWriteCtx, String> {
     ShuffleWriteCtx::decode_wire(payload).map_err(|e| format!("shuffle write ctx decode: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zero_buckets() {
+        let spec = PartitionerSchema::Hash { num_parts: 0 };
+        let err = HashShuffleWriter
+            .try_partition(vec![(1i32, 2i32)], 0, &spec)
+            .unwrap_err();
+        assert!(err.to_string().contains("zero partitions"), "{err}");
+        let empty = HashShuffleWriter
+            .try_partition(Vec::<(i32, i32)>::new(), 0, &spec)
+            .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_buckets_in_range() {
+        let spec = PartitionerSchema::Hash { num_parts: 3 };
+        let pairs = (0..20).map(|i| (i, i)).collect::<Vec<(i32, i32)>>();
+        let buckets = HashShuffleWriter.try_partition(pairs, 3, &spec).unwrap();
+        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets.iter().map(Vec::len).sum::<usize>(), 20);
+    }
 }

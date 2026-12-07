@@ -1,6 +1,8 @@
 //! Graph processing on top of the Atomic distributed compute engine.
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod algo;
+pub mod error;
 pub mod graph;
 pub mod neighbors;
 pub mod pregel;

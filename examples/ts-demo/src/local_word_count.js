@@ -19,7 +19,7 @@ const lines = ctx.parallelize([
   "fast systems need fast tools",
 ]);
 
-// Classic Spark word count:
+// Word count:
 //   split lines → emit [word, 1] pairs → aggregate by key
 const wordCounts = lines
   .flatMap(line => line.split(/\s+/).map(w => [w, 1]))

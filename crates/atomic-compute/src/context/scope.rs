@@ -62,9 +62,12 @@ impl Context {
             if parent_sched.is_worker_registered(&endpoint) {
                 continue;
             }
-            match Context::probe_worker(endpoint) {
+            match Context::probe_worker(endpoint, parent_sched.tls_context().as_deref()) {
                 Ok(capabilities) => {
-                    parent_sched.register_worker(endpoint, capabilities);
+                    if let Err(e) = parent_sched.register_worker(endpoint, capabilities) {
+                        teardown(parent_sched, &newly_registered, allocator, &alloc_id).await;
+                        return Err(ComputeError::WorkerHandshake(e.to_string()));
+                    }
                     newly_registered.push(endpoint);
                 }
                 Err(e) => {

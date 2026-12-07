@@ -1,0 +1,5 @@
+error: a binary #[task] must be `fn(T, T) -> T`: both arguments need the same type
+ --> tests/ui/fail/task_binary_mismatch.rs:4:19
+  |
+4 | fn add(a: i32, b: i64) -> i32 {
+  |                   ^^^

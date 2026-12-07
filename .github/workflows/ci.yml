@@ -1,14 +1,24 @@
 name: CI
 
 on:
-  workflow_dispatch: # disabled — re-enable by restoring push/pull_request triggers
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch or PR supersedes any run still in flight.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  # ── Job 1: Local tests (all platforms) ────────────────────────────────────────
+  # ── Job 1: Local tests ────────────────────────────────────────────────────────
   test-local:
     name: Test (local) — ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -70,13 +80,12 @@ jobs:
 
       # Distributed tests spawn real worker + driver processes over TCP.
       # They are marked #[ignore] so they don't run in the local job above.
-      # Each test uses dynamically assigned ports so they can run in parallel.
       - name: Run distributed integration tests
         run: |
           cargo test \
             -p atomic-engine \
             -- \
-            --test-threads=4 \
+            --test-threads=1 \
             --ignored
 
   # ── Job 3: Dependency audit ────────────────────────────────────────────────────
@@ -90,24 +99,48 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache cargo-deny binary
+        id: cargo-deny-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-cargo-deny-bin-v1
+
       - name: Install cargo-deny
+        if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-deny --locked
 
       - name: Run cargo deny
         run: cargo deny check licenses bans advisories
 
-  # ── Job 4: Lint ───────────────────────────────────────────────────────────────
-  lint:
-    name: Lint
+  # ── Job 4: Formatting ─────────────────────────────────────────────────────────
+  fmt:
+    name: Format (rustfmt)
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable + rustfmt + clippy
+      - name: Install Rust stable + rustfmt
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  # ── Job 5: Clippy ─────────────────────────────────────────────────────────────
+  lint:
+    name: Lint (clippy)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable + clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache cargo registry + build
         uses: actions/cache@v4
@@ -119,13 +152,187 @@ jobs:
           key: ubuntu-lint-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ubuntu-lint-
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
       - name: Run Clippy
         run: |
           cargo clippy \
             --workspace \
             --exclude atomic-py \
             --exclude atomic-worker \
+            --all-targets \
             -- -D warnings
+
+      # Clippy only type-checks, so these crates lint without linking Python; the workspace
+      # `unwrap_used` / `expect_used` / `panic` lints apply to them like any other crate.
+      - name: Run Clippy (Python bindings and worker)
+        run: cargo clippy -p atomic-py -p atomic-worker --all-targets -- -D warnings
+
+  # ── Job 6: Python bindings (atomic-py) ────────────────────────────────────────
+  python:
+    name: Test (Python bindings)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ubuntu-python-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ubuntu-python-
+
+      # atomic-py is a cdylib: build it with maturin into a venv, never plain cargo.
+      - name: Build atomic-py (maturin develop)
+        working-directory: crates/atomic-py
+        run: |
+          python -m venv ../../.venv
+          source ../../.venv/bin/activate
+          pip install maturin
+          maturin develop --release --extras dev
+
+      - name: Run pytest
+        run: |
+          source .venv/bin/activate
+          pytest crates/atomic-py/tests
+
+  # ── Job 7: JavaScript bindings (atomic-js) ────────────────────────────────────
+  javascript:
+    name: Test (JavaScript bindings)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: crates/atomic-js/package-lock.json
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ubuntu-js-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ubuntu-js-
+
+      - name: Install JS dependencies
+        working-directory: crates/atomic-js
+        run: npm ci
+
+      - name: Type-check
+        working-directory: crates/atomic-js
+        run: npm run type-check
+
+      - name: Build native addon (debug) + TypeScript
+        working-directory: crates/atomic-js
+        run: npm run build:debug
+
+      - name: Run vitest
+        working-directory: crates/atomic-js
+        run: npm test
+
+  # ── Job 8: pi-atomic MCP server ───────────────────────────────────────────────
+  pi-atomic:
+    name: Build (pi-atomic)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: packages/pi-atomic/package-lock.json
+
+      # --ignore-scripts: the linked @atomic-compute/js dependency runs `tsc` on prepare,
+      # which needs its own devDependencies. pi-atomic only needs its type declarations.
+      - name: Install dependencies
+        working-directory: packages/pi-atomic
+        run: npm ci --ignore-scripts
+
+      - name: Build (tsc)
+        working-directory: packages/pi-atomic
+        run: npm run build
+
+      # pi-atomic has no `test` script yet; --if-present keeps this step valid until one lands.
+      - name: Run tests
+        working-directory: packages/pi-atomic
+        run: npm test --if-present
+
+  # ── Job 9: Forbidden terms ────────────────────────────────────────────────────
+  forbidden-terms:
+    name: Forbidden terms
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for forbidden terms
+        run: scripts/check_no_forbidden_terms.sh
+
+  versions:
+    name: Version consistency
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check that every version string agrees
+        run: scripts/check_versions.sh
+
+  docs-drift:
+    name: Docs drift
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check docs against the code
+        run: scripts/check_docs_drift.sh
+
+  # Builds with the minimum supported Rust version declared in Cargo.toml.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the declared MSRV
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust ${{ steps.msrv.outputs.version }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+
+      - name: Check the workspace
+        run: cargo check --workspace --exclude atomic-py --exclude atomic-worker --all-targets

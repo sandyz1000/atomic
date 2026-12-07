@@ -89,10 +89,25 @@ impl Agg {
 #[derive(Clone, Debug, PartialEq, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 pub enum AggState {
     Count(i64),
+    /// Sum over a floating-point column.
     Sum(f64),
-    Min(f64),
-    Max(f64),
-    Avg { sum: f64, count: i64 },
+    /// Sum over an integer column, accumulated exactly (an `f64` loses integers above 2^53).
+    SumInt(i128),
+    /// `None` until a non-null value has been seen, so an all-NULL group emits NULL.
+    Min(Option<f64>),
+    Max(Option<f64>),
+    Avg {
+        sum: f64,
+        count: i64,
+    },
+}
+
+fn merge_opt(a: &mut Option<f64>, b: Option<f64>, pick: fn(f64, f64) -> f64) {
+    *a = match (*a, b) {
+        (Some(x), Some(y)) => Some(pick(x, y)),
+        (x, None) => x,
+        (None, y) => y,
+    };
 }
 
 impl AggState {
@@ -101,8 +116,9 @@ impl AggState {
         match (self, other) {
             (AggState::Count(a), AggState::Count(b)) => *a += b,
             (AggState::Sum(a), AggState::Sum(b)) => *a += b,
-            (AggState::Min(a), AggState::Min(b)) => *a = a.min(*b),
-            (AggState::Max(a), AggState::Max(b)) => *a = a.max(*b),
+            (AggState::SumInt(a), AggState::SumInt(b)) => *a += b,
+            (AggState::Min(a), AggState::Min(b)) => merge_opt(a, *b, f64::min),
+            (AggState::Max(a), AggState::Max(b)) => merge_opt(a, *b, f64::max),
             (AggState::Avg { sum: s1, count: c1 }, AggState::Avg { sum: s2, count: c2 }) => {
                 *s1 += s2;
                 *c1 += c2;
@@ -111,19 +127,22 @@ impl AggState {
         }
     }
 
-    /// Emitted numeric value (avg divides; count returned as f64).
-    pub fn output_value(&self) -> f64 {
+    /// Emitted numeric value, or `None` (SQL NULL) when the aggregate saw no non-null input.
+    /// Avg divides; count is returned as `f64`.
+    pub fn output_opt(&self) -> Option<f64> {
         match self {
-            AggState::Count(c) => *c as f64,
-            AggState::Sum(v) | AggState::Min(v) | AggState::Max(v) => *v,
-            AggState::Avg { sum, count } => {
-                if *count > 0 {
-                    sum / *count as f64
-                } else {
-                    0.0
-                }
-            }
+            AggState::Count(c) => Some(*c as f64),
+            AggState::Sum(v) => Some(*v),
+            AggState::SumInt(v) => Some(*v as f64),
+            AggState::Min(v) | AggState::Max(v) => *v,
+            AggState::Avg { sum, count } => (*count > 0).then(|| sum / *count as f64),
         }
+    }
+
+    /// [`output_opt`](Self::output_opt) with NULL rendered as `0.0`, for callers that need a
+    /// plain number.
+    pub fn output_value(&self) -> f64 {
+        self.output_opt().unwrap_or(0.0)
     }
 }
 
@@ -145,7 +164,7 @@ pub struct StateKey {
 }
 
 /// The keyed aggregation state, persisted to/restored from a checkpoint.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct StateStore {
     map: HashMap<StateKey, Vec<AggState>>,
 }
@@ -194,10 +213,7 @@ impl StateStore {
             .collect();
         final_keys
             .into_iter()
-            .map(|k| {
-                let v = self.map.remove(&k).unwrap();
-                (k, v)
-            })
+            .filter_map(|k| self.map.remove(&k).map(|v| (k, v)))
             .collect()
     }
 

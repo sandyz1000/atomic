@@ -1,14 +1,15 @@
 # atomic-streaming
 
-Spark Streaming–style micro-batch streaming for the Atomic distributed compute
+Micro-batch streaming for the Atomic distributed compute
 framework.
 
 `atomic-streaming` runs a batch loop on top of `atomic-compute`: every
 `batch_duration` the scheduler fires, materialises an RDD from each active input
 stream, and executes registered output operations on the result.
 
-> **Note:** `atomic-streaming` is a **Rust-only** API. It is not exposed through
-> the Python (`atomic-compute`) or TypeScript (`@atomic-compute/js`) bindings.
+> **Note:** `atomic-streaming` is the Rust API. The Python (`atomic-compute`) and TypeScript
+> (`@atomic-compute/js`) bindings have their own `StreamingContext` with a batch loop in the
+> calling process; they do not call this crate.
 
 ---
 
@@ -86,11 +87,11 @@ ssc.foreach_rdd(stream, |rdd, batch_time_ms| {
 
 ### `KafkaDirectDStream` — driver-controlled offset consumption (`kafka` feature)
 
-Spark's "Direct" model: the driver polls Kafka for high-water marks each batch, computes per-partition offset ranges, and dispatches one-shot consume tasks to workers via the normal `TaskEnvelope` pipeline. No long-running background receiver threads; the driver owns exactly which offsets each batch reads.
+The direct, pull-based model: the driver polls Kafka for high-water marks each batch, computes per-partition offset ranges, and dispatches one-shot consume tasks to workers via the normal `TaskEnvelope` pipeline. No long-running background receiver threads; the driver owns exactly which offsets each batch reads.
 
 **Advantages over `KafkaInputDStream`:**
 
-- **Replayable** — offsets are checkpointed; on restart or worker loss the same range is re-consumed (at-least-once delivery).
+- **Replayable** — the driver advances an offset only after the batch is sunk; on worker loss the same range is re-consumed (at-least-once delivery).
 - **Locality** — consistent hashing pins each Kafka partition to a preferred worker so the rdkafka metadata cache stays warm across batches.
 - **No block manager** — consume is an ordinary staged pipeline task.
 
@@ -109,7 +110,7 @@ ssc.foreach_rdd(stream, |rdd, batch_time_ms| {
 });
 ```
 
-Offsets are checkpointed in `StreamingContext`'s checkpoint dir as `(topic, partition) → end_offset` and restored on `StreamingContext::from_checkpoint`. Set a checkpoint dir before `ssc.start()` to enable exactly-once restart semantics.
+The `StreamingContext` checkpoint records batch timing only and does not persist these offsets. `DirectKafkaInputDStream::offset_snapshot()` returns the committed `(topic, partition) → end_offset` map and `restore_offsets()` loads one, so an application that needs offsets across a restart stores them itself.
 
 ### `FileInputDStream` — directory watcher
 
@@ -246,12 +247,12 @@ ssc.await_termination_or_timeout(Duration::from_secs(60))?; // with timeout
 
 ## Known limitations
 
-- **Driver-local sources.** All input sources (socket, file, Kafka) run a background thread in the driver process. Distributed receiver placement (running consumers on worker nodes) depends on distributed streaming execution, which is not yet implemented.
-- **Local execution only.** All streaming computation runs on the driver's
-  `Arc<Context>`. Distributed worker dispatch for streaming stages is not wired.
+- **Driver-local receivers.** The socket, receiver-style Kafka and file-watching inputs run a background thread in the driver process. `direct_kafka_stream` and `DistributedFileSource` dispatch their reads to workers; see the execution matrix in the documentation site.
+- **Driver-side batch loop.** The batch loop, closure transforms, windows, `update_state_by_key` and output operations run on the driver. `map_with_state` shards its per-key state across workers.
+- **Checkpoints hold timing only.** `update_state_by_key` state and window history restart empty. Use `atomic-structured` for state that must survive a restart.
 - **No event-time watermarking.** All windowing is processing-time based. For
   event-time windows with watermark and late-data handling, use `atomic-structured`.
-- **At-least-once delivery.** Kafka offsets are auto-committed; exactly-once requires idempotent sinks or transactional producers (not implemented).
+- **At-least-once delivery.** `KafkaInputDStream` auto-commits offsets. Exactly-once Kafka output is available in `atomic-structured` through `KafkaSink::transactional`.
 
 ---
 

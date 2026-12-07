@@ -8,6 +8,13 @@ use super::PyRdd;
 
 #[pymethods]
 impl PyRdd {
+    /// Like `group_by_key`, with the result spread over exactly `num_partitions` partitions.
+    pub fn group_by_key_n(&mut self, py: Python, num_partitions: usize) -> PyResult<PyRdd> {
+        let mut grouped = self.group_by_key(py)?;
+        grouped.num_partitions = num_partitions.max(1);
+        Ok(grouped)
+    }
+
     /// Group `(key, value)` pairs by key.
     ///
     /// In distributed mode dispatches a partition-level partial grouping to workers and
@@ -22,7 +29,7 @@ impl PyRdd {
             let fn_bytes = Self::pickle_fn(py, &partial_fn.unbind())?;
             self.stage_python_task(py, fn_bytes, TaskAction::Map)?;
 
-            let staged = self.staged.as_ref().unwrap();
+            let staged = self.staged_pipeline()?;
             let (source_partitions, ops) = (staged.source_partitions.clone(), staged.steps.clone());
             self.staged = saved_staged;
             let result_bytes = self
@@ -109,7 +116,7 @@ impl PyRdd {
             // self.elements when not already staged — works for both chained and standalone use.
             self.stage_python_task(py, fn_bytes, TaskAction::Map)?;
 
-            let staged = self.staged.as_ref().unwrap();
+            let staged = self.staged_pipeline()?;
             let (source_partitions, ops) = (staged.source_partitions.clone(), staged.steps.clone());
             self.staged = saved_staged;
             let result_bytes = self
@@ -709,7 +716,7 @@ impl PyRdd {
         let fn_bytes = Self::pickle_fn(py, &join_fn.unbind())?;
         self.stage_python_task(py, fn_bytes, TaskAction::Map)?;
 
-        let staged = self.staged.as_ref().unwrap();
+        let staged = self.staged_pipeline()?;
         let (source_partitions, ops) = (staged.source_partitions.clone(), staged.steps.clone());
         self.staged = saved_staged;
         let result_bytes = self

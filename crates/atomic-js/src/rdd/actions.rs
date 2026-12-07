@@ -188,10 +188,21 @@ impl JsRdd {
             if pair.is_empty() {
                 return Err(Error::from_reason("count_by_key requires non-empty arrays"));
             }
-            let key = Self::key_to_string(&pair[0])?;
-            *counts.entry(key).or_insert(0) += 1;
+            let tagged = Self::key_to_string(&pair[0])?;
+            *counts.entry(tagged).or_insert(0) += 1;
         }
-        Ok(serde_json::to_value(counts).unwrap_or(JsonValue::Object(Default::default())))
+        // The result is a JavaScript object, whose keys are strings: refuse to merge the
+        // number 1 and the string "1" into one entry.
+        let mut by_label: HashMap<String, u64> = HashMap::new();
+        for (tagged, n) in counts {
+            let label = tagged[2..].to_string();
+            if by_label.insert(label.clone(), n).is_some() {
+                return Err(Error::from_reason(format!(
+                    "count_by_key: keys of different types share the label {label:?}"
+                )));
+            }
+        }
+        Ok(serde_json::to_value(by_label).unwrap_or(JsonValue::Object(Default::default())))
     }
 
     /// Return true if the RDD has no elements.

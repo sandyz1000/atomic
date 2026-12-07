@@ -121,6 +121,21 @@ impl PyRdd {
         ))
     }
 
+    /// Sort by key into `num_partitions` partitions, each covering a contiguous,
+    /// non-overlapping key range. `ascending` defaults to `true`.
+    #[pyo3(signature = (num_partitions, ascending=None))]
+    pub fn sort_by_key_range(
+        &mut self,
+        py: Python,
+        num_partitions: usize,
+        ascending: Option<bool>,
+    ) -> PyResult<PyRdd> {
+        // Partitions are consecutive slices of the sorted rows.
+        let mut sorted = self.sort_by_key(py, ascending)?;
+        sorted.num_partitions = num_partitions.max(1);
+        Ok(sorted)
+    }
+
     /// Sort a pair RDD by key. `ascending` defaults to `true`.
     ///
     /// In distributed mode each worker sorts its partition; the driver k-way merges
@@ -146,7 +161,7 @@ impl PyRdd {
             let fn_bytes = Self::pickle_fn(py, &sort_fn.unbind())?;
             self.stage_python_task(py, fn_bytes, TaskAction::Map)?;
 
-            let staged = self.staged.as_ref().unwrap();
+            let staged = self.staged_pipeline()?;
             let (source_partitions, ops) = (staged.source_partitions.clone(), staged.steps.clone());
             self.staged = saved_staged;
             let result_bytes = self

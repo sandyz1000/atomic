@@ -1,6 +1,6 @@
 //! SQL over RDD-backed tables — `atomic-sql` (DataFusion) example.
 //!
-//! Mirrors Spark's `SparkSQLExample`: build in-memory tables, register them as
+//! Builds in-memory tables, registers them as
 //! SQL relations, and run projection / filter / aggregate / sort / join queries.
 //! Each table is a `TypedRdd<RecordBatch>` materialized in parallel by Atomic's
 //! scheduler; DataFusion then plans and executes the SQL over the Arrow batches.
@@ -15,6 +15,7 @@
 //! Atomic materializes each RDD partition. To scale the *scan*, split the input
 //! into more `RecordBatch`es and raise the partition count passed to
 //! `parallelize_typed` (each partition must hold at least one batch).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::sync::Arc;
 
 use atomic_compute::context::Context;

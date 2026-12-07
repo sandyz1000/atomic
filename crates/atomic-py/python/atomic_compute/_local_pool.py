@@ -1,8 +1,8 @@
 """Local parallel execution pool for atomic-py.
 
 Uses `concurrent.futures.ProcessPoolExecutor` to dispatch partition-level
-closures across OS processes — the same model as PySpark's `local[N]`, which
-bypasses the GIL and achieves genuine multi-core parallelism.
+closures across OS processes, which bypasses the GIL and achieves genuine multi-core
+parallelism.
 
 `run_partition` is defined at module level so it is importable by name,
 which is required for `ProcessPoolExecutor` to serialize it to worker processes.

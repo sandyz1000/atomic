@@ -66,9 +66,8 @@ where
         let finish_time = self.start_time + self.timeout;
         while Instant::now() < finish_time {
             {
-                let mut failure = self.failure.lock().await;
-                if failure.is_some() {
-                    return Err(failure.take().unwrap());
+                if let Some(failure) = self.failure.lock().await.take() {
+                    return Err(failure);
                 }
             }
             if self.finished_tasks.load(Ordering::SeqCst) == self.total_tasks {

@@ -3,6 +3,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use crate::scalars::IntoPyInfallible;
 use datafusion::arrow::array::{
     Array, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
     StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
@@ -17,6 +18,8 @@ use pyo3::types::{PyDict, PyList};
 
 use atomic_sql::context::AtomicSqlContext;
 
+use crate::context::PyContext;
+
 /// Convert any DataFusion/Arrow error into the `PyRuntimeError` this module returns
 /// almost everywhere — the one piece of near-identical boilerplate repeated across
 /// every `DataFrame`/`SqlContext` method (~50 call sites); collapsing it here keeps
@@ -26,16 +29,16 @@ pub(crate) fn to_py_err<E: std::fmt::Display>(e: E) -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err(e.to_string())
 }
 
-pub(crate) fn run_sql_async<F, T>(fut: F) -> T
+pub(crate) fn run_sql_async<F, T, E>(fut: F) -> Result<T, E>
 where
-    F: std::future::Future<Output = T>,
+    F: std::future::Future<Output = Result<T, E>>,
+    E: From<std::io::Error>,
 {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
-            .expect("failed to build tokio runtime for SQL")
+            .build()?
             .block_on(fut),
     }
 }
@@ -55,119 +58,66 @@ fn arrow_scalar_to_py(py: Python<'_>, col: &dyn Array, row: usize) -> Py<PyAny> 
         DataType::Boolean => col
             .as_any()
             .downcast_ref::<BooleanArray>()
-            .map(|a| {
-                a.value(row)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .to_owned()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int8 => col
             .as_any()
             .downcast_ref::<Int8Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int16 => col
             .as_any()
             .downcast_ref::<Int16Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int32 => col
             .as_any()
             .downcast_ref::<Int32Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Int64 => col
             .as_any()
             .downcast_ref::<Int64Array>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt8 => col
             .as_any()
             .downcast_ref::<UInt8Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt16 => col
             .as_any()
             .downcast_ref::<UInt16Array>()
-            .map(|a| {
-                (a.value(row) as i64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as i64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt32 => col
             .as_any()
             .downcast_ref::<UInt32Array>()
-            .map(|a| {
-                (a.value(row) as u64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as u64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::UInt64 => col
             .as_any()
             .downcast_ref::<UInt64Array>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Float32 => col
             .as_any()
             .downcast_ref::<Float32Array>()
-            .map(|a| {
-                (a.value(row) as f64)
-                    .into_pyobject(py)
-                    .unwrap()
-                    .into_any()
-                    .unbind()
-            })
+            .map(|a| (a.value(row) as f64).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Float64 => col
             .as_any()
             .downcast_ref::<Float64Array>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         DataType::Utf8 | DataType::LargeUtf8 => col
             .as_any()
             .downcast_ref::<StringArray>()
-            .map(|a| a.value(row).into_pyobject(py).unwrap().into_any().unbind())
+            .map(|a| a.value(row).into_py_infallible(py))
             .unwrap_or_else(|| py.None()),
         _ => {
             // Fallback: format as string
-            format!("{:?}", col.data_type())
-                .into_pyobject(py)
-                .unwrap()
-                .into_any()
-                .unbind()
+            format!("{:?}", col.data_type()).into_py_infallible(py)
         }
     }
 }
@@ -603,8 +553,8 @@ impl PyDataFrame {
     ///
     /// Returns rows that appear in both DataFrames (deduplicated).
     pub fn intersect(&self, other: &PyDataFrame) -> PyResult<Self> {
-        // DataFusion's `intersect` keeps duplicates (INTERSECT ALL); Spark's `intersect` is
-        // distinct, so use `intersect_distinct`.
+        // DataFusion's `intersect` keeps duplicates (INTERSECT ALL); this method returns
+        // distinct rows, so use `intersect_distinct`.
         let df = self
             .inner
             .clone()
@@ -618,7 +568,7 @@ impl PyDataFrame {
 
     /// Set difference — rows in `self` that are not in `other` (deduplicated).
     pub fn except(&self, other: &PyDataFrame) -> PyResult<Self> {
-        // DataFusion's `except` keeps duplicates (EXCEPT ALL); Spark's `except` is distinct.
+        // DataFusion's `except` keeps duplicates (EXCEPT ALL); this method returns distinct rows.
         let df = self
             .inner
             .clone()
@@ -923,7 +873,7 @@ impl PyDataFrame {
 /// ```
 #[pyclass(name = "SqlContext")]
 pub struct PySqlContext {
-    inner: Arc<AtomicSqlContext>,
+    pub(crate) inner: Arc<AtomicSqlContext>,
     session: Arc<SessionContext>,
 }
 
@@ -932,9 +882,17 @@ impl PySqlContext {
     /// Create an SQL context.
     ///
     /// No arguments required. Parallelism defaults to the number of logical CPUs.
+    ///
+    /// `context` is an optional compute `Context`. Pass one built for a cluster
+    /// (`ATOMIC_DEPLOYMENT_MODE=distributed`) to let `sql_distributed` run stages on its workers;
+    /// without it, or with a local context, `sql_distributed` runs in this process.
     #[new]
-    pub fn new() -> PyResult<Self> {
-        let inner = Arc::new(AtomicSqlContext::new());
+    #[pyo3(signature = (context=None))]
+    pub fn new(context: Option<PyRef<'_, PyContext>>) -> PyResult<Self> {
+        let inner = Arc::new(match context {
+            Some(context) => AtomicSqlContext::with_compute(Arc::clone(&context.inner)),
+            None => AtomicSqlContext::new(),
+        });
         let session = Arc::new(inner.inner().clone());
         Ok(Self { inner, session })
     }
@@ -1059,7 +1017,7 @@ impl PySqlContext {
     }
 
     /// Read a data source by path, returning a lazy `DataFrame`. `format` is one of
-    /// `csv`, `parquet`, `json`. Mirrors `spark.read.format(fmt).load(path)`.
+    /// `csv`, `parquet`, `json`.
     pub fn read(&self, format: &str, path: &str) -> PyResult<PyDataFrame> {
         use atomic_sql::context::DataFormat;
         let fmt = match format.to_ascii_lowercase().as_str() {

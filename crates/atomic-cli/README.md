@@ -12,7 +12,7 @@ It does **not** start or stop worker processes — worker lifecycle is managed s
 
 - **Rust toolchain** installed
 - **Zig** installed for cross-compilation: https://ziglang.org/download/
-- **`cargo-zigbuild`** — installed automatically on first `build` if missing
+- **`cargo-zigbuild`** — install it yourself (`cargo install --locked cargo-zigbuild`); `build` prints the instruction and stops if it is missing
 - Remote workers accessible via SSH with public-key authentication
 - Worker hosts already in `~/.ssh/known_hosts` (unknown hosts are rejected)
 
@@ -55,6 +55,15 @@ atomic build
 atomic build --target aarch64-unknown-linux-musl
 ```
 
+**Building on one architecture for another.** The target does not have to match the machine
+that runs the driver. An arm64 Mac can run the driver natively and ship an
+`x86_64-unknown-linux-musl` build to Linux workers (or the reverse). The worker handshake
+accepts a different CPU architecture or operating system and refuses a different endianness,
+pointer width, wire schema, `atomic` version, DataFusion version or Arrow version, naming the
+field. Build the driver and the workers from the same commit and `Cargo.lock`. Supported
+targets are 64-bit little-endian (`aarch64`, `x86_64`; Linux, macOS). See the
+[deployment guide](../../docs/src/content/docs/guides/deployment.md).
+
 ---
 
 ### `ship` — Upload a binary to remote workers
@@ -73,8 +82,10 @@ atomic ship --workers <host1,host2,...> --binary <path> [options]
 | `--user` | `ubuntu` | SSH username |
 | `--key` | auto-detect | SSH private key (`~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` tried in order) |
 | `--port` | `10000` | Worker port recorded in the cluster config |
+| `--ssh-port` | `ssh_port` in `cluster.toml`, else `22` | SSH port on the workers |
+| `--sha256` | *(none)* | Refuse to ship unless the binary has this SHA-256 (hex) |
 
-After shipping, worker addresses are written to `.atomic/cluster.toml` so the driver can discover them automatically.
+After shipping, worker addresses and the SHA-256 of the shipped binary are written to `.atomic/cluster.toml` so the driver can discover them automatically.
 
 **Example:**
 
@@ -112,6 +123,10 @@ Runs `build --release`, locates the output binary, calls `ship`, then runs the d
 | `--user` | `ubuntu` | SSH username |
 | `--key` | auto-detect | SSH private key |
 | `--port` | `10000` | Worker port |
+| `--ssh-port` | `ssh_port` in `cluster.toml`, else `22` | SSH port on the workers |
+| `--bin` | *(none)* | Binary to ship and run: a file name in the cargo output directory, or a path. Required when that directory holds more than one executable |
+
+Without `--workers`, `submit` reuses the workers in `cluster.toml` and refuses to continue if the freshly built binary's SHA-256 differs from the one recorded when it was shipped; run `atomic ship` again after a rebuild.
 
 **Example:**
 
@@ -125,13 +140,17 @@ atomic submit \
 
 ### `stop` — Send a shutdown signal to workers
 
-Sends a graceful shutdown frame over TCP to each worker.
+Sends a graceful-shutdown signal to each worker's signal port (task port + 10) and waits for the port to close. Each host reports `stopped` or `FAILED`; the command exits non-zero if any host failed.
 
 ```sh
-atomic stop [--workers <host:port,...>]
+atomic stop [--workers <host:port,...>] [--wait-secs <n>]
 ```
 
-If `--workers` is omitted, addresses are read from `.atomic/cluster.toml`.
+If `--workers` is omitted, addresses are read from `.atomic/cluster.toml`. The addresses are the workers' task ports, as recorded by `ship`.
+
+When the cluster uses an auth token, pass it as `ATOMIC_AUTH_TOKEN` in the environment (or `--auth-token`, which shows up in `ps`); a worker silently drops a signal with a missing or wrong token, which `stop` reports as "still listens".
+
+`.atomic/cluster.toml` is updated only when every host stopped, so a partial failure can be retried with the same command.
 
 **Example:**
 
@@ -139,16 +158,19 @@ If `--workers` is omitted, addresses are read from `.atomic/cluster.toml`.
 atomic stop
 # reads from .atomic/cluster.toml
 
-atomic stop --workers 10.0.0.1:10000,10.0.0.2:10000
+ATOMIC_AUTH_TOKEN=... atomic stop --workers 10.0.0.1:10000,10.0.0.2:10000
 ```
 
 ---
 
 ## Cluster Config
 
-`.atomic/cluster.toml` is written by `ship` and `submit`. The driver reads it to discover workers.
+`.atomic/cluster.toml` is written by `ship` and `submit`. The driver reads it to discover workers. `ssh_port` is optional and is the default SSH port for `ship`.
 
 ```toml
+ssh_port = 22
+binary_sha256 = "<sha-256 of the last shipped binary>"
+
 [[workers]]
 address = "10.0.0.1:10000"
 
